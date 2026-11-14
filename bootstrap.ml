@@ -1,5 +1,3 @@
-exception Compile_error of string
-
 (* Fields, environments and rows are association lists keyed by name.
    Positional fields are labelled 1, 2, ... *)
 let label i = string_of_int (i + 1)
@@ -268,15 +266,23 @@ module Type = struct
   (* A type's notations, most preferred first *)
   let notations ty = set_of ty.notes
 
+  (* Rows are of a [kind], `Record or `Variant. [ty]'s row, if it's of [kind]. *)
+  let row_of kind ty =
+    match kind, (prune ty).shape with
+    | `Record, Record r | `Variant, Variant r -> Some r
+    | _ -> None
+
+  (* A type of [kind] with [row] *)
+  let of_row kind row = make (match kind with `Record -> Record row | `Variant -> Variant row)
+
   (* A row's fields through bound row variables, and the rest. Fields repeat
      where a record extends another. *)
-  let rec flatten variant {fields; rest} =
-    let rest = Option.map prune rest in
-    match variant, Option.map (fun ty -> ty.shape) rest with
-    | false, Some (Record r) | true, Some (Variant r) ->
-      let more, rest = flatten variant r in
+  let rec flatten kind {fields; rest} =
+    match Option.bind rest (row_of kind) with
+    | Some r ->
+      let more, rest = flatten kind r in
       fields @ more, rest
-    | _ -> fields, rest
+    | None -> fields, Option.map prune rest
 
   (* Visits each node, following each cycle once *)
   let iter f ty =
@@ -371,12 +377,12 @@ module Type = struct
 
       | Record r ->
         Buffer.add_char buf '{';
-        row false (show_fields buf ~sep:":" go) r;
+        row `Record (show_fields buf ~sep:":" go) r;
         Buffer.add_char buf '}'
 
       | Variant r ->
         Buffer.add_char buf '[';
-        row true (List.iteri (fun i (tag, payload) ->
+        row `Variant (List.iteri (fun i (tag, payload) ->
             if i <> 0 then
               Buffer.add_string buf ", ";
             Printf.bprintf buf "#%s" tag;
@@ -384,7 +390,7 @@ module Type = struct
             | Record {fields = []; rest = None} -> ()
             | Record r ->
               Buffer.add_char buf '(';
-              row false (show_fields buf ~sep:":" go) r;
+              row `Record (show_fields buf ~sep:":" go) r;
               Buffer.add_char buf ')'
             | _ -> go payload))
           r;
@@ -394,7 +400,7 @@ module Type = struct
         Buffer.add_string buf "fun(";
         let start = Buffer.length buf in
         begin match (prune fn.inputs).shape with
-          | Record r -> row false (show_fields buf ~sep:":" go) r
+          | Record r -> row `Record (show_fields buf ~sep:":" go) r
           | _ -> go fn.inputs
         end;
         begin match (prune fn.deps).shape with
@@ -426,8 +432,8 @@ module Type = struct
           Printf.bprintf buf "%s. " name;
           go r.body
 
-    and row variant show_items r =
-      let fields, rest = flatten variant r in
+    and row kind show_items r =
+      let fields, rest = flatten kind r in
       let fields =
         List.fold_left (fun acc (name, ty) ->
             if List.mem_assoc name acc then acc else acc @ [name, ty])
@@ -591,6 +597,9 @@ module Type = struct
   let trail = ref []
   let save undo = trail := undo :: !trail
 
+  (* Unification stops at the first failure, saying why *)
+  exception Fail of string
+
   (* A type may only contain itself through a recursive type, and not within a
      function's parameters, so recursive types stay strictly positive. Looking
      through abstract types forbids recursion via their underlying types. *)
@@ -599,7 +608,7 @@ module Type = struct
     let rec go guarded positive ty =
       match (prune ty).shape with
       | Var v when v == var ->
-        if not (guarded && positive) then raise (Compile_error "infinite type")
+        if not (guarded && positive) then raise (Fail "infinite type")
       | Record r | Variant r ->
         List.iter (fun (_, ty) -> go guarded positive ty) r.fields;
         Option.iter (go guarded positive) r.rest
@@ -666,11 +675,11 @@ module Type = struct
       | shapes ->
         merge a.notes b.notes;
         match shapes with
-        | Record r1, Record r2 -> rows false r1 r2
-        | Variant r1, Variant r2 -> rows true r1 r2
+        | Record r1, Record r2 -> rows `Record r1 r2
+        | Variant r1, Variant r2 -> rows `Variant r1 r2
         | Function f1, Function f2 ->
           if List.compare_lengths f1.exists f2.exists <> 0 then
-            raise (Compile_error "functions with different numbers of existential types");
+            raise (Fail "functions with different numbers of existential types");
           go f1.inputs f2.inputs;
           go f1.deps f2.deps;
           (* Existentials match up to renaming *)
@@ -683,7 +692,7 @@ module Type = struct
         | Recurs r1, Recurs r2 ->
           if r1 != r2 && not (List.exists (fun (x, y) -> x == r1 && y == r2) !seen) then begin
             seen := (r1, r2) :: !seen;
-            (try go r1.index r2.index with Compile_error _ -> mismatch a b);
+            (try go r1.index r2.index with Fail _ -> mismatch a b);
             go r1.body r2.body
           end
         | Rigid r1, Rigid r2 when r1.abs == r2.abs -> go r1.view r2.view
@@ -722,14 +731,14 @@ module Type = struct
           ", a different abstract type"
         | _ -> ""
       in
-      raise (Compile_error (Printf.sprintf "cannot unify %s with %s%s" (show a) (show b) why))
+      raise (Fail (Printf.sprintf "cannot unify %s with %s%s" (show a) (show b) why))
 
     (* A row's distinct fields; repeated fields must agree *)
-    and fields variant row =
-      let fields, rest = flatten variant row in
+    and fields kind row =
+      let fields, rest = flatten kind row in
       begin match rest with
         | Some {shape = Var _; _} | None -> ()
-        | Some ty -> raise (Compile_error ("expected a row, found " ^ show ty))
+        | Some ty -> raise (Fail ("expected a row, found " ^ show ty))
       end;
       List.fold_left (fun acc (name, ty) ->
           match List.assoc_opt name acc with
@@ -738,17 +747,16 @@ module Type = struct
         [] fields,
       rest
 
-    and rows variant r1 r2 =
-      let wrap row = make (if variant then Variant row else Record row) in
-      let f1, rest1 = fields variant r1 in
-      let f2, rest2 = fields variant r2 in
+    and rows kind r1 r2 =
+      let f1, rest1 = fields kind r1 in
+      let f2, rest2 = fields kind r2 in
       List.iter (fun (name, ty) -> Option.iter (go ty) (List.assoc_opt name f2)) f1;
       let extra fs others = List.filter (fun (name, _) -> not (List.mem_assoc name others)) fs in
       let extra1 = extra f1 f2 and extra2 = extra f2 f1 in
       let missing = function
         | [] -> ()
         | (name, _) :: _ ->
-          raise (Compile_error ((if variant then "no tag #" else "no field .") ^ name))
+          raise (Fail ((match kind with `Record -> "no field ." | `Variant -> "no tag #") ^ name))
       in
       match rest1, rest2 with
       | Some {shape = Var v1; _}, Some {shape = Var v2; _} when v1 == v2 -> missing extra1; missing extra2
@@ -756,14 +764,16 @@ module Type = struct
         let tail = if Option.is_some rest1 && Option.is_some rest2 then Some (fresh ()) else None in
         let extend rest extra =
           match rest with
-          | Some rest -> go rest (wrap {fields = extra; rest = tail})
+          | Some rest -> go rest (of_row kind {fields = extra; rest = tail})
           | None -> missing extra
         in
         extend rest1 extra2;
         extend rest2 extra1
     in
     trail := [];
-    try go a b with Compile_error _ as e -> List.iter (fun undo -> undo ()) !trail; raise e
+    match go a b with
+    | () -> Ok ()
+    | exception Fail why -> List.iter (fun undo -> undo ()) !trail; Error why
 
   (* A variant row's tags with their payloads, and its tail variable if it's
      open, which identifies the row *)
@@ -771,13 +781,13 @@ module Type = struct
     let ty = prune ty in
     match ty.shape with
     | Variant r ->
-      let fields, rest = flatten true r in
+      let fields, rest = flatten `Variant r in
       fields, (match rest with Some ({shape = Var _; _} as tail) -> Some tail | _ -> None)
     | Var _ -> [], Some ty
     | _ -> [], None
 
   (* Closes a variant row by its tail, so it can't take more tags *)
-  let close tail = unify tail (variant [])
+  let close tail = ignore (unify tail (variant []))
 
   (* Typed programs. [ty] is an error if the node has one, which makes it
      evaluate to a hole, and [loc] is where it is, in whatever the program
@@ -952,8 +962,8 @@ module Type = struct
      unify with [expected]. *)
   let expect expected found =
     match unify expected found with
-    | () -> None
-    | exception Compile_error why -> Some (Mismatch {expected; found; why})
+    | Ok () -> None
+    | Error why -> Some (Mismatch {expected; found; why})
 
   (* The first problem: [problem], or else the one [next] finds *)
   let first problem next = if problem = None then next () else problem
@@ -1038,8 +1048,8 @@ module Type = struct
      filled in. Returns the checked parts, and the problem. *)
   let against expected shape parts =
     match unify expected shape with
-    | () -> parts (), None
-    | exception Compile_error _ ->
+    | Ok () -> parts (), None
+    | Error _ ->
       let parts = parts () in
       parts, expect expected shape
 
@@ -1864,11 +1874,10 @@ end = struct
       | Rigid r -> let under, notations = look r.view in under, Type.notations ty @ notations
       | _ -> ty, Type.notations ty
     in
-    let fields_of variant ty =
-      match (fst (look ty)).shape with
-      | Record r when not variant -> fst (Type.flatten false r)
-      | Variant r when variant -> fst (Type.flatten true r)
-      | _ -> []
+    let fields_of kind ty =
+      match Type.row_of kind (fst (look ty)) with
+      | Some r -> fst (Type.flatten kind r)
+      | None -> []
     in
     (* Types not known are shown as a type with no parts *)
     let typed fields values =
@@ -1882,13 +1891,13 @@ end = struct
       | Some text, _ -> Buffer.add_string buf text
       | None, Record values ->
         Buffer.add_char buf '{';
-        show_fields buf ~sep:"=" part (typed (fields_of false ty) values);
+        show_fields buf ~sep:"=" part (typed (fields_of `Record ty) values);
         Buffer.add_char buf '}'
       | None, Variant (tag, []) -> Printf.bprintf buf "#%s" tag
       | None, Variant (tag, values) ->
-        let payload = Option.value (List.assoc_opt tag (fields_of true ty)) ~default:(Type.empty ()) in
+        let payload = Option.value (List.assoc_opt tag (fields_of `Variant ty)) ~default:(Type.empty ()) in
         Printf.bprintf buf "#%s(" tag;
-        show_fields buf ~sep:"=" part (typed (fields_of false payload) values);
+        show_fields buf ~sep:"=" part (typed (fields_of `Record payload) values);
         Buffer.add_char buf ')'
       | None, (Closure _ | Native _) -> Buffer.add_string buf "<function>"
       | None, Roll value ->
