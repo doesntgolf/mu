@@ -761,8 +761,9 @@ let rec around root at text =
     | _ -> None
 
 (* Typing a token that's next steps over it, to the node after it, or past
-   the construct it ends, taking an empty item the cell was in with it. The
-   rest of the tokens between them are returned, for typing to step over. *)
+   the construct it ends. An empty item the cell was in goes if the token
+   ends its list, like the `)` of `fun()`. The rest of the tokens between
+   them are returned, for typing to step over. *)
 let step_over root at token =
   let* path, empty =
     match at with
@@ -799,14 +800,17 @@ let step_over root at token =
       Some (parent, i, (if more then Some (i + 1) else None), filled)
   in
   let* parent, i, after, filled = next path in
+  let item = path = parent @ [i] && snd (slot root path) <> None in
+  let to_item = match after with Some j -> snd (slot root (parent @ [j])) <> None | None -> false in
+  let root, removed =
+    if empty && item && not to_item then (try remove root parent i, true with Invalid_argument _ -> root, false)
+    else root, false
+  in
   match after with
   | Some j ->
-    let target = parent @ [j] in
+    let target = parent @ [if removed then j - 1 else j] in
     Some (root, (if hole (get untyped root target) then Into (into root target) else Before target), filled)
-  | None ->
-    let item = path = parent @ [i] && snd (slot root path) <> None in
-    let root = if empty && item then (try remove root parent i with Invalid_argument _ -> root) else root in
-    Some (root, After parent, filled)
+  | None -> Some (root, After parent, filled)
 
 (* Tokens that change what's before them: `(` after a let's name makes it a
    function's, `let f(_) = e`, with e its body, and after a tag, gives it a
@@ -1257,12 +1261,23 @@ let insert_row st after =
         (List.find_opt (is_prefix row) (holes (E st.doc)));
       edit st
 
-(* Replaces the selected node with a hole, or removes it from its list *)
+(* Replaces the selected node with a hole, or removes it from its list if
+   it's a row, a named item, or already a hole *)
 let delete st =
   let root = root st in
   let path = st.cursor in
   match get untyped root path with
   | node when is_row node -> delete_row st path
+  | node when hole node && snd (slot root path) <> None ->
+    let parent, i = Option.get (split path) in
+    begin match remove root parent i with
+      | after ->
+        (* The next item, which takes its place, or else the one before *)
+        let is_item path = attempt (fun () -> snd (slot after path)) <> None in
+        let cursor = List.find_opt is_item (path :: if i > 0 then [parent @ [i - 1]] else []) in
+        change st after (Option.value cursor ~default:parent)
+      | exception Invalid_argument _ -> st.message <- "can't delete this"
+    end
   | E _ -> change st (update root path (fun _ -> E hole_expr)) path
   | P _ -> change st (update root path (fun _ -> P wildcard)) path
   | Item _ | Using _ | Rest _ ->
