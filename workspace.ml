@@ -194,6 +194,7 @@ let parts ?(sugared = false) s node =
     begin match s.of_expr x with
       | Var name -> [Text name]
       | Hole -> [Text "_"]
+      | Numeral n -> [Text (string_of_int n)]
       | Dep name -> [Text ("@" ^ name)]
       | Record {fields; rest} ->
         let entries = List.map (fun (name, x) -> [Part (Entry (name, E x))]) (named fields) in
@@ -225,6 +226,7 @@ let parts ?(sugared = false) s node =
     begin match s.of_pat q with
       | Var name -> [Text name]
       | Wildcard -> [Text "_"]
+      | Numeral n -> [Text (string_of_int n)]
       | Record {fields; rest} ->
         let entries = List.map (fun (name, x) -> [Part (Entry (name, P x))]) (named fields) in
         let rest = if rest then [[Part (Rest None)]] else [] in
@@ -256,13 +258,13 @@ let form s = function
       | Record _ -> "record" | Field _ -> "field" | Variant _ -> "variant" | Match _ -> "match"
       | Function _ -> "fun" | Apply _ -> "apply" | Dep _ -> "dep" | Var _ -> "var" | Let _ -> "let"
       | Roll _ -> "roll" | Recur _ -> "recur" | The _ -> "the" | Abstract _ -> "abstract"
-      | Alias _ -> "alias"
+      | Alias _ -> "alias" | Numeral _ -> "numeral"
       | Hole -> "hole"
     end
   | P q ->
     begin match s.of_pat q with
       | Var _ -> "var" | Wildcard -> "wildcard" | Record _ -> "record" | Variant _ -> "variant"
-      | Roll _ -> "roll" | The _ -> "the" | Or _ -> "or"
+      | Roll _ -> "roll" | The _ -> "the" | Or _ -> "or" | Numeral _ -> "numeral"
     end
   | T _ -> "type"
   | Entry _ -> "entry"
@@ -387,6 +389,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
       | Alias (name, _, _), [T ann; body] -> Alias (name, ann, e body)
       | Var name, [] -> Var name
       | Dep name, [] -> Dep name
+      | Numeral n, [] -> Numeral n
       | Hole, [] -> Hole
       | _ -> bad ()
     in
@@ -407,6 +410,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
       | Or _, [l; r] -> Or (p l, p r)
       | Var name, [] -> Var name
       | Wildcard, [] -> Wildcard
+      | Numeral n, [] -> Numeral n
       | _ -> bad ()
     in
     P {pat = shape; loc}
@@ -454,7 +458,7 @@ let tokens text =
 
 (* Whether typing more could make it a different token *)
 let extendable : Parsing.token -> bool = function
-  | Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Dot | Underscore
+  | Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Number _ | Dot | Underscore
   | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | Or -> true
   | _ -> false
 
@@ -1425,19 +1429,29 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
     flush ();
     (el :> Dom.node Js.t)
 
+(* The names a pattern binds, with their types *)
+let rec bound_types (p : path Type.pat) =
+  match p.pat with
+  | Var name -> [name, p.ty]
+  | Wildcard | Numeral _ -> []
+  | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> bound_types q) fields
+  | Roll q | The (_, q) | Or (q, _) -> bound_types q
+
 (* The values bound by the program's top-level lets, and the value of the
    whole program, by the paths of the bindings and the final body. Each has
    a tooltip, which for the whole program includes its type. *)
 let values (program : path Type.expr) =
-  let show_bound env env' =
+  let show_bound pat env env' =
     let bound = List.filteri (fun i _ -> i < List.length env' - List.length env) env' in
-    String.concat ", " (List.rev_map (fun (name, v) -> name ^ " = " ^ Runtime.show v) bound)
+    let types = bound_types pat in
+    let show name v = Runtime.show (Option.value (List.assoc_opt name types) ~default:(Type.empty ())) v in
+    String.concat ", " (List.rev_map (fun (name, v) -> name ^ " = " ^ show name v) bound)
   in
   let rec bindings env path (e : path Type.expr) =
     match e.expr with
     | Let {pat; defn; body} ->
       begin match Runtime.define env pat defn with
-        | Some env' -> (path @ [0], show_bound env env') :: bindings env' (path @ [1]) body
+        | Some env' -> (path @ [0], show_bound pat env env') :: bindings env' (path @ [1]) body
         | None -> []
       end
     | Abstract (_, body) -> bindings env (path @ [0]) body
@@ -1452,7 +1466,7 @@ let values (program : path Type.expr) =
     | _ -> path
   in
   let result =
-    match Runtime.show (Runtime.eval prelude.env program) with
+    match Runtime.show program.ty (Runtime.eval prelude.env program) with
     | value -> value, Printf.sprintf "the %s %s" (Type.show program.ty) value
     | exception e -> let msg = "evaluation failed: " ^ Printexc.to_string e in msg, msg
   in
