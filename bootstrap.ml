@@ -1837,6 +1837,8 @@ end = struct
     | Closure of (value -> (string * value) list -> value)
     | Native of ((string * value) list -> value)
     | Roll of value
+    (* The natural [n], &#succ(...&#zero), as a machine integer *)
+    | Nat of int
     | Hole
 
   (* Raised when evaluation needs to know more about a hole than that it is
@@ -1847,15 +1849,22 @@ end = struct
      variable can have *)
   let deps_name = "@"
 
-  (* The natural [n], as rolls and tags *)
-  let numeral n =
-    let rec go value n = if n = 0 then value else go (Roll (Variant ("succ", [label 0, value]))) (n - 1) in
-    go (Roll (Variant ("zero", []))) n
+  (* A natural's outer roll and tag, so it can be taken apart *)
+  let unfold = function
+    | Nat 0 -> Roll (Variant ("zero", []))
+    | Nat n -> Roll (Variant ("succ", [label 0, Nat (n - 1)]))
+    | value -> value
+
+  (* A roll, which is a natural if it's the successor of one *)
+  let roll = function
+    | Variant ("succ", [name, Nat n]) when name = label 0 && n < max_int -> Nat (n + 1)
+    | value -> Roll value
 
   (* A value in a notation, if it can be written in it *)
   let notate value : Notation.t -> string option = function
     | Decimal ->
       let rec count n = function
+        | Nat m -> Some (n + m)
         | Roll (Variant ("zero", [])) -> Some n
         | Roll (Variant ("succ", [_, value])) -> count (n + 1) value
         | _ -> None
@@ -1900,6 +1909,7 @@ end = struct
         show_fields buf ~sep:"=" part (typed (fields_of `Record payload) values);
         Buffer.add_char buf ')'
       | None, (Closure _ | Native _) -> Buffer.add_string buf "<function>"
+      | None, Nat _ -> aux ty (unfold value)
       | None, Roll value ->
         Buffer.add_char buf '&';
         aux (match ty.shape with Recurs r -> r.body | _ -> Type.empty ()) value
@@ -1924,10 +1934,12 @@ end = struct
     | Pat.Record {fields = ps; _}, Record values -> bind_fields env ps values
     | Pat.Variant (tag, ps), Variant (tag', values) when String.equal tag tag' ->
       bind_fields env ps values
+    | Pat.Roll _, Nat _ -> bind env p (unfold value)
     | Pat.Roll p, Roll value -> bind env p value
     | Pat.The (_, p), _ -> bind env p value
     | Pat.Numeral n, _ ->
       let rec is n = function
+        | Nat m -> n = m
         | Roll (Variant ("zero", [])) -> n = 0
         | Roll (Variant ("succ", [_, value])) -> n > 0 && is (n - 1) value
         | Roll Hole | Hole -> raise Indeterminate
@@ -2001,7 +2013,7 @@ end = struct
 
     | Expr.Let {pat; defn; body} -> eval (Option.get (bind env pat (eval env defn))) body
 
-    | Expr.Roll e -> Roll (eval env e)
+    | Expr.Roll e -> roll (eval env e)
 
     | Expr.The (_, e) | Expr.Abstract (_, e) | Expr.Alias (_, _, e) -> eval env e
 
@@ -2012,13 +2024,13 @@ end = struct
       (* The first argument is a layer of e, which root matches unrolled *)
       let rec loop args =
         let env = (continue, Native loop) :: (forget, identity) :: env in
-        let layer = match List.assoc (label 0) args with Roll value -> value | hole -> hole in
+        let layer = match unfold (List.assoc (label 0) args) with Roll value -> value | hole -> hole in
         let env = Option.get (bind env root layer) in
         eval (Option.get (bind_fields env (List.map (fun (name, p, _) -> name, p) accs) args)) body
       in
       loop ((label 0, eval env input) :: List.map (fun (name, _, init) -> name, eval env init) accs)
 
-    | Expr.Numeral n -> numeral n
+    | Expr.Numeral n -> Nat n
 
     | Expr.Hole -> Hole
 

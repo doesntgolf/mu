@@ -1,0 +1,1 @@
+the {rec _. [#succ(.x : rec 'a. [#succ('a), #zero]), ..], rec 'b. [#succ('b), #zero]} {&#succ(.x = 3), 3}
