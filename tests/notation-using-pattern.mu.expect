@@ -1,1 +1,1 @@
-line 7, column 15: patterns are not exhaustive, missing _
+the {[#on, #off, ..], [#zero, #positive, #negative, ..], [#zero, #positive, #negative, ..], [#minus_one, #zero, #one, #other, ..], [#minus_one, #zero, #one, #other, ..]} {#off, #negative, #zero, #other, #minus_one}

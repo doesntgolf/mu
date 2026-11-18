@@ -250,6 +250,7 @@ module Type = struct
     | Not_positive of string (* a recursive type's variable, where it can't be *)
     | Not_constant of string (* a notation's variable, which isn't known before running *)
     | Unreadable of string (* a numeral, which its notation reads as this instead *)
+    | Unmatchable (* a numeral pattern, which its notation reads as a function *)
 
   (* A recursive type's binder is its own node, so cyclic types are cyclic
      graphs, and every layer of a cycle has the same notes. The index is
@@ -548,6 +549,7 @@ module Type = struct
     | Not_constant name ->
       name ^ " isn't known until the program runs, so it can't be a notation"
     | Unreadable what -> "the notation reads this as " ^ what
+    | Unmatchable -> "the notation reads this as something with a function in it, which can't be matched"
 
   (* Copies a type, preserving cycles, with [leaf] choosing replacements for
      variables and abstract types, and [notes] for the copies' notes, which
@@ -877,13 +879,22 @@ module Type = struct
     loc : 'loc
   }
 
+  (* Whether patterns have numerals in notations other than the naturals' *)
+  let unread (pats : _ pat list) = List.exists (fun p -> Pat.uses (fun (p : _ pat) -> p.pat) p <> []) pats
+
   (* The problem, if patterns aren't exhaustive, following Maranget's
      usefulness algorithm. Closes the open variant rows they must close to
      be: those a match can't be exhaustive without, even with every other row
      closed. Closing a row only removes values, so if closing just those isn't
      enough, there's no single least choice of rows to close, and it's
-     ambiguous. *)
-  let exhaustive (pats : _ pat list) =
+     ambiguous.
+
+     Patterns with numerals in other notations are only checked once they're
+     read, when [read] gives the patterns they're read as, or else they
+     don't count as missing anything. By then, checking is done, so no rows
+     can be closed. *)
+  let exhaustive ?read (pats : _ pat list) =
+    if read = None && unread pats then None else
     (* A wildcard in place of a pattern *)
     let wild (p : _ pat) = {p with pat = Wildcard; ty = empty ()} in
     let rec row_type ty =
@@ -919,9 +930,9 @@ module Type = struct
         | {pat = The (_, p); ty; _} :: rest when not (is_error ty) -> expand (p :: rest)
         | ({pat = Numeral {notation = None; magnitude; _}; ty; _} as p) :: rest when not (is_error ty) ->
           expand (unfold p magnitude :: rest)
-        (* What another notation reads isn't known until running, so it
-           covers nothing *)
-        | {pat = Numeral _; ty; _} :: _ when not (is_error ty) -> []
+        | ({pat = Numeral _; ty; loc} as p) :: rest when not (is_error ty) ->
+          let read = Option.bind read (fun read -> read loc) in
+          expand (Option.value read ~default:{p with pat = Wildcard} :: rest)
         | row -> [row]
       in
       match List.concat_map expand rows with
@@ -1007,6 +1018,7 @@ module Type = struct
     let missing closed = Option.map List.hd (go closed 1 (List.map (fun p -> [p]) pats)) in
     match missing (fun _ -> true) with
     | Some w -> Some (Missing w)
+    | None when read <> None -> Option.map (fun w -> Missing w) (missing (fun _ -> false))
     | None ->
       let forced = List.filter (fun v -> missing (fun v' -> v' != v) <> None) !found in
       match missing (fun v -> List.memq v forced) with
@@ -1451,6 +1463,31 @@ module Type = struct
       let layer_ty = copy layer and ty = copy output in
       let problem = first problem (fun () -> expect layer_ty input_ty) in
       node (Recur {continue; forget; root; input; accs; body}) ty (found expected ty problem)
+
+  (* The problems with patterns that have numerals in other notations, once
+     [read] gives the patterns they're read as, where checking would have
+     found them *)
+  let exhaustive_read read (program : _ expr) =
+    let problems = ref [] in
+    let check loc pats =
+      if unread pats then
+        Option.iter (fun problem -> problems := (loc, problem) :: !problems) (exhaustive ~read pats)
+    in
+    let rec go (e : _ expr) =
+      begin match e.expr with
+        | Match (_, clauses) -> check e.loc (List.map fst clauses)
+        | Let {pat; _} -> check pat.loc [pat]
+        | Function {params; deps; _} ->
+          let ty = record (List.map (fun (name, (p : _ pat)) -> name, p.ty) params) in
+          check e.loc [{pat = Record {fields = params; rest = false}; ty; loc = e.loc}];
+          Option.iter (fun (p : _ pat) -> check p.loc [p]) deps
+        | Recur {root; accs; _} -> List.iter (fun (p : _ pat) -> check p.loc [p]) (root :: List.map fst accs)
+        | _ -> ()
+      end;
+      ignore (Expr.map go Fun.id e.expr)
+    in
+    go program;
+    List.rev !problems
 
   (* A program, with [vars] in scope, is checked like a let's definition *)
   let program ?(vars = []) report e =
@@ -2131,26 +2168,35 @@ end = struct
     in
     go a b
 
-  (* Programs are well typed and patterns exhaustive, except where marked as
-     erroneous, which evaluates to a hole. So evaluation can't go wrong: the
-     failures below are assertions. *)
+  (* Programs are well typed, except where marked as erroneous, which
+     evaluates to a hole. So evaluation can't go wrong: the failures below
+     are assertions. Patterns are exhaustive too, except where a problem is
+     found with them once numerals are read, and a value no pattern matches
+     is a hole as well. *)
   let fields_of = function
     | Record fields -> fields
     | Hole -> raise Indeterminate
     | _ -> assert false
 
-  let rec bind env (p : _ Type.pat) value =
+  (* The environment with what [p] binds, if it matches. Numerals in
+     notations other than the naturals' match as the patterns [patterns] has
+     for them. *)
+  let rec bind patterns env (p : _ Type.pat) value =
     match p.pat, value with
     | _ when Type.is_error p.ty -> raise Indeterminate
     | Pat.Var name, _ -> Some ((name, value) :: env)
     | Pat.Wildcard, _ -> Some env
-    | Pat.Record {fields = ps; _}, Record values -> bind_fields env ps values
+    | Pat.Record {fields = ps; _}, Record values -> bind_fields patterns env ps values
     | Pat.Variant (tag, ps), Variant (tag', values) when String.equal tag tag' ->
-      bind_fields env ps values
-    | Pat.Roll _, Nat _ -> bind env p (unfold value)
-    | Pat.Roll p, Roll value -> bind env p value
-    | Pat.The (_, p), _ -> bind env p value
-    | Pat.Numeral {notation = Some _; _}, _ -> raise Indeterminate (* not yet read *)
+      bind_fields patterns env ps values
+    | Pat.Roll _, Nat _ -> bind patterns env p (unfold value)
+    | Pat.Roll p, Roll value -> bind patterns env p value
+    | Pat.The (_, p), _ -> bind patterns env p value
+    | Pat.Numeral {notation = Some _; _}, _ ->
+      begin match Hashtbl.find_opt patterns p.loc with
+        | Some q -> bind patterns env q value
+        | None -> raise Indeterminate (* not read *)
+      end
     | Pat.Numeral {magnitude = n; _}, _ ->
       let rec is n = function
         | Nat m -> n = m
@@ -2161,19 +2207,24 @@ end = struct
       in
       if is n value then Some env else None
     | Pat.Or (p, q), _ ->
-      begin match bind env p value with
-        | None -> bind env q value
+      begin match bind patterns env p value with
+        | None -> bind patterns env q value
         | found -> found
       end
-    | Pat.Record {fields = ps; _}, Hole -> bind_fields env ps (List.map (fun (name, _) -> name, Hole) ps)
-    | Pat.Roll p, Hole -> bind env p Hole
+    | Pat.Record {fields = ps; _}, Hole -> bind_fields patterns env ps (List.map (fun (name, _) -> name, Hole) ps)
+    | Pat.Roll p, Hole -> bind patterns env p Hole
     | Pat.Variant _, Hole -> raise Indeterminate
     | _ -> None
 
-  and bind_fields env ps values =
+  and bind_fields patterns env ps values =
     List.fold_left (fun env (name, p) ->
-        Option.bind env (fun env -> bind env p (List.assoc name values)))
+        Option.bind env (fun env -> bind patterns env p (List.assoc name values)))
       (Some env) ps
+
+  (* What a pattern binds, which must match *)
+  let matched = function
+    | Some env -> env
+    | None -> raise Indeterminate
 
   (* Evaluation is in continuation-passing style, so it can pause anywhere,
      giving back the rest. It pauses every so many steps, so that whatever
@@ -2189,6 +2240,13 @@ end = struct
   let return k x = if !fuel = 0 then pause (fun () -> k x) else (decr fuel; k x)
 
   type 'loc cache = 'loc Type.expr -> (string * value) list -> (unit -> value result) -> value result
+
+  type 'loc numerals = {
+    values : ('loc, value) Hashtbl.t; (* of numeral expressions *)
+    patterns : ('loc, 'loc Type.pat) Hashtbl.t; (* of numeral patterns, which their values are matched as *)
+  }
+
+  let unread () = {values = Hashtbl.create 0; patterns = Hashtbl.create 0}
 
   (* Evaluates [node], passing its value to [k]. Where evaluation needs to
      know more about a hole than that it is one, the node's value is a hole
@@ -2234,15 +2292,18 @@ end = struct
 
     | Expr.Match (e, clauses) ->
       part env e (fun value ->
-          match List.find_map (fun (p, body) -> Option.map (fun env -> env, body) (bind env p value)) clauses with
-          | found -> let env, body = Option.get found in part env body k
-          | exception Indeterminate -> return k Hole)
+          match
+            List.find_map (fun (p, body) -> Option.map (fun env -> env, body) (bind numerals.patterns env p value))
+              clauses
+          with
+          | Some (env, body) -> part env body k
+          | None | exception Indeterminate -> return k Hole)
 
     | Expr.Function {params; deps = pattern; body} ->
       return k (Closure (fun deps args k ->
           match
-            let inner = Option.get (bind_fields ((deps_name, deps) :: env) params args) in
-            match pattern with Some p -> Option.get (bind inner p deps) | None -> inner
+            let inner = matched (bind_fields numerals.patterns ((deps_name, deps) :: env) params args) in
+            match pattern with Some p -> matched (bind numerals.patterns inner p deps) | None -> inner
           with
           | inner -> eval numerals inner body k
           | exception Indeterminate -> return k Hole))
@@ -2266,9 +2327,9 @@ end = struct
 
     | Expr.Let {pat; defn; body} ->
       part env defn (fun value ->
-          match bind env pat value with
-          | env -> part (Option.get env) body k
-          | exception Indeterminate -> return k Hole)
+          match bind numerals.patterns env pat value with
+          | Some env -> part env body k
+          | None | exception Indeterminate -> return k Hole)
 
     | Expr.Roll e -> part env e (fun value -> return k (roll value))
 
@@ -2283,8 +2344,8 @@ end = struct
         let env = (continue, Native loop) :: (forget, identity) :: env in
         let layer = match unfold (List.assoc (label 0) args) with Roll value -> value | hole -> hole in
         match
-          let env = Option.get (bind env root layer) in
-          Option.get (bind_fields env (List.map (fun (name, p, _) -> name, p) accs) args)
+          let env = matched (bind numerals.patterns env root layer) in
+          matched (bind_fields numerals.patterns env (List.map (fun (name, p, _) -> name, p) accs) args)
         with
         | env -> eval numerals env body k
         | exception Indeterminate -> return k Hole
@@ -2295,7 +2356,7 @@ end = struct
 
     | Expr.Numeral {notation = None; magnitude; _} -> return k (Nat magnitude)
     | Expr.Numeral {notation = Some _; _} ->
-      return k (Option.value (Hashtbl.find_opt numerals node.loc) ~default:Hole)
+      return k (Option.value (Hashtbl.find_opt numerals.values node.loc) ~default:Hole)
 
     | Expr.Hole -> return k Hole
 
@@ -2307,27 +2368,57 @@ end = struct
           step numerals (fun env part k -> after (outside numerals cache env part) k) env node
             (fun value -> Done value))
 
-  type 'loc numerals = ('loc, value) Hashtbl.t
 
   let hole = Hole
 
   let field value name =
     try List.assoc name (fields_of value) with Indeterminate -> Hole
 
-  let eval ?cache ?(numerals = Hashtbl.create 0) env node =
+  let eval ?cache ?(numerals = unread ()) env node =
     match cache with
     | Some cache -> outside numerals cache env node
     | None -> eval numerals env node (fun value -> Done value)
 
-  let define ?cache ?numerals env pat defn =
-    after (eval ?cache ?numerals env defn) (fun value -> Done (try bind env pat value with Indeterminate -> None))
+  let define ?cache ?(numerals = unread ()) env pat defn =
+    after (eval ?cache ~numerals env defn) (fun value ->
+        Done (try bind numerals.patterns env pat value with Indeterminate -> None))
+
+  exception Unmatchable
+
+  (* The pattern a value of type [ty] matches as, at [loc]: a natural as a
+     numeral, and the rest as what they're made of, with abstract types seen
+     through. A function can't be matched, and a hole isn't known. *)
+  let rec pattern_of loc ty value : _ Type.pat =
+    let rec under ty =
+      let ty = Type.prune ty in
+      match ty.shape with Rigid r -> under r.view | _ -> ty
+    in
+    let ty = under ty in
+    let node pat = {Type.pat; ty; loc} in
+    let fields_of kind ty = match Type.row_of kind ty with Some r -> fst (Type.flatten kind r) | None -> [] in
+    let part types (name, value) =
+      name, pattern_of loc (Option.value (List.assoc_opt name types) ~default:(Type.empty ())) value
+    in
+    match value with
+    | Nat n when (match ty.shape with Recurs _ -> true | _ -> false) ->
+      node (Numeral {minus = false; magnitude = n; notation = None})
+    | Nat _ -> pattern_of loc ty (unfold value)
+    | Roll value -> node (Roll (pattern_of loc (match ty.shape with Recurs r -> r.body | _ -> Type.empty ()) value))
+    | Record values -> node (Record {fields = List.map (part (fields_of `Record ty)) values; rest = false})
+    | Variant (tag, values) ->
+      let payload = Option.value (List.assoc_opt tag (fields_of `Variant ty)) ~default:(Type.empty ()) in
+      node (Variant (tag, List.map (part (fields_of `Record payload)) values))
+    | Closure _ | Native _ -> raise Unmatchable
+    | Hole -> raise Indeterminate
 
   (* Reading is a pass of its own, before evaluation. It goes through the
      program in order, keeping track of the variables known before running,
      each with the rest of finding its value, which is only found if a
-     notation needs it, and once. *)
+     notation needs it, and once. Then the patterns with numerals read are
+     checked, as checking would have if they'd been known. *)
   let read ?cache env (program : _ Type.expr) =
-    let numerals = Hashtbl.create 8 and problems = ref [] in
+    let numerals = {values = Hashtbl.create 8; patterns = Hashtbl.create 8} and problems = ref [] in
+    let problem loc p = problems := (loc, p) :: !problems in
     let once find =
       let found = ref None in
       fun () ->
@@ -2341,10 +2432,11 @@ end = struct
       | [] -> Done ()
       | x :: xs -> after (f x) (fun () -> each f xs)
     in
-    (* A numeral's notation's reading of it, as its sign and magnitude *)
-    let numeral known (e : _ Type.expr) n =
+    (* A numeral's notation's reading of it, from its sign and magnitude,
+       which is given to [f] if it's #ok *)
+    let reading known loc ty n f =
       match n.notation with
-      | Some (name, fields) when not (Type.is_error e.ty) && List.mem_assoc name known ->
+      | Some (name, fields) when not (Type.is_error ty) && List.mem_assoc name known ->
         after ((List.assoc name known) ()) (fun notation ->
             let given = Variant ((if n.minus then "minus" else "plus"), [label 0, Nat n.magnitude]) in
             let k value = Done value in
@@ -2356,20 +2448,33 @@ end = struct
             in
             after read (fun value ->
                 begin match value with
-                  | Variant ("ok", [_, value]) -> Hashtbl.replace numerals e.loc value
+                  | Variant ("ok", [_, value]) -> f value
                   | Hole -> () (* which isn't known *)
-                  | value -> problems := (e.loc, Type.Unreadable (show (Type.empty ()) value)) :: !problems
+                  | value -> problem loc (Type.Unreadable (show (Type.empty ()) value))
                 end;
                 Done ()))
       | _ -> Done ()
     in
+    let rec pattern known (p : _ Type.pat) =
+      match p.pat with
+      | Numeral n ->
+        reading known p.loc p.ty n (fun value ->
+            match pattern_of p.loc p.ty value with
+            | q -> Hashtbl.replace numerals.patterns p.loc q
+            | exception Unmatchable -> problem p.loc Type.Unmatchable
+            | exception Indeterminate -> ())
+      | Var _ | Wildcard -> Done ()
+      | Record {fields; _} | Variant (_, fields) -> each (pattern known) (List.map snd fields)
+      | Roll q | The (_, q) -> pattern known q
+      | Or (q, r) -> each (pattern known) [q; r]
+    in
     let rec go known (e : _ Type.expr) =
       match e.expr with
-      | Numeral n -> numeral known e n
+      | Numeral n -> reading known e.loc e.ty n (Hashtbl.replace numerals.values e.loc)
       (* A let's names are known if everything its definition uses is,
          and their values are found from those *)
       | Let {pat; defn; body} ->
-        after (go known defn) (fun () ->
+        after (go known defn) (fun () -> after (pattern known pat) (fun () ->
             let names = Pat.binds pat_shape pat and uses = Expr.free shape pat_shape defn in
             let known =
               if not (List.for_all (fun name -> List.mem_assoc name known) uses) then without names known
@@ -2390,18 +2495,22 @@ end = struct
                 in
                 List.map (fun name -> name, value name) names @ without names known
             in
-            go known body)
+            go known body))
       | Match (e, clauses) ->
         after (go known e) (fun () ->
-            each (fun (p, body) -> go (without (Pat.binds pat_shape p) known) body) clauses)
+            each (fun (p, body) ->
+                after (pattern known p) (fun () -> go (without (Pat.binds pat_shape p) known) body))
+              clauses)
       | Function {params; deps; body} ->
         let ps = List.map snd params @ Option.to_list deps in
-        go (without (List.concat_map (Pat.binds pat_shape) ps) known) body
+        after (each (pattern known) ps) (fun () ->
+            go (without (List.concat_map (Pat.binds pat_shape) ps) known) body)
       | Recur {continue; forget; root; input; accs; body} ->
         after (go known input) (fun () ->
             after (each (fun (_, init) -> go known init) accs) (fun () ->
                 let ps = root :: List.map fst accs in
-                go (without (continue :: forget :: List.concat_map (Pat.binds pat_shape) ps) known) body))
+                after (each (pattern known) ps) (fun () ->
+                    go (without (continue :: forget :: List.concat_map (Pat.binds pat_shape) ps) known) body)))
       | Record {fields; rest} -> each (go known) (List.map snd fields @ Option.to_list rest)
       | Variant (_, fields) -> each (go known) (List.map snd fields)
       | Apply {f; args; deps} -> each (go known) (f :: List.map snd args @ Option.to_list deps)
@@ -2409,7 +2518,9 @@ end = struct
       | Var _ | Dep _ | Hole -> Done ()
     in
     let known = List.map (fun (name, value) -> name, fun () -> Done value) env in
-    after (go known program) (fun () -> Done (numerals, List.rev !problems))
+    after (go known program) (fun () ->
+        let unmatched = Type.exhaustive_read (Hashtbl.find_opt numerals.patterns) program in
+        Done (numerals, List.rev !problems @ unmatched))
 end
 
 (* The names in scope in every program, with their types and values: the

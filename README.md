@@ -355,5 +355,9 @@ runs: one bound outside any function's parameters, `recur`, or match, whose defi
 uses only what's known before running, and no dependencies. Numerals are read in a pass
 of their own, after checking and before running, which finds the values of only the
 variables notations need. A numeral its notation reads as something other than `#ok` is an
-error, which says what it read it as. (NOTE: numerals in patterns aren't read yet, so a
-pattern with one in a notation other than the naturals' doesn't match.)
+error, which says what it read it as.
+
+A numeral in a pattern matches as the pattern for what it's read as, which can't have a
+function in it. So patterns with numerals in other notations are only checked for
+exhaustiveness once they're read, and as checking is done by then, without closing any
+variant rows. Where they aren't exhaustive, a value none of them match evaluates to a hole.
