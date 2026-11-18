@@ -1465,7 +1465,7 @@ let values (program : path Type.expr) =
   let rec bindings env path (e : path Type.expr) =
     match e.expr with
     | Let {pat; defn; body} ->
-      begin match Runtime.define env pat defn with
+      begin match Runtime.finish (Runtime.define env pat defn) with
         | Some env' -> (path @ [0], show_bound pat env env') :: bindings env' (path @ [1]) body
         | None -> []
       end
@@ -1481,7 +1481,7 @@ let values (program : path Type.expr) =
     | _ -> path
   in
   let result =
-    match Runtime.show program.ty (Runtime.eval prelude.env program) with
+    match Runtime.show program.ty (Runtime.finish (Runtime.eval prelude.env program)) with
     | value -> value, Printf.sprintf "the %s %s" (Type.show program.ty) value
     | exception e -> let msg = "evaluation failed: " ^ Printexc.to_string e in msg, msg
   in

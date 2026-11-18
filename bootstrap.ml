@@ -1821,21 +1821,37 @@ end
 
 module Runtime : sig
   type value
+  (* Evaluation pauses every so many steps, giving back the rest of it, so
+     whatever runs it can stop there for a while *)
+  type 'a result = Done of 'a | Paused of (unit -> 'a result)
+  (* Runs the rest of an evaluation without stopping *)
+  val finish : 'a result -> 'a
   (* A value of a type, in its type's notations *)
   val show : Type.t -> value -> string
-  val eval : (string * value) list -> 'loc Type.expr -> value
+  val eval : (string * value) list -> 'loc Type.expr -> value result
   (* The environment within `let p = e in ...`, unless binding it depends on
      a hole *)
-  val define : (string * value) list -> 'loc Type.pat -> 'loc Type.expr -> (string * value) list option
+  val define : (string * value) list -> 'loc Type.pat -> 'loc Type.expr -> (string * value) list option result
   (* A record's field, which is a hole if the record is *)
   val field : value -> string -> value
 end = struct
+  type 'a result = Done of 'a | Paused of (unit -> 'a result)
+
+  let rec finish = function
+    | Done x -> x
+    | Paused rest -> finish (rest ())
+
+  let rec map f = function
+    | Done x -> Done (f x)
+    | Paused rest -> Paused (fun () -> map f (rest ()))
+
   type value =
       Record of (string * value) list
     | Variant of string * (string * value) list
-    (* A function, given its caller's dependencies and its arguments *)
-    | Closure of (value -> (string * value) list -> value)
-    | Native of ((string * value) list -> value)
+    (* A function, given its caller's dependencies, its arguments, and what
+       to do with what it returns *)
+    | Closure of (value -> (string * value) list -> (value -> value result) -> value result)
+    | Native of ((string * value) list -> (value -> value result) -> value result)
     | Roll of value
     (* The natural [n], &#succ(...&#zero), as a machine integer *)
     | Nat of int
@@ -1961,81 +1977,127 @@ end = struct
         Option.bind env (fun env -> bind env p (List.assoc name values)))
       (Some env) ps
 
-  let rec eval env node =
-    try step env node with Indeterminate -> Hole
+  (* Evaluation is in continuation-passing style, so it can pause anywhere,
+     giving back the rest. It pauses every so many steps, so that whatever
+     runs it can stop there for a while, and to unwind the stack, which would
+     otherwise grow with each step, as calls and returns aren't tail calls in
+     JavaScript. A step is evaluating a node or passing on a value. *)
+  let steps = 1000
+  let fuel = ref steps
 
-  and step env (node : _ Type.expr) =
+  let pause rest = fuel := steps; Paused rest
+
+  (* Passes [x] to [k], as a step *)
+  let return k x = if !fuel = 0 then pause (fun () -> k x) else (decr fuel; k x)
+
+  (* Evaluates [node], passing its value to [k]. Where evaluation needs to
+     know more about a hole than that it is one, the node's value is a hole
+     too. *)
+  let rec eval env (node : _ Type.expr) k =
+    if !fuel = 0 then pause (fun () -> eval env node k)
+    else begin
+      decr fuel;
+      if Type.is_error node.ty then return k Hole else step env node k
+    end
+
+  (* Evaluates fields in order *)
+  and fields env es k =
+    match es with
+    | [] -> return k []
+    | (name, e) :: es -> eval env e (fun value -> fields env es (fun values -> return k ((name, value) :: values)))
+
+  (* The value of [f], or a hole if it needs to know more about one *)
+  and known f k =
+    match f () with
+    | value -> return k value
+    | exception Indeterminate -> return k Hole
+
+  and step env (node : _ Type.expr) k =
     match node.expr with
-    | _ when Type.is_error node.ty -> Hole
-    | Expr.Record {fields; rest} ->
-      let fields = List.map (fun (name, e) -> name, eval env e) fields in
-      let rest =
-        match rest with
-        | Some e ->
-          List.filter (fun (name, _) -> not (List.mem_assoc name fields)) (fields_of (eval env e))
-        | None -> []
-      in
-      Record (fields @ rest)
+    | Expr.Record {fields = es; rest} ->
+      fields env es (fun values ->
+          match rest with
+          | Some e ->
+            eval env e (fun rest ->
+                known (fun () ->
+                    let more = List.filter (fun (name, _) -> not (List.mem_assoc name values)) (fields_of rest) in
+                    Record (values @ more))
+                  k)
+          | None -> return k (Record values))
 
-    | Expr.Field (e, name) -> List.assoc name (fields_of (eval env e))
+    | Expr.Field (e, name) -> eval env e (fun r -> known (fun () -> List.assoc name (fields_of r)) k)
 
-    | Expr.Variant (tag, fields) ->
-      Variant (tag, List.map (fun (name, e) -> name, eval env e) fields)
+    | Expr.Variant (tag, es) -> fields env es (fun values -> return k (Variant (tag, values)))
 
     | Expr.Match (e, clauses) ->
-      let value = eval env e in
-      let env, body =
-        Option.get (List.find_map (fun (p, body) ->
-            Option.map (fun env -> env, body) (bind env p value))
-            clauses)
-      in
-      eval env body
+      eval env e (fun value ->
+          match List.find_map (fun (p, body) -> Option.map (fun env -> env, body) (bind env p value)) clauses with
+          | found -> let env, body = Option.get found in eval env body k
+          | exception Indeterminate -> return k Hole)
 
     | Expr.Function {params; deps = pattern; body} ->
-      Closure (fun deps args ->
-          let inner = Option.get (bind_fields ((deps_name, deps) :: env) params args) in
-          let inner = match pattern with Some p -> Option.get (bind inner p deps) | None -> inner in
-          eval inner body)
+      return k (Closure (fun deps args k ->
+          match
+            let inner = Option.get (bind_fields ((deps_name, deps) :: env) params args) in
+            match pattern with Some p -> Option.get (bind inner p deps) | None -> inner
+          with
+          | inner -> eval inner body k
+          | exception Indeterminate -> return k Hole))
 
     | Expr.Apply {f; args; deps} ->
-      let f = eval env f in
-      let args = List.map (fun (name, e) -> name, eval env e) args in
-      begin match f with
-        | Native f -> f args
-        | Hole -> raise Indeterminate
-        | Closure f -> f (match deps with Some e -> eval env e | None -> Record []) args
-        | _ -> assert false
-      end
+      eval env f (fun f ->
+          fields env args (fun args ->
+              match f with
+              | Native f -> f args k
+              | Hole -> return k Hole
+              | Closure f ->
+                begin match deps with
+                  | Some e -> eval env e (fun deps -> f deps args k)
+                  | None -> f (Record []) args k
+                end
+              | _ -> assert false))
 
-    | Expr.Dep name -> List.assoc name (fields_of (List.assoc deps_name env))
+    | Expr.Dep name -> known (fun () -> List.assoc name (fields_of (List.assoc deps_name env))) k
 
-    | Expr.Var name -> List.assoc name env
+    | Expr.Var name -> return k (List.assoc name env)
 
-    | Expr.Let {pat; defn; body} -> eval (Option.get (bind env pat (eval env defn))) body
+    | Expr.Let {pat; defn; body} ->
+      eval env defn (fun value ->
+          match bind env pat value with
+          | env -> eval (Option.get env) body k
+          | exception Indeterminate -> return k Hole)
 
-    | Expr.Roll e -> roll (eval env e)
+    | Expr.Roll e -> eval env e (fun value -> return k (roll value))
 
-    | Expr.The (_, e) | Expr.Abstract (_, e) | Expr.Alias (_, _, e) -> eval env e
+    | Expr.The (_, e) | Expr.Abstract (_, e) | Expr.Alias (_, _, e) -> eval env e k
 
     (* Unlike a closure, keeps the enclosing function's dependencies *)
     | Expr.Recur {continue; forget; root; input; accs; body} ->
-      let identity = Native (fun args -> List.assoc (label 0) args) in
+      let identity = Native (fun args k -> return k (List.assoc (label 0) args)) in
       let accs = List.mapi (fun i (p, init) -> label (i + 1), p, init) accs in
       (* The first argument is a layer of e, which root matches unrolled *)
-      let rec loop args =
+      let rec loop args k =
         let env = (continue, Native loop) :: (forget, identity) :: env in
         let layer = match unfold (List.assoc (label 0) args) with Roll value -> value | hole -> hole in
-        let env = Option.get (bind env root layer) in
-        eval (Option.get (bind_fields env (List.map (fun (name, p, _) -> name, p) accs) args)) body
+        match
+          let env = Option.get (bind env root layer) in
+          Option.get (bind_fields env (List.map (fun (name, p, _) -> name, p) accs) args)
+        with
+        | env -> eval env body k
+        | exception Indeterminate -> return k Hole
       in
-      loop ((label 0, eval env input) :: List.map (fun (name, _, init) -> name, eval env init) accs)
+      eval env input (fun input ->
+          fields env (List.map (fun (name, _, init) -> name, init) accs) (fun inits ->
+              loop ((label 0, input) :: inits) k))
 
-    | Expr.Numeral n -> Nat n
+    | Expr.Numeral n -> return k (Nat n)
 
-    | Expr.Hole -> Hole
+    | Expr.Hole -> return k Hole
+
+  let eval env node = eval env node (fun value -> Done value)
 
   let define env pat defn =
-    try bind env pat (eval env defn) with Indeterminate -> None
+    map (fun value -> try bind env pat value with Indeterminate -> None) (eval env defn)
 
   let field value name =
     try List.assoc name (fields_of value) with Indeterminate -> Hole
@@ -2066,12 +2128,12 @@ let load_prelude source =
   | expr, [] ->
     match (Type.prune expr.ty).shape with
     | Record {fields; _} ->
-      let value = Runtime.eval [] expr in
+      let value = Runtime.finish (Runtime.eval [] expr) in
       Ok {vars = fields; env = List.map (fun (name, _) -> name, Runtime.field value name) fields}
     | _ -> Error ("the prelude must be a record, but it's a " ^ Type.show expr.ty)
 
 let run prelude code =
   match check ~vars:prelude.vars (Parsing.parse code) with
   | exception Parsing.Syntax_error {pos; msg; _} -> Error (Parsing.describe code pos msg)
-  | e, [] -> Ok (Printf.sprintf "the %s %s" (Type.show e.ty) (Runtime.show e.ty (Runtime.eval prelude.env e)))
+  | e, [] -> Ok (Printf.sprintf "the %s %s" (Type.show e.ty) (Runtime.show e.ty (Runtime.finish (Runtime.eval prelude.env e))))
   | _, errors -> Error (describe_errors code errors)
