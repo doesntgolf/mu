@@ -1333,12 +1333,111 @@ let trim_end s =
 (* Set below, once drawing the whole workspace is defined *)
 let redraw = ref (fun () -> ())
 
+(* The names a pattern binds, with their types *)
+let rec bound_types (p : path Type.pat) =
+  match p.pat with
+  | Var name -> [name, p.ty]
+  | Wildcard | Numeral _ -> []
+  | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> bound_types q) fields
+  | Roll q | The (_, q) | Or (q, _) -> bound_types q
+
+(* Evaluating the program. Its values are found in order: those bound by
+   its top-level lets, then the whole program's, each shown by the path of
+   its binding, or of the final body. It runs a slice of time at a time, so
+   the browser can take input in between. *)
+type evaluation = {
+  slots : path list; (* where values go *)
+  mutable found : (path * (string * string)) list; (* each with a tooltip *)
+  mutable rest : (unit -> unit Runtime.result) option; (* what's left, unless it's done *)
+}
+
+(* Evaluates [r], then [f] of its value *)
+let rec after (r : _ Runtime.result) f =
+  match r with
+  | Done x -> f x
+  | Paused rest -> Runtime.Paused (fun () -> after (rest ()) f)
+
+let evaluation (program : path Type.expr) =
+  let rec slots path (e : path Type.expr) =
+    match e.expr with
+    | Let {body; _} -> (path @ [0]) :: slots (path @ [1]) body
+    | Abstract (_, body) -> slots (path @ [0]) body
+    | Alias (_, _, body) -> slots (path @ [1]) body
+    | _ -> [path]
+  in
+  let ev = {slots = slots [] program; found = []; rest = None} in
+  let found path shown tooltip = ev.found <- (path, (shown, tooltip)) :: ev.found in
+  let show_bound pat env env' =
+    let bound = List.filteri (fun i _ -> i < List.length env' - List.length env) env' in
+    let types = bound_types pat in
+    let show name v = Runtime.show (Option.value (List.assoc_opt name types) ~default:(Type.empty ())) v in
+    String.concat ", " (List.rev_map (fun (name, v) -> name ^ " = " ^ show name v) bound)
+  in
+  (* The whole program's value, which has its type in its tooltip *)
+  let result value =
+    let shown = Runtime.show program.ty value in
+    found (List.nth ev.slots (List.length ev.slots - 1)) shown
+      (Printf.sprintf "the %s %s" (Type.show program.ty) shown);
+    Runtime.Done ()
+  in
+  let rec go env path (e : path Type.expr) =
+    match e.expr with
+    | Let {pat; defn; body} ->
+      after (Runtime.define env pat defn) (function
+          | Some env' ->
+            let shown = show_bound pat env env' in
+            found (path @ [0]) shown shown;
+            go env' (path @ [1]) body
+          | None -> result Runtime.hole)
+    | Abstract (_, body) -> go env (path @ [0]) body
+    | Alias (_, _, body) -> go env (path @ [1]) body
+    | _ -> after (Runtime.eval env e) result
+  in
+  ev.rest <- Some (fun () -> go prelude.env [] program);
+  ev
+
+let now () = Js.to_float (new%js Js.date_now)##getTime
+
+(* How long evaluation runs before the browser gets a turn, in milliseconds *)
+let slice = 10.
+
+(* Runs the evaluation for a slice of time, or until it's done. If it fails,
+   why is shown in place of the value it was finding. *)
+let run ev =
+  let deadline = now () +. slice in
+  let rec go : unit Runtime.result -> unit = function
+    | Done () -> ev.rest <- None
+    | Paused rest -> if now () >= deadline then ev.rest <- Some rest else go (rest ())
+  in
+  Option.iter (fun rest ->
+      try go (rest ()) with e ->
+        ev.rest <- None;
+        let msg = "evaluation failed: " ^ Printexc.to_string e in
+        Option.iter (fun path -> ev.found <- (path, (msg, msg)) :: ev.found)
+          (List.find_opt (fun path -> not (List.mem_assoc path ev.found)) ev.slots))
+    ev.rest
+
+(* The elements values are shown in, by path, as last drawn, so they can be
+   filled in as they're found *)
+let slot_elements : (path * Dom_html.element Js.t) list ref = ref []
+
+(* Shows the value for a slot, or that it's still being found *)
+let fill_slot ev path (el : Dom_html.element Js.t) =
+  let shown, tooltip, name =
+    match List.assoc_opt path ev.found with
+    | Some (shown, tooltip) -> shown, tooltip, "value"
+    | None when ev.rest <> None -> "…", "evaluating", "value pending"
+    | None -> "", "", "value"
+  in
+  el##.className := Js.string name;
+  el##.title := Js.string tooltip;
+  el##.textContent := Js.some (Js.string shown)
+
 (* Each value is shown in the gutter, level with the line its node starts *)
-let value (s, title) =
+let slot ev path =
   let el = Dom_html.createSpan doc in
-  el##.className := Js.string "value";
-  el##.title := Js.string title;
-  Dom.appendChild el (text s);
+  fill_slot ev path el;
+  slot_elements := (path, el) :: !slot_elements;
   (el :> Dom.node Js.t)
 
 (* A type error, in a block under the line it's on *)
@@ -1351,7 +1450,7 @@ let problem_block indent msg =
 (* The values and type errors to show by path, and whether the cell has been
    put in yet *)
 type context = {
-  values : (path * (string * string)) list;
+  evaluation : evaluation;
   problems : (path * string) list;
   mutable placed : bool;
 }
@@ -1433,7 +1532,7 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
           put g (List.nth breaks i);
           let p = path @ [i] in
           cell (Before p);
-          Option.iter (fun v -> Dom.appendChild !line (value v)) (List.assoc_opt p ctx.values);
+          if List.mem p ctx.evaluation.slots then Dom.appendChild !line (slot ctx.evaluation p);
           Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) p child);
           cell (After p);
           after_block := is_block child;
@@ -1443,50 +1542,6 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
     if bracketed then put (String.trim g) (closing_break node) else put g None;
     flush ();
     (el :> Dom.node Js.t)
-
-(* The names a pattern binds, with their types *)
-let rec bound_types (p : path Type.pat) =
-  match p.pat with
-  | Var name -> [name, p.ty]
-  | Wildcard | Numeral _ -> []
-  | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> bound_types q) fields
-  | Roll q | The (_, q) | Or (q, _) -> bound_types q
-
-(* The values bound by the program's top-level lets, and the value of the
-   whole program, by the paths of the bindings and the final body. Each has
-   a tooltip, which for the whole program includes its type. *)
-let values (program : path Type.expr) =
-  let show_bound pat env env' =
-    let bound = List.filteri (fun i _ -> i < List.length env' - List.length env) env' in
-    let types = bound_types pat in
-    let show name v = Runtime.show (Option.value (List.assoc_opt name types) ~default:(Type.empty ())) v in
-    String.concat ", " (List.rev_map (fun (name, v) -> name ^ " = " ^ show name v) bound)
-  in
-  let rec bindings env path (e : path Type.expr) =
-    match e.expr with
-    | Let {pat; defn; body} ->
-      begin match Runtime.finish (Runtime.define env pat defn) with
-        | Some env' -> (path @ [0], show_bound pat env env') :: bindings env' (path @ [1]) body
-        | None -> []
-      end
-    | Abstract (_, body) -> bindings env (path @ [0]) body
-    | Alias (_, _, body) -> bindings env (path @ [1]) body
-    | _ -> []
-  in
-  let rec body path (e : path Type.expr) =
-    match e.expr with
-    | Let {body = b; _} -> body (path @ [1]) b
-    | Abstract (_, b) -> body (path @ [0]) b
-    | Alias (_, _, b) -> body (path @ [1]) b
-    | _ -> path
-  in
-  let result =
-    match Runtime.show program.ty (Runtime.finish (Runtime.eval prelude.env program)) with
-    | value -> value, Printf.sprintf "the %s %s" (Type.show program.ty) value
-    | exception e -> let msg = "evaluation failed: " ^ Printexc.to_string e in msg, msg
-  in
-  let bound = List.filter (fun (_, v) -> v <> "") (bindings prelude.env [] program) in
-  (body [] program, result) :: List.map (fun (path, v) -> path, (v, v)) bound
 
 (* The cell's text and selection, as the browser has them *)
 let read_cell st cell =
@@ -1525,17 +1580,63 @@ let show_cell st cell =
   selection##removeAllRanges;
   selection##addRange range
 
+(* The program as last checked, with its type errors and its evaluation,
+   which are only found again when it changes *)
+type analysis = {
+  of_doc : expr;
+  program : path Type.expr;
+  problems : (path * string) list;
+  evaluation : evaluation;
+}
+
+let analysis = ref None
+
+(* Calls [f] once the browser has had a turn. A message is used, since
+   setTimeout waits at least 4ms once it's called repeatedly. *)
+let soon =
+  let waiting = Queue.create () in
+  let channel = Js.Unsafe.new_obj Js.Unsafe.global##._MessageChannel [||] in
+  channel##.port1##.onmessage := Js.wrap_callback (fun _ -> (Queue.pop waiting) ());
+  fun f ->
+    Queue.push f waiting;
+    channel##.port2##postMessage 0
+
+(* Runs the evaluation a slice at a time, while it's still the program's,
+   filling in values as they're found *)
+let rec continue_later ev =
+  soon (fun () ->
+      match !analysis with
+      | Some a when a.evaluation == ev ->
+        run ev;
+        List.iter (fun (path, el) -> fill_slot ev path el) !slot_elements;
+        if ev.rest <> None then continue_later ev
+      | _ -> ())
+
+(* Checks the program and starts evaluating it, if it's changed. Its first
+   slice runs now, so values found quickly are drawn straight away. *)
+let analyse st =
+  match !analysis with
+  | Some a when a.of_doc == st.doc -> a
+  | _ ->
+    let program, errors =
+      match locate [] (root st) with
+      | E located -> check ~vars:prelude.vars located
+      | _ -> invalid_arg "analyse"
+    in
+    let problems = List.map (fun (path, problem) -> path, Type.describe problem) errors in
+    let a = {of_doc = st.doc; program; problems; evaluation = evaluation program} in
+    analysis := Some a;
+    run a.evaluation;
+    if a.evaluation.rest <> None then continue_later a.evaluation;
+    a
+
 let draw st =
-  let program, errors =
-    match locate [] (root st) with
-    | E located -> check ~vars:prelude.vars located
-    | _ -> invalid_arg "draw"
-  in
+  let {program; problems; evaluation; _} = analyse st in
   let root = E program in
   let editor = Dom_html.getElementById "editor" in
   editor##.innerHTML := Js.string "";
-  let problems = List.map (fun (path, problem) -> path, Type.describe problem) errors in
-  let ctx = {values = values program; problems; placed = false} in
+  slot_elements := [];
+  let ctx = {evaluation; problems; placed = false} in
   let cell at =
     match st.editing with
     | Some cell when cell.at = at ->
@@ -1543,7 +1644,7 @@ let draw st =
       Dom.appendChild editor st.area
     | _ -> ()
   in
-  Option.iter (fun v -> Dom.appendChild editor (value v)) (List.assoc_opt [] ctx.values);
+  if List.mem [] evaluation.slots then Dom.appendChild editor (slot evaluation []);
   cell (Before []);
   let pending = ref [] in
   Dom.appendChild editor (render st ctx ~report:(fun msg -> pending := msg :: !pending) [] root);

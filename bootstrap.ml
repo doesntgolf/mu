@@ -1834,6 +1834,8 @@ module Runtime : sig
   val define : (string * value) list -> 'loc Type.pat -> 'loc Type.expr -> (string * value) list option result
   (* A record's field, which is a hole if the record is *)
   val field : value -> string -> value
+  (* What isn't known, like the value of a hole *)
+  val hole : value
 end = struct
   type 'a result = Done of 'a | Paused of (unit -> 'a result)
 
@@ -2098,6 +2100,8 @@ end = struct
 
   let define env pat defn =
     map (fun value -> try bind env pat value with Indeterminate -> None) (eval env defn)
+
+  let hole = Hole
 
   let field value name =
     try List.assoc name (fields_of value) with Indeterminate -> Hole
