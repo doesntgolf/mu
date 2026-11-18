@@ -1826,12 +1826,26 @@ module Runtime : sig
   type 'a result = Done of 'a | Paused of (unit -> 'a result)
   (* Runs the rest of an evaluation without stopping *)
   val finish : 'a result -> 'a
+  (* An evaluation, then [f] of its result *)
+  val after : 'a result -> ('a -> 'b result) -> 'b result
   (* A value of a type, in its type's notations *)
   val show : Type.t -> value -> string
-  val eval : (string * value) list -> 'loc Type.expr -> value result
+  (* Whether two values are the same, as far as can be told cheaply: those
+     with no functions in them if they're equal within a budget of steps,
+     and functions only if they're one value *)
+  val same : value -> value -> bool
+  (* Code outside any function runs at most once each time the program is
+     evaluated, so its nodes' values can be kept between evaluations. A
+     cache gives the value of a node in an environment, which the function
+     it's passed finds, evaluating the node's parts on their own, each
+     through the cache. *)
+  type 'loc cache = 'loc Type.expr -> (string * value) list -> (unit -> value result) -> value result
+  val eval : ?cache:'loc cache -> (string * value) list -> 'loc Type.expr -> value result
   (* The environment within `let p = e in ...`, unless binding it depends on
      a hole *)
-  val define : (string * value) list -> 'loc Type.pat -> 'loc Type.expr -> (string * value) list option result
+  val define :
+    ?cache:'loc cache -> (string * value) list -> 'loc Type.pat -> 'loc Type.expr ->
+    (string * value) list option result
   (* A record's field, which is a hole if the record is *)
   val field : value -> string -> value
   (* What isn't known, like the value of a hole *)
@@ -1843,9 +1857,10 @@ end = struct
     | Done x -> x
     | Paused rest -> finish (rest ())
 
-  let rec map f = function
-    | Done x -> Done (f x)
-    | Paused rest -> Paused (fun () -> map f (rest ()))
+  let rec after r f =
+    match r with
+    | Done x -> f x
+    | Paused rest -> Paused (fun () -> after (rest ()) f)
 
   type value =
       Record of (string * value) list
@@ -1936,6 +1951,24 @@ end = struct
     aux ty value;
     Buffer.contents buf
 
+  let same a b =
+    let budget = ref 1000 in
+    let rec go a b =
+      a == b
+      || (decr budget; !budget > 0)
+         && match a, b with
+         | Record xs, Record ys -> fields xs ys
+         | Variant (s, xs), Variant (t, ys) -> String.equal s t && fields xs ys
+         | Roll x, Roll y -> go x y
+         | Nat m, Nat n -> m = n
+         | Hole, Hole -> true
+         | _ -> false
+    and fields xs ys =
+      List.compare_lengths xs ys = 0
+      && List.for_all2 (fun (m, x) (n, y) -> String.equal m n && go x y) xs ys
+    in
+    go a b
+
   (* Programs are well typed and patterns exhaustive, except where marked as
      erroneous, which evaluates to a hole. So evaluation can't go wrong: the
      failures below are assertions. *)
@@ -1992,6 +2025,8 @@ end = struct
   (* Passes [x] to [k], as a step *)
   let return k x = if !fuel = 0 then pause (fun () -> k x) else (decr fuel; k x)
 
+  type 'loc cache = 'loc Type.expr -> (string * value) list -> (unit -> value result) -> value result
+
   (* Evaluates [node], passing its value to [k]. Where evaluation needs to
      know more about a hole than that it is one, the node's value is a hole
      too. *)
@@ -1999,14 +2034,14 @@ end = struct
     if !fuel = 0 then pause (fun () -> eval env node k)
     else begin
       decr fuel;
-      if Type.is_error node.ty then return k Hole else step env node k
+      if Type.is_error node.ty then return k Hole else step eval env node k
     end
 
-  (* Evaluates fields in order *)
-  and fields env es k =
+  (* Evaluates fields in order, each with [part] *)
+  and fields part env es k =
     match es with
     | [] -> return k []
-    | (name, e) :: es -> eval env e (fun value -> fields env es (fun values -> return k ((name, value) :: values)))
+    | (name, e) :: es -> part env e (fun value -> fields part env es (fun values -> return k ((name, value) :: values)))
 
   (* The value of [f], or a hole if it needs to know more about one *)
   and known f k =
@@ -2014,27 +2049,29 @@ end = struct
     | value -> return k value
     | exception Indeterminate -> return k Hole
 
-  and step env (node : _ Type.expr) k =
+  (* Evaluates [node], its parts with [part], and the bodies of functions
+     and recurs with [eval] *)
+  and step part env (node : _ Type.expr) k =
     match node.expr with
     | Expr.Record {fields = es; rest} ->
-      fields env es (fun values ->
+      fields part env es (fun values ->
           match rest with
           | Some e ->
-            eval env e (fun rest ->
+            part env e (fun rest ->
                 known (fun () ->
                     let more = List.filter (fun (name, _) -> not (List.mem_assoc name values)) (fields_of rest) in
                     Record (values @ more))
                   k)
           | None -> return k (Record values))
 
-    | Expr.Field (e, name) -> eval env e (fun r -> known (fun () -> List.assoc name (fields_of r)) k)
+    | Expr.Field (e, name) -> part env e (fun r -> known (fun () -> List.assoc name (fields_of r)) k)
 
-    | Expr.Variant (tag, es) -> fields env es (fun values -> return k (Variant (tag, values)))
+    | Expr.Variant (tag, es) -> fields part env es (fun values -> return k (Variant (tag, values)))
 
     | Expr.Match (e, clauses) ->
-      eval env e (fun value ->
+      part env e (fun value ->
           match List.find_map (fun (p, body) -> Option.map (fun env -> env, body) (bind env p value)) clauses with
-          | found -> let env, body = Option.get found in eval env body k
+          | found -> let env, body = Option.get found in part env body k
           | exception Indeterminate -> return k Hole)
 
     | Expr.Function {params; deps = pattern; body} ->
@@ -2047,14 +2084,14 @@ end = struct
           | exception Indeterminate -> return k Hole))
 
     | Expr.Apply {f; args; deps} ->
-      eval env f (fun f ->
-          fields env args (fun args ->
+      part env f (fun f ->
+          fields part env args (fun args ->
               match f with
               | Native f -> f args k
               | Hole -> return k Hole
               | Closure f ->
                 begin match deps with
-                  | Some e -> eval env e (fun deps -> f deps args k)
+                  | Some e -> part env e (fun deps -> f deps args k)
                   | None -> f (Record []) args k
                 end
               | _ -> assert false))
@@ -2064,14 +2101,14 @@ end = struct
     | Expr.Var name -> return k (List.assoc name env)
 
     | Expr.Let {pat; defn; body} ->
-      eval env defn (fun value ->
+      part env defn (fun value ->
           match bind env pat value with
-          | env -> eval (Option.get env) body k
+          | env -> part (Option.get env) body k
           | exception Indeterminate -> return k Hole)
 
-    | Expr.Roll e -> eval env e (fun value -> return k (roll value))
+    | Expr.Roll e -> part env e (fun value -> return k (roll value))
 
-    | Expr.The (_, e) | Expr.Abstract (_, e) | Expr.Alias (_, _, e) -> eval env e k
+    | Expr.The (_, e) | Expr.Abstract (_, e) | Expr.Alias (_, _, e) -> part env e k
 
     (* Unlike a closure, keeps the enclosing function's dependencies *)
     | Expr.Recur {continue; forget; root; input; accs; body} ->
@@ -2088,18 +2125,27 @@ end = struct
         | env -> eval env body k
         | exception Indeterminate -> return k Hole
       in
-      eval env input (fun input ->
-          fields env (List.map (fun (name, _, init) -> name, init) accs) (fun inits ->
+      part env input (fun input ->
+          fields part env (List.map (fun (name, _, init) -> name, init) accs) (fun inits ->
               loop ((label 0, input) :: inits) k))
 
     | Expr.Numeral n -> return k (Nat n)
 
     | Expr.Hole -> return k Hole
 
-  let eval env node = eval env node (fun value -> Done value)
+  (* Evaluates a node outside any function, through [cache] *)
+  let rec outside cache env (node : _ Type.expr) =
+    cache node env (fun () ->
+        if Type.is_error node.ty then Done Hole
+        else step (fun env part k -> after (outside cache env part) k) env node (fun value -> Done value))
 
-  let define env pat defn =
-    map (fun value -> try bind env pat value with Indeterminate -> None) (eval env defn)
+  let eval ?cache env node =
+    match cache with
+    | Some cache -> outside cache env node
+    | None -> eval env node (fun value -> Done value)
+
+  let define ?cache env pat defn =
+    after (eval ?cache env defn) (fun value -> Done (try bind env pat value with Indeterminate -> None))
 
   let hole = Hole
 

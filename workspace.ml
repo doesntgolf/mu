@@ -1351,13 +1351,119 @@ type evaluation = {
   mutable rest : (unit -> unit Runtime.result) option; (* what's left, unless it's done *)
 }
 
-(* Evaluates [r], then [f] of its value *)
-let rec after (r : _ Runtime.result) f =
-  match r with
-  | Done x -> f x
-  | Paused rest -> Runtime.Paused (fun () -> after (rest ()) f)
+(* The free variables of each node, by path *)
+let free_variables (program : path Type.expr) =
+  let table = Hashtbl.create 64 in
+  let names p = List.map fst (bound_types p) in
+  let union = List.fold_left (List.fold_left (fun acc v -> if List.mem v acc then acc else v :: acc)) [] in
+  let without bound vars = List.filter (fun v -> not (List.mem v bound)) vars in
+  let rec go (e : path Type.expr) =
+    let all es = union (List.map go es) in
+    let vars =
+      match e.expr with
+      | Var name -> [name]
+      | Dep _ | Numeral _ | Hole -> []
+      | Record {fields; rest} -> all (List.map snd fields @ Option.to_list rest)
+      | Field (e, _) | Roll e | The (_, e) | Abstract (_, e) | Alias (_, _, e) -> go e
+      | Variant (_, fields) -> all (List.map snd fields)
+      | Match (e, clauses) -> union (go e :: List.map (fun (p, body) -> without (names p) (go body)) clauses)
+      | Function {params; deps; body} ->
+        without (List.concat_map (fun (_, p) -> names p) params @ Option.fold ~none:[] ~some:names deps) (go body)
+      | Apply {f; args; deps} -> all (f :: List.map snd args @ Option.to_list deps)
+      | Let {pat; defn; body} -> union [go defn; without (names pat) (go body)]
+      | Recur {continue; forget; root; input; accs; body} ->
+        let bound = continue :: forget :: names root @ List.concat_map (fun (p, _) -> names p) accs in
+        union (go input :: List.map (fun (_, init) -> go init) accs @ [without bound (go body)])
+    in
+    Hashtbl.replace table e.loc vars;
+    vars
+  in
+  ignore (go program);
+  table
 
-let evaluation (program : path Type.expr) =
+(* Values of the program's nodes outside any function, kept between
+   evaluations. A node's entries are found by the node in the program as
+   edited, which edits elsewhere leave as it is, and each holds while the
+   values of the node's free variables, and where its type errors are, are
+   the same. *)
+module Nodes = Hashtbl.Make (struct
+    type t = expr
+    let equal = ( == )
+    let hash = Hashtbl.hash
+  end)
+
+type entry = {
+  inputs : (string * Runtime.value option) list;
+  errors : path list; (* within the node *)
+  mutable state : Runtime.value Runtime.result; (* the value, or the rest of finding it *)
+  mutable used : int; (* the last evaluation it was used in *)
+}
+
+let entries : entry list Nodes.t = Nodes.create 256
+
+(* Finished evaluations are counted, so entries not used lately can be
+   dropped. Those used by evaluations since the last finished one are
+   marked with the next number. *)
+let generation = ref 0
+
+(* Keeps an entry's state up to date with its evaluation, so a later
+   evaluation can carry on with it *)
+let rec track entry (r : Runtime.value Runtime.result) =
+  entry.state <- r;
+  match r with
+  | Done _ -> r
+  | Paused rest -> Paused (fun () -> track entry (rest ()))
+
+(* Once an evaluation finishes, drops the entries neither it nor the one
+   that finished before it used, which are kept for undo *)
+let prune () =
+  Nodes.filter_map_inplace (fun _ es ->
+      match List.filter (fun entry -> entry.used >= !generation - 1) es with
+      | [] -> None
+      | es -> Some es)
+    entries;
+  incr generation
+
+(* The cache for evaluating the program [doc], which was checked as
+   [program], with type errors at [errors] *)
+let cache doc (program : path Type.expr) errors : path Runtime.cache =
+  let free = free_variables program in
+  let same (m, x) (n, y) =
+    String.equal m n
+    && match x, y with Some x, Some y -> Runtime.same x y | None, None -> true | _ -> false
+  in
+  fun node env compute ->
+    match find untyped (E doc) node.loc with
+    | Some (E e) ->
+      let inputs = List.map (fun name -> name, List.assoc_opt name env) (Hashtbl.find free node.loc) in
+      let n = List.length node.loc in
+      let errors =
+        List.filter_map (fun path ->
+            if List.take n path = node.loc then Some (List.drop n path) else None)
+          errors
+      in
+      let existing = Option.value (Nodes.find_opt entries e) ~default:[] in
+      let fits entry =
+        List.compare_lengths entry.inputs inputs = 0
+        && List.for_all2 same entry.inputs inputs && entry.errors = errors
+      in
+      let entry =
+        match List.find_opt fits existing with
+        | Some entry -> entry
+        | None ->
+          let entry = {inputs; errors; state = Paused compute; used = !generation} in
+          Nodes.replace entries e (entry :: existing);
+          entry
+      in
+      entry.used <- !generation;
+      begin match entry.state with
+        | Done _ as r -> r
+        | Paused rest -> track entry (rest ())
+      end
+    | _ -> compute ()
+
+let evaluation doc (program : path Type.expr) errors =
+  let cache = cache doc program errors in
   let rec slots path (e : path Type.expr) =
     match e.expr with
     | Let {body; _} -> (path @ [0]) :: slots (path @ [1]) body
@@ -1378,12 +1484,13 @@ let evaluation (program : path Type.expr) =
     let shown = Runtime.show program.ty value in
     found (List.nth ev.slots (List.length ev.slots - 1)) shown
       (Printf.sprintf "the %s %s" (Type.show program.ty) shown);
+    prune ();
     Runtime.Done ()
   in
   let rec go env path (e : path Type.expr) =
     match e.expr with
     | Let {pat; defn; body} ->
-      after (Runtime.define env pat defn) (function
+      Runtime.after (Runtime.define ~cache env pat defn) (function
           | Some env' ->
             let shown = show_bound pat env env' in
             found (path @ [0]) shown shown;
@@ -1391,7 +1498,7 @@ let evaluation (program : path Type.expr) =
           | None -> result Runtime.hole)
     | Abstract (_, body) -> go env (path @ [0]) body
     | Alias (_, _, body) -> go env (path @ [1]) body
-    | _ -> after (Runtime.eval env e) result
+    | _ -> Runtime.after (Runtime.eval ~cache env e) result
   in
   ev.rest <- Some (fun () -> go prelude.env [] program);
   ev
@@ -1624,7 +1731,7 @@ let analyse st =
       | _ -> invalid_arg "analyse"
     in
     let problems = List.map (fun (path, problem) -> path, Type.describe problem) errors in
-    let a = {of_doc = st.doc; program; problems; evaluation = evaluation program} in
+    let a = {of_doc = st.doc; program; problems; evaluation = evaluation st.doc program (List.map fst errors)} in
     analysis := Some a;
     run a.evaluation;
     if a.evaluation.rest <> None then continue_later a.evaluation;
