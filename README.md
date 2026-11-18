@@ -361,3 +361,9 @@ A numeral in a pattern matches as the pattern for what it's read as, which can't
 function in it. So patterns with numerals in other notations are only checked for
 exhaustiveness once they're read, and as checking is done by then, without closing any
 variant rows. Where they aren't exhaustive, a value none of them match evaluates to a hole.
+
+A numeral's type takes note of its notation, and unifying types takes the union of their
+notes, so values of the type are shown in it: by its `.show`, as a numeral. So with the
+`int` above, `{-3 using int, 4 using int}` is shown as `{-3, 4}`, rather than as the tags it's
+made of. Notes only travel with types, though, so a function that builds a new value from
+scratch, like one that negates an integer by matching on it, gives a type without them.

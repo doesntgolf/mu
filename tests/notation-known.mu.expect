@@ -1,1 +1,1 @@
-the {[#a, ..], [#off, #on], [#off, #on]} {#a, #off, #on}
+the {[#a, ..], [#off, #on], [#off, #on]} {#a, 0, 1}

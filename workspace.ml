@@ -869,6 +869,14 @@ type cell = {
   before : expr; (* the program when editing began, for undo *)
 }
 
+(* The notations a numeral can be chosen to be in, as a menu under it, with
+   one picked out *)
+type menu = {
+  where : path;
+  choices : (string * string list) option list; (* with None for the naturals' own *)
+  mutable picked : int;
+}
+
 type state = {
   mutable doc : expr;
   mutable cursor : path; (* the selected node *)
@@ -876,6 +884,7 @@ type state = {
   mutable message : string;
   mutable undo : expr list;
   area : Dom_html.element Js.t; (* the cell's element, kept across redraws *)
+  mutable menu : menu option;
 }
 
 let root st = E st.doc
@@ -1162,6 +1171,78 @@ let change st root cursor =
   st.message <- "";
   save st
 
+(* Choosing a numeral's notation *)
+
+let numeral_at st path =
+  match get untyped (root st) path with
+  | E {expr = Numeral n; _} | P {pat = Numeral n; _} -> Some n
+  | _ -> None
+
+(* The notations the numeral at [path] could be in: the variables known
+   before running in scope there, and fields within them a few deep, which
+   are notations for the type it needs. That's found with a hole, or a
+   wildcard, in its place. *)
+let notations st path =
+  let blank = update (root st) path (function E _ -> E hole_expr | P _ -> P wildcard | node -> node) in
+  let found = ref None in
+  begin match locate [] blank with
+    | E located ->
+      ignore (check ~vars:prelude.vars located ~holes:(fun loc known expected ->
+          if loc = path then found := Some (known, expected)))
+    | _ -> ()
+  end;
+  match !found with
+  | None -> []
+  | Some (known, expected) ->
+    let wanted = Type.notation expected in
+    let rec within depth name fields ty =
+      let inner =
+        match Type.row_of `Record ty with
+        | Some row when depth > 0 ->
+          let fields' = fst (Type.flatten `Record row) in
+          List.concat_map (fun (field, ty) -> within (depth - 1) name (fields @ [field]) ty)
+            (List.filteri (fun i (field, _) -> not (List.mem_assoc field (List.take i fields'))) fields')
+        | _ -> []
+      in
+      (if Type.fits wanted ty then [name, fields] else []) @ inner
+    in
+    List.concat_map (fun (name, ty) -> within 2 name [] (Type.instantiate ty)) known
+
+(* Opens the menu of notations for the selected numeral, if it is one *)
+let open_menu st =
+  match numeral_at st st.cursor with
+  | Some n ->
+    let choices = None :: List.map Option.some (notations st st.cursor) in
+    let choices = if List.mem n.notation choices then choices else choices @ [n.notation] in
+    let picked = Option.value (List.find_index (( = ) n.notation) choices) ~default:0 in
+    st.menu <- Some {where = st.cursor; choices; picked}
+  | None -> st.message <- "only a numeral has a notation to choose"
+
+(* Puts the numeral the menu is for in the notation picked *)
+let choose st m =
+  st.menu <- None;
+  let notation = List.nth m.choices m.picked in
+  let root =
+    update (root st) m.where (function
+        | E ({expr = Numeral n; _} as e) -> E {e with expr = Numeral {n with notation}}
+        | P ({pat = Numeral n; _} as p) -> P {p with pat = Numeral {n with notation}}
+        | node -> node)
+  in
+  change st root m.where
+
+let menu_key st m key =
+  let count = List.length m.choices in
+  match key with
+  | "ArrowDown" | "j" -> m.picked <- (m.picked + 1) mod count; true
+  | "ArrowUp" | "k" -> m.picked <- (m.picked + count - 1) mod count; true
+  | "Enter" -> choose st m; true
+  | "Escape" | "n" -> st.menu <- None; true
+  | _ -> st.menu <- None; false
+
+let choice_label = function
+  | None -> "none: a natural number"
+  | Some (name, fields) -> String.concat "." (name :: fields)
+
 (* Rows are a record's entries, a match's clauses, a recur's accumulators,
    and the bindings of a chain of lets, which can be rearranged *)
 let is_row = function Entry _ | Clause _ | Binding _ | Acc _ -> true | _ -> false
@@ -1344,14 +1425,6 @@ let trim_end s =
 (* Set below, once drawing the whole workspace is defined *)
 let redraw = ref (fun () -> ())
 
-(* The names a pattern binds, with their types *)
-let rec bound_types (p : path Type.pat) =
-  match p.pat with
-  | Var name -> [name, p.ty]
-  | Wildcard | Numeral _ -> []
-  | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> bound_types q) fields
-  | Roll q | The (_, q) | Or (q, _) -> bound_types q
-
 (* What a slot shows: a value, or for a function, an input for arguments
    to call it with, and what it returns. If the function's body is shown,
    with its bindings' values, it returns its last expression's, at
@@ -1525,16 +1598,24 @@ let arguments key : (expr, string) result =
 let evaluation doc (program : path Type.expr) errors =
   let ev = {slots = layout [] 0 [] program; found = []; calls = []; problems = []; rest = None} in
   let found path shown tooltip = ev.found <- (path, (shown, tooltip)) :: ev.found in
-  let show_bound pat env env' =
+  (* What a let binds, each shown in its notations *)
+  let show_bound sc pat env env' =
     let bound = List.filteri (fun i _ -> i < List.length env' - List.length env) env' in
-    let types = bound_types pat in
-    let show name v = Runtime.show (Option.value (List.assoc_opt name types) ~default:(Type.empty ())) v in
-    String.concat ", " (List.rev_map (fun (name, v) -> name ^ " = " ^ show name v) bound)
+    let types = Type.bound pat in
+    let rec go = function
+      | [] -> Runtime.Done []
+      | (name, v) :: rest ->
+        let ty = Option.value (List.assoc_opt name types) ~default:(Type.empty ()) in
+        Runtime.after (Runtime.show ~numerals:sc.numerals ty v) (fun shown ->
+            Runtime.after (go rest) (fun shown_rest -> Done ((name ^ " = " ^ shown) :: shown_rest)))
+    in
+    Runtime.after (go (List.rev bound)) (fun shown -> Done (String.concat ", " shown))
   in
   (* A chain's value, which has its type in its tooltip *)
   let result sc path ty value =
-    let shown = Runtime.show ty value in
-    found (sc.real path) shown (Printf.sprintf "the %s %s" (Type.show ty) shown)
+    Runtime.after (Runtime.show ~numerals:sc.numerals ty value) (fun shown ->
+        found (sc.real path) shown (Printf.sprintf "the %s %s" (Type.show ty) shown);
+        Done ())
   in
   (* [sc] with [node] in place of the one at [path], checked and its
      numerals read, and the first problem in it that isn't one in the
@@ -1547,7 +1628,7 @@ let evaluation doc (program : path Type.expr) errors =
       | _ -> invalid_arg "made"
     in
     let cache = cache doc program (List.map fst type_errors) in
-    Runtime.after (Runtime.read ~cache prelude.env program) (fun (numerals, unread) ->
+    Runtime.after (Runtime.read ~cache prelude.vars prelude.env program) (fun (numerals, unread) ->
         let problem =
           List.find_map (fun (p, problem) ->
               if is_prefix path p && not (List.mem (real p) errors || List.mem_assoc (real p) ev.problems)
@@ -1563,17 +1644,16 @@ let evaluation doc (program : path Type.expr) errors =
     | Let {pat; defn; body} ->
       Runtime.after (Runtime.define ~cache:sc.cache ~numerals:sc.numerals env pat defn) (function
           | Some env' ->
-            let shown = show_bound pat env env' in
-            found (sc.real (path @ [0])) shown shown;
-            Runtime.after (call sc env path defn (path @ [0; 1]) (path @ [0])) (fun () ->
-                go sc env' (path @ [1]) body ~ty)
-          | None -> result sc (final path e) ty Runtime.hole; Done ())
+            Runtime.after (show_bound sc pat env env') (fun shown ->
+                found (sc.real (path @ [0])) shown shown;
+                Runtime.after (call sc env path defn (path @ [0; 1]) (path @ [0])) (fun () ->
+                    go sc env' (path @ [1]) body ~ty))
+          | None -> result sc (final path e) ty Runtime.hole)
     | Abstract (_, body) -> go sc env (path @ [0]) body ~ty
     | Alias (_, _, body) -> go sc env (path @ [1]) body ~ty
     | _ ->
       Runtime.after (Runtime.eval ~cache:sc.cache ~numerals:sc.numerals env e) (fun value ->
-          result sc path ty value;
-          call sc env path e path path)
+          Runtime.after (result sc path ty value) (fun () -> call sc env path e path path))
   (* Calls the function [value], at [value_path], if the slot at [at] has
      arguments for it, with [whole], evaluated in [env], in place of it.
      A function written out is called by binding its parameters to the
@@ -1608,9 +1688,9 @@ let evaluation doc (program : path Type.expr) errors =
           let real p = if within (whole @ [0]) p then moved (whole @ [0]) value_path p else sc.real p in
           Runtime.after (made sc whole applied real) (fun (sc, node, problem) ->
               Runtime.after (Runtime.eval ~cache:sc.cache ~numerals:sc.numerals env node) (fun returned ->
-                  let shown = Runtime.show node.ty returned in
-                  ev.calls <- (at, match problem with Some msg -> Error msg | None -> Ok shown) :: ev.calls;
-                  Done ()))
+                  Runtime.after (Runtime.show ~numerals:sc.numerals node.ty returned) (fun shown ->
+                      ev.calls <- (at, match problem with Some msg -> Error msg | None -> Ok shown) :: ev.calls;
+                      Done ())))
         | Ok _, _ -> fail "not a function"
       end
     | _ -> Done ()
@@ -1618,7 +1698,7 @@ let evaluation doc (program : path Type.expr) errors =
   (* The numerals are read first, which is the first part of evaluating *)
   let cache = cache doc program errors in
   ev.rest <- Some (fun () ->
-      Runtime.after (Runtime.read ~cache prelude.env program) (fun (numerals, unread) ->
+      Runtime.after (Runtime.read ~cache prelude.vars prelude.env program) (fun (numerals, unread) ->
           ev.problems <- List.map (fun (path, problem) -> path, Type.describe problem) unread;
           let top = {source = doc; program; cache; numerals; real = Fun.id} in
           Runtime.after (go top prelude.env [] program ~ty:program.ty) (fun () -> prune (); Done ())));
@@ -1950,6 +2030,31 @@ let analyse st =
     if a.evaluation.rest <> None then continue_later a.evaluation;
     a
 
+(* The menu of notations, under the numeral it's for *)
+let draw_menu st (editor : Dom_html.element Js.t) =
+  match st.menu with
+  | Some m when m.where = st.cursor && st.editing = None && numeral_at st m.where <> None ->
+    Js.Opt.iter (editor##querySelector (Js.string ".node.selected")) (fun node ->
+        let box = node##getBoundingClientRect and outer = editor##getBoundingClientRect in
+        let el = Dom_html.createDiv doc in
+        el##.className := Js.string "menu";
+        el##.style##.top := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.bottom -. Js.to_float outer##.top));
+        el##.style##.left := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.left -. Js.to_float outer##.left));
+        List.iteri (fun i choice ->
+            let item = Dom_html.createDiv doc in
+            item##.className := Js.string (if i = m.picked then "choice picked" else "choice");
+            Dom.appendChild item (text (choice_label choice));
+            item##.onclick := Dom_html.handler (fun ev ->
+                Dom_html.stopPropagation ev;
+                m.picked <- i;
+                choose st m;
+                !redraw ();
+                Js._false);
+            Dom.appendChild el item)
+          m.choices;
+        Dom.appendChild editor el)
+  | _ -> st.menu <- None
+
 let draw st =
   let {program; problems; evaluation; _} = analyse st in
   let root = E program in
@@ -2011,6 +2116,7 @@ let draw st =
   set "output" (String.concat "\n" (List.filter (( <> ) "") [prelude_error; st.message]));
   set "source" (print untyped (E st.doc));
   Option.iter (show_cell st) st.editing;
+  draw_menu st editor;
   Option.iter (fun (input, start, stop) ->
       input##focus;
       input##.selectionStart := start;
@@ -2022,7 +2128,7 @@ let move st path = if find untyped (root st) path <> None then st.cursor <- path
 let normal_key st key =
   let last = List.length st.cursor - 1 in
   let sibling d =
-    if last >= 0 then
+    if last >= 0 && List.nth st.cursor last + d >= 0 then
       move st (List.mapi (fun i x -> if i = last then x + d else x) st.cursor)
   in
   match key with
@@ -2040,6 +2146,7 @@ let normal_key st key =
   | "J" -> move_row st false; true
   | "o" -> insert_row st true; true
   | "O" -> insert_row st false; true
+  | "n" -> open_menu st; true
   | "u" ->
     begin match st.undo with
       | previous :: rest ->
@@ -2061,7 +2168,7 @@ let () =
   area##.className := Js.string "cell";
   area##setAttribute (Js.string "contenteditable") (Js.string "plaintext-only");
   area##setAttribute (Js.string "spellcheck") (Js.string "false");
-  let st = {doc = program; cursor = []; editing = None; message = ""; undo = []; area} in
+  let st = {doc = program; cursor = []; editing = None; message = ""; undo = []; area; menu = None} in
   redraw := (fun () -> draw st);
   arguments_changed := (fun () -> analysis := None; draw st);
   let composing ev = Js.to_bool (Js.Unsafe.coerce ev)##.isComposing in
@@ -2097,7 +2204,11 @@ let () =
             read_cell st cell;
             editing_key st cell key (Js.to_bool ev##.shiftKey)
           end
-        | None -> not modified && normal_key st key
+        | None when modified -> false
+        | None ->
+          match st.menu with
+          | Some m when menu_key st m key -> true
+          | _ -> normal_key st key
       in
       if handled then begin
         draw st;
