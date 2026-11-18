@@ -338,3 +338,22 @@ as tables, as you might write them in a spreadsheet.
 
 The domain of the notation system in fact includes much of what you find in HTML, MathML, and
 SVG - structured documents, mathematical notation, and vector graphics.
+
+#### Numerals
+
+A numeral, like `42` or `-7`, is read by a notation, named after it with `using`, as in
+`-7 using int.numeral`. A notation is a record with `.read`, which takes the numeral as
+`[#plus(nat), #minus(nat)]`, its sign and magnitude, where `nat` is
+`rec 'n. [#succ('n), #zero]`, and gives back `#ok(x)`, or else another tag that says why
+it can't, and `.show`, which goes the other way, from a value to a numeral. So a notation
+for values of type `'a` has type
+`{.read : fun([#plus(nat), #minus(nat)]) -> [#ok('a), ..], .show : fun('a) -> [#plus(nat), #minus(nat)], ..}`,
+and a numeral it reads has type `'a`. Without `using`, a numeral is a natural number.
+
+A notation is a variable, or a field within one, which must be known before the program
+runs: one bound outside any function's parameters, `recur`, or match, whose definition
+uses only what's known before running, and no dependencies. Numerals are read in a pass
+of their own, after checking and before running, which finds the values of only the
+variables notations need. A numeral its notation reads as something other than `#ok` is an
+error, which says what it read it as. (NOTE: numerals in patterns aren't read yet, so a
+pattern with one in a notation other than the naturals' doesn't match.)

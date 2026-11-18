@@ -1,0 +1,1 @@
+the {[#nonneg(rec 'a. [#succ('a), #zero]), #neg(rec 'b. [#succ('b), #zero])], [#nonneg(rec 'c. [#succ('c), #zero]), #neg(rec 'd. [#succ('d), #zero])], [#nonneg(rec 'e. [#succ('e), #zero]), #neg(rec 'f. [#succ('f), #zero]), ..], [#nonneg(rec 'g. [#succ('g), #zero]), #neg(rec 'h. [#succ('h), #zero]), ..]} {#neg(2), #nonneg(4), #nonneg(0), #neg(1)}

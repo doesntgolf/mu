@@ -1,0 +1,1 @@
+the {[#off, #on], [#off, #on], rec 'a. [#succ('a), #zero]} {#on, #off, 0}

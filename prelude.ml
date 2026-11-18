@@ -17,7 +17,13 @@ let nat =
 				continue(a, acc)
 		]
 	in
-	{.add = add, .mul = mul}
+	; So nat is a notation, the naturals' own: numerals as themselves
+	let read(n) = n [
+		#plus(m) -> #ok(m),
+		#minus(_) -> #negative
+	] in
+	let show(m) = #plus(m) in
+	{.add = add, .mul = mul, .read = read, .show = show}
 in
 
 {.nat = nat}

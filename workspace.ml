@@ -194,7 +194,7 @@ let parts ?(sugared = false) s node =
     begin match s.of_expr x with
       | Var name -> [Text name]
       | Hole -> [Text "_"]
-      | Numeral n -> [Text (string_of_int n)]
+      | Numeral n -> [Text (write_numeral n)]
       | Dep name -> [Text ("@" ^ name)]
       | Record {fields; rest} ->
         let entries = List.map (fun (name, x) -> [Part (Entry (name, E x))]) (named fields) in
@@ -226,7 +226,7 @@ let parts ?(sugared = false) s node =
     begin match s.of_pat q with
       | Var name -> [Text name]
       | Wildcard -> [Text "_"]
-      | Numeral n -> [Text (string_of_int n)]
+      | Numeral n -> [Text (write_numeral n)]
       | Record {fields; rest} ->
         let entries = List.map (fun (name, x) -> [Part (Entry (name, P x))]) (named fields) in
         let rest = if rest then [[Part (Rest None)]] else [] in
@@ -656,9 +656,20 @@ let place root at text =
   let original = get untyped root path in
   let standin = match original with E _ | P _ -> "_" | _ -> frame.standin in
   let start = String.length frame.prefix in
+  (* `using` after a numeral names its notation, so it's read with the
+     numeral, rather than what stands for it *)
+  let names_notation =
+    match at, original, tokens text with
+    | After _, (E {expr = Numeral {notation = None; _}; _} | P {pat = Numeral {notation = None; _}; _}),
+      (Parsing.Using, _, _) :: _ -> true
+    | _ -> false
+  in
   let src, inner, standin_at, caret =
     match at with
     | Into _ -> frame.prefix ^ text, None, None, start + String.length text
+    | After _ when names_notation ->
+      let src = frame.prefix ^ print untyped original ^ " " ^ text in
+      src, None, None, String.length src
     | After _ ->
       frame.prefix ^ standin ^ " " ^ text, None, Some start,
       start + String.length standin + 1 + String.length text
@@ -1356,6 +1367,7 @@ type evaluation = {
   slots : (path * (slot * int)) list; (* where values go, and how many calls in *)
   mutable found : (path * (string * string)) list; (* each with a tooltip *)
   mutable calls : (path * (string, string) result) list; (* what each call returns, or what's wrong *)
+  mutable problems : (path * string) list; (* numerals their notations don't read *)
   mutable rest : (unit -> unit Runtime.result) option; (* what's left, unless it's done *)
 }
 
@@ -1408,31 +1420,8 @@ let rec layout key depth path (e : path Type.expr) =
 (* The free variables of each node, by path *)
 let free_variables (program : path Type.expr) =
   let table = Hashtbl.create 64 in
-  let names p = List.map fst (bound_types p) in
-  let union = List.fold_left (List.fold_left (fun acc v -> if List.mem v acc then acc else v :: acc)) [] in
-  let without bound vars = List.filter (fun v -> not (List.mem v bound)) vars in
-  let rec go (e : path Type.expr) =
-    let all es = union (List.map go es) in
-    let vars =
-      match e.expr with
-      | Var name -> [name]
-      | Dep _ | Numeral _ | Hole -> []
-      | Record {fields; rest} -> all (List.map snd fields @ Option.to_list rest)
-      | Field (e, _) | Roll e | The (_, e) | Abstract (_, e) | Alias (_, _, e) -> go e
-      | Variant (_, fields) -> all (List.map snd fields)
-      | Match (e, clauses) -> union (go e :: List.map (fun (p, body) -> without (names p) (go body)) clauses)
-      | Function {params; deps; body} ->
-        without (List.concat_map (fun (_, p) -> names p) params @ Option.fold ~none:[] ~some:names deps) (go body)
-      | Apply {f; args; deps} -> all (f :: List.map snd args @ Option.to_list deps)
-      | Let {pat; defn; body} -> union [go defn; without (names pat) (go body)]
-      | Recur {continue; forget; root; input; accs; body} ->
-        let bound = continue :: forget :: names root @ List.concat_map (fun (p, _) -> names p) accs in
-        union (go input :: List.map (fun (_, init) -> go init) accs @ [without bound (go body)])
-    in
-    Hashtbl.replace table e.loc vars;
-    vars
-  in
-  ignore (go program);
+  ignore (Expr.free typed.of_expr typed.of_pat program
+            ~each:(fun (e : path Type.expr) vars -> Hashtbl.replace table e.loc vars));
   table
 
 (* Values of the program's nodes outside any function, kept between
@@ -1522,6 +1511,7 @@ type scope = {
   source : expr;
   program : path Type.expr;
   cache : path Runtime.cache;
+  numerals : path Runtime.numerals;
   real : path -> path;
 }
 
@@ -1533,7 +1523,7 @@ let arguments key : (expr, string) result =
   | exception Parsing.Syntax_error {msg; _} -> Error msg
 
 let evaluation doc (program : path Type.expr) errors =
-  let ev = {slots = layout [] 0 [] program; found = []; calls = []; rest = None} in
+  let ev = {slots = layout [] 0 [] program; found = []; calls = []; problems = []; rest = None} in
   let found path shown tooltip = ev.found <- (path, (shown, tooltip)) :: ev.found in
   let show_bound pat env env' =
     let bound = List.filteri (fun i _ -> i < List.length env' - List.length env) env' in
@@ -1546,27 +1536,32 @@ let evaluation doc (program : path Type.expr) errors =
     let shown = Runtime.show ty value in
     found (sc.real path) shown (Printf.sprintf "the %s %s" (Type.show ty) shown)
   in
-  (* [sc] with [node] in place of the one at [path], checked, and the first
-     type error in it that isn't one in the program edited *)
+  (* [sc] with [node] in place of the one at [path], checked and its
+     numerals read, and the first problem in it that isn't one in the
+     program edited *)
   let made sc path (node : expr) real =
     let doc = match update (E sc.source) path (fun _ -> E node) with E e -> e | _ -> invalid_arg "made" in
-    let program, problems =
+    let program, type_errors =
       match locate [] (E doc) with
       | E located -> check ~vars:prelude.vars located
       | _ -> invalid_arg "made"
     in
-    let problem =
-      List.find_map (fun (p, problem) ->
-          if is_prefix path p && not (List.mem (real p) errors) then Some (Type.describe problem) else None)
-        problems
-    in
-    let node = match find typed (E program) path with Some (E e) -> e | _ -> invalid_arg "made" in
-    {source = doc; program; cache = cache doc program (List.map fst problems); real}, node, problem
+    let cache = cache doc program (List.map fst type_errors) in
+    Runtime.after (Runtime.read ~cache prelude.env program) (fun (numerals, unread) ->
+        let problem =
+          List.find_map (fun (p, problem) ->
+              if is_prefix path p && not (List.mem (real p) errors || List.mem_assoc (real p) ev.problems)
+              then Some (Type.describe problem)
+              else None)
+            (type_errors @ unread)
+        in
+        let node = match find typed (E program) path with Some (E e) -> e | _ -> invalid_arg "made" in
+        Done ({source = doc; program; cache; numerals; real}, node, problem))
   in
   let rec go sc env path (e : path Type.expr) ~ty =
     match e.expr with
     | Let {pat; defn; body} ->
-      Runtime.after (Runtime.define ~cache:sc.cache env pat defn) (function
+      Runtime.after (Runtime.define ~cache:sc.cache ~numerals:sc.numerals env pat defn) (function
           | Some env' ->
             let shown = show_bound pat env env' in
             found (sc.real (path @ [0])) shown shown;
@@ -1576,7 +1571,7 @@ let evaluation doc (program : path Type.expr) errors =
     | Abstract (_, body) -> go sc env (path @ [0]) body ~ty
     | Alias (_, _, body) -> go sc env (path @ [1]) body ~ty
     | _ ->
-      Runtime.after (Runtime.eval ~cache:sc.cache env e) (fun value ->
+      Runtime.after (Runtime.eval ~cache:sc.cache ~numerals:sc.numerals env e) (fun value ->
           result sc path ty value;
           call sc env path e path path)
   (* Calls the function [value], at [value_path], if the slot at [at] has
@@ -1600,30 +1595,33 @@ let evaluation doc (program : path Type.expr) errors =
             {expr = Let {pat = {pat = Record {fields = params; rest = false}; loc = ()}; defn = args; body}; loc = ()}
           in
           let real p = if within (whole @ [1]) p then moved (whole @ [1]) body_path p else sc.real p in
-          let sc, node, problem = made sc whole probe real in
-          report problem;
-          begin match node.expr with
-            | Let {pat; defn; body} ->
-              Runtime.after (Runtime.define ~cache:sc.cache env pat defn) (function
-                  | Some env -> go sc env (whole @ [1]) body ~ty:body.ty
-                  | None -> Done ())
-            | _ -> invalid_arg "call"
-          end
+          Runtime.after (made sc whole probe real) (fun (sc, node, problem) ->
+              report problem;
+              match node.expr with
+              | Let {pat; defn; body} ->
+                Runtime.after (Runtime.define ~cache:sc.cache ~numerals:sc.numerals env pat defn) (function
+                    | Some env -> go sc env (whole @ [1]) body ~ty:body.ty
+                    | None -> Done ())
+              | _ -> invalid_arg "call")
         | Ok args, E f ->
           let applied : expr = {expr = Apply {f; args = (match args.expr with Record r -> r.fields | _ -> []); deps = None}; loc = ()} in
           let real p = if within (whole @ [0]) p then moved (whole @ [0]) value_path p else sc.real p in
-          let sc, node, problem = made sc whole applied real in
-          Runtime.after (Runtime.eval ~cache:sc.cache env node) (fun returned ->
-              let shown = Runtime.show node.ty returned in
-              ev.calls <- (at, match problem with Some msg -> Error msg | None -> Ok shown) :: ev.calls;
-              Done ())
+          Runtime.after (made sc whole applied real) (fun (sc, node, problem) ->
+              Runtime.after (Runtime.eval ~cache:sc.cache ~numerals:sc.numerals env node) (fun returned ->
+                  let shown = Runtime.show node.ty returned in
+                  ev.calls <- (at, match problem with Some msg -> Error msg | None -> Ok shown) :: ev.calls;
+                  Done ()))
         | Ok _, _ -> fail "not a function"
       end
     | _ -> Done ()
   in
-  let top = {source = doc; program; cache = cache doc program errors; real = Fun.id} in
+  (* The numerals are read first, which is the first part of evaluating *)
+  let cache = cache doc program errors in
   ev.rest <- Some (fun () ->
-      Runtime.after (go top prelude.env [] program ~ty:program.ty) (fun () -> prune (); Done ()));
+      Runtime.after (Runtime.read ~cache prelude.env program) (fun (numerals, unread) ->
+          ev.problems <- List.map (fun (path, problem) -> path, Type.describe problem) unread;
+          let top = {source = doc; program; cache; numerals; real = Fun.id} in
+          Runtime.after (go top prelude.env [] program ~ty:program.ty) (fun () -> prune (); Done ())));
   ev
 
 let now () = Js.to_float (new%js Js.date_now)##getTime
@@ -1921,13 +1919,16 @@ let soon =
     channel##.port2##postMessage 0
 
 (* Runs the evaluation a slice at a time, while it's still the program's,
-   filling in values as they're found *)
+   filling in values as they're found, and drawing it all again if numerals
+   are found that their notations don't read *)
 let rec continue_later ev =
   soon (fun () ->
       match !analysis with
       | Some a when a.evaluation == ev ->
+        let problems = ev.problems in
         run ev;
-        List.iter (fun (path, el) -> fill_slot ev path el) !slot_elements;
+        if ev.problems != problems then !redraw ()
+        else List.iter (fun (path, el) -> fill_slot ev path el) !slot_elements;
         if ev.rest <> None then continue_later ev
       | _ -> ())
 
@@ -1964,7 +1965,7 @@ let draw st =
   in
   editor##.innerHTML := Js.string "";
   slot_elements := [];
-  let ctx = {evaluation; problems; placed = false} in
+  let ctx = {evaluation; problems = problems @ evaluation.problems; placed = false} in
   let cell at =
     match st.editing with
     | Some cell when cell.at = at ->

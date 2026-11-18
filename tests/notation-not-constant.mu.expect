@@ -1,0 +1,4 @@
+line 8, column 16: n isn't known until the program runs, so it can't be a notation
+line 9, column 40: k isn't known until the program runs, so it can't be a notation
+line 10, column 37: k isn't known until the program runs, so it can't be a notation
+line 11, column 26: k isn't known until the program runs, so it can't be a notation
