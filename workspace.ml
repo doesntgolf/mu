@@ -1661,33 +1661,36 @@ let fill_slot ev path ((_, el) : Dom_html.element Js.t * Dom_html.element Js.t) 
   let pending = ev.rest <> None in
   let value path =
     match List.assoc_opt path ev.found with
-    | Some (shown, tooltip) -> Some (shown, tooltip)
-    | None when pending -> Some ("…", "evaluating")
-    | None -> None
+    | Some found -> `Found found
+    | None when pending -> `Pending
+    | None -> `Nothing
   in
+  (* Pending values are drawn as dots, by the stylesheet *)
   let shown, tooltip, name =
     match List.assoc_opt path ev.slots with
     | Some (Call {key; returns}, _) ->
       let returned =
         match List.assoc_opt path ev.calls, returns with
-        | Some (Error msg), _ -> Error msg
-        | Some (Ok shown), _ -> Ok (Some (shown, shown))
+        | Some (Error msg), _ -> `Wrong msg
+        | Some (Ok shown), _ -> `Found (shown, shown)
         | None, Some r when List.mem r !merged ->
           (* A function returned shows its own input, after this call's *)
-          Ok (match List.assoc_opt r ev.slots with Some (Call _, _) -> None | _ -> value r)
-        | None, Some _ -> Ok None
-        | None, None -> Ok (if given key && pending then Some ("…", "evaluating") else None)
+          (match List.assoc_opt r ev.slots with Some (Call _, _) -> `Nothing | _ -> value r)
+        | None, Some _ -> `Nothing
+        | None, None -> if given key && pending then `Pending else `Nothing
       in
       begin match returned with
-        | Ok (Some (shown, tooltip)) -> " = " ^ shown, tooltip, "returned"
-        | Ok None -> "", "", "returned"
-        | Error msg -> "  " ^ msg, msg, "returned wrong"
+        | `Found (shown, tooltip) -> " = " ^ shown, tooltip, "returned"
+        | `Pending -> " = ", "evaluating", "returned pending"
+        | `Nothing -> "", "", "returned"
+        | `Wrong msg -> "  " ^ msg, msg, "returned wrong"
       end
     | _ when List.mem path !merged -> "", "", "value"
     | _ ->
       match value path with
-      | Some (shown, tooltip) -> shown, tooltip, (if List.mem_assoc path ev.found then "value" else "value pending")
-      | None -> "", "", "value"
+      | `Found (shown, tooltip) -> shown, tooltip, "value"
+      | `Pending -> "", "evaluating", "value pending"
+      | `Nothing -> "", "", "value"
   in
   el##.className := Js.string name;
   el##.title := Js.string tooltip;

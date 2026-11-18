@@ -31,6 +31,11 @@
                  border: none; border-bottom: 1px solid var(--dim); outline: none; }
     .arguments:focus { border-bottom-color: var(--fg); }
     .returned.wrong { color: var(--error); }
+    /* A value still being found: dots, from one to three and round again */
+    .pending::after { content: "..."; display: inline-block; vertical-align: bottom;
+                      overflow: hidden; width: 3ch; animation: dots 1.2s steps(3, end) infinite; }
+    @keyframes dots { from { width: 1ch; } to { width: 4ch; } }
+    @media (prefers-reduced-motion: reduce) { .pending::after { animation: none; } }
     /* A function returned, called right after the call that returned it */
     .value .value { position: static; margin-left: 0; }
     .node { border-radius: 3px; }
