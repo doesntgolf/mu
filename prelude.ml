@@ -1,30 +1,251 @@
 (* The prelude: a Mu record, whose fields are in scope in every program *)
 let source = {|
+; The naturals, from zero, the positive naturals, from one, the integers, and
+; the rationals, in lowest terms
+type Nat = rec 'n. [#succ('n), #zero] in
+type Positive = rec 'p. [#succ('p), #one] in
+type Int = [#neg(Positive), #zero, #pos(Positive)] in
+type Rational = {.num : Int, .den : Positive} in
+
 let nat =
-	let add(a, b) =
-		recur (a <- a, b = b) do
-		a [
-			#zero -> b,
-			#succ(a) -> continue(a, &#succ(b))
-		]
+	let add(the Nat a, the Nat b) =
+		the Nat (
+			recur (a <- a, b = b) do
+			a [
+				#zero -> b,
+				#succ(a) -> continue(a, &#succ(b))
+			]
+		)
 	in
-	let mul(a, b) =
-		recur (a <- a, acc = 0) do
-		a [
-			#zero -> acc,
-			#succ(a) ->
-				let acc = add(acc, b) in
-				continue(a, acc)
-		]
+	let mul(the Nat a, the Nat b) =
+		the Nat (
+			recur (a <- a, acc = 0) do
+			a [
+				#zero -> acc,
+				#succ(a) ->
+					let acc = add(acc, b) in
+					continue(a, acc)
+			]
+		)
 	in
 	; So nat is a notation, the naturals' own: numerals as themselves
 	let read(n) = n [
-		#plus(m) -> #ok(m),
+		#plus(m) -> #ok(the Nat m),
 		#minus(_) -> #negative
 	] in
-	let show(m) = #plus(m) in
+	let show(the Nat m) = #plus(m) in
 	{.add = add, .mul = mul, .read = read, .show = show}
 in
 
-{.nat = nat}
+let positive =
+	; The positive n + 1, for a natural n
+	let of_succ(the Nat n) =
+		the Positive (
+			recur (n <- n, acc = the Positive &#one) do
+			n [
+				#zero -> acc,
+				#succ(n) -> continue(n, &#succ(acc))
+			]
+		)
+	in
+	let to_nat(the Positive p) =
+		the Nat (
+			recur (p <- p, acc = 1) do
+			p [
+				#one -> acc,
+				#succ(p) -> continue(p, &#succ(acc))
+			]
+		)
+	in
+	let add(the Positive a, the Positive b) =
+		the Positive (
+			recur (a <- a, b = b) do
+			a [
+				#one -> &#succ(b),
+				#succ(a) -> continue(a, &#succ(b))
+			]
+		)
+	in
+	let mul(the Positive a, the Positive b) =
+		the Positive (
+			recur (a <- a, acc = b) do
+			a [
+				#one -> acc,
+				#succ(a) -> continue(a, add(acc, b))
+			]
+		)
+	in
+	let compare(the Positive a, the Positive b) =
+		recur (a <- a, b = b) do
+		a [
+			#one -> b [
+				&#one -> #equal,
+				&#succ(_) -> #less
+			],
+			#succ(a) -> b [
+				&#one -> #greater,
+				&#succ(b) -> continue(a, b)
+			]
+		]
+	in
+	; a - b
+	let difference(the Positive a, the Positive b) =
+		the Int (
+			recur (a <- a, b = b) do
+			a [
+				#one -> b [
+					&#one -> #zero,
+					&#succ(b) -> #neg(b)
+				],
+				#succ(a) -> b [
+					&#one -> #pos(forget(a)),
+					&#succ(b) -> continue(a, b)
+				]
+			]
+		)
+	in
+	; The greatest common divisor, by subtracting the lesser from the greater
+	; until they're equal, which takes fewer steps than their sum
+	let gcd(the Positive a, the Positive b) =
+		the Positive (
+			recur (steps <- nat.add(to_nat(a), to_nat(b)), a = a, b = b) do
+			steps [
+				#zero -> a,
+				#succ(steps) -> difference(a, b) [
+					#zero -> a,
+					#pos(d) -> continue(steps, d, b),
+					#neg(d) -> continue(steps, a, d)
+				]
+			]
+		)
+	in
+	let read(n) = n [
+		#plus(&#succ(m)) -> #ok(of_succ(m)),
+		#plus(&#zero) -> #not_positive,
+		#minus(_) -> #negative
+	] in
+	let show(the Positive p) = #plus(to_nat(p)) in
+	{
+		.of_succ = of_succ, .to_nat = to_nat, .add = add, .mul = mul, .compare = compare,
+		.difference = difference, .gcd = gcd, .read = read, .show = show
+	}
+in
+
+let int =
+	let of_nat(the Nat n) =
+		the Int (n [
+			&#zero -> #zero,
+			&#succ(m) -> #pos(positive.of_succ(m))
+		])
+	in
+	let negate(the Int a) =
+		the Int (a [
+			#neg(p) -> #pos(p),
+			#zero -> #zero,
+			#pos(p) -> #neg(p)
+		])
+	in
+	let add(the Int a, the Int b) =
+		the Int (a [
+			#zero -> b,
+			#pos(x) -> b [
+				#zero -> a,
+				#pos(y) -> #pos(positive.add(x, y)),
+				#neg(y) -> positive.difference(x, y)
+			],
+			#neg(x) -> b [
+				#zero -> a,
+				#pos(y) -> positive.difference(y, x),
+				#neg(y) -> #neg(positive.add(x, y))
+			]
+		])
+	in
+	let sub(the Int a, the Int b) = add(a, negate(b)) in
+	let mul(the Int a, the Int b) =
+		the Int (a [
+			#zero -> #zero,
+			#pos(x) -> b [
+				#zero -> #zero,
+				#pos(y) -> #pos(positive.mul(x, y)),
+				#neg(y) -> #neg(positive.mul(x, y))
+			],
+			#neg(x) -> b [
+				#zero -> #zero,
+				#pos(y) -> #neg(positive.mul(x, y)),
+				#neg(y) -> #pos(positive.mul(x, y))
+			]
+		])
+	in
+	; -0 is zero
+	let read(n) = n [
+		#plus(m) -> #ok(of_nat(m)),
+		#minus(m) -> #ok(negate(of_nat(m)))
+	] in
+	let show(the Int a) = a [
+		#neg(p) -> #minus(positive.to_nat(p)),
+		#zero -> #plus(0),
+		#pos(p) -> #plus(positive.to_nat(p))
+	] in
+	{.of_nat = of_nat, .negate = negate, .add = add, .sub = sub, .mul = mul, .read = read, .show = show}
+in
+
+let rational =
+	; a / b, for b dividing a, by subtracting b until it's all gone, which
+	; takes no more steps than a
+	let divide(the Positive a, the Positive b) =
+		the Positive (
+			recur (steps <- positive.to_nat(a), rest = a, quotient = the Positive &#one) do
+			steps [
+				#zero -> quotient,
+				#succ(steps) -> positive.difference(rest, b) [
+					#pos(rest) -> continue(steps, rest, &#succ(quotient)),
+					_ -> quotient
+				]
+			]
+		)
+	in
+	; num / den, in lowest terms
+	let make(the Int num, the Positive den) =
+		the Rational (num [
+			#zero -> {.num = #zero, .den = &#one},
+			#pos(n) -> let g = positive.gcd(n, den) in {.num = #pos(divide(n, g)), .den = divide(den, g)},
+			#neg(n) -> let g = positive.gcd(n, den) in {.num = #neg(divide(n, g)), .den = divide(den, g)}
+		])
+	in
+	let of_int(the Int n) = the Rational {.num = n, .den = &#one} in
+	let negate(the Rational a) = the Rational {.num = int.negate(a.num), .den = a.den} in
+	let add(the Rational a, the Rational b) =
+		make(int.add(int.mul(a.num, #pos(b.den)), int.mul(b.num, #pos(a.den))), positive.mul(a.den, b.den))
+	in
+	let sub(the Rational a, the Rational b) = add(a, negate(b)) in
+	let mul(the Rational a, the Rational b) = make(int.mul(a.num, b.num), positive.mul(a.den, b.den)) in
+	; 1 / a, unless a is zero
+	let inverse(the Rational a) =
+		a.num [
+			#zero -> #zero_division,
+			#pos(n) -> #ok(the Rational {.num = #pos(a.den), .den = n}),
+			#neg(n) -> #ok(the Rational {.num = #neg(a.den), .den = n})
+		]
+	in
+	; a / b, unless b is zero
+	let div(the Rational a, the Rational b) =
+		inverse(b) [
+			#ok(c) -> #ok(mul(a, c)),
+			#zero_division -> #zero_division
+		]
+	in
+	let compare(the Rational a, the Rational b) =
+		sub(a, b).num [
+			#neg(_) -> #less,
+			#zero -> #equal,
+			#pos(_) -> #greater
+		]
+	in
+	{
+		.make = make, .of_int = of_int, .negate = negate, .add = add, .sub = sub, .mul = mul,
+		.inverse = inverse, .div = div, .compare = compare
+	}
+in
+
+{.nat = nat, .positive = positive, .int = int, .rational = rational}
 |}
