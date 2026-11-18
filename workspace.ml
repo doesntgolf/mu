@@ -1341,15 +1341,69 @@ let rec bound_types (p : path Type.pat) =
   | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> bound_types q) fields
   | Roll q | The (_, q) | Or (q, _) -> bound_types q
 
+(* What a slot shows: a value, or for a function, an input for arguments
+   to call it with, and what it returns. If the function's body is shown,
+   with its bindings' values, it returns its last expression's, at
+   [returns]. *)
+type slot = Value | Call of {key : string list; returns : path option}
+
 (* Evaluating the program. Its values are found in order: those bound by
    its top-level lets, then the whole program's, each shown by the path of
-   its binding, or of the final body. It runs a slice of time at a time, so
-   the browser can take input in between. *)
+   its binding, or of the final body, and within the functions called. It
+   runs a slice of time at a time, so the browser can take input in
+   between. *)
 type evaluation = {
-  slots : path list; (* where values go *)
+  slots : (path * (slot * int)) list; (* where values go, and how many calls in *)
   mutable found : (path * (string * string)) list; (* each with a tooltip *)
+  mutable calls : (path * (string, string) result) list; (* what each call returns, or what's wrong *)
   mutable rest : (unit -> unit Runtime.result) option; (* what's left, unless it's done *)
 }
+
+(* The arguments given to functions, by the names of the bindings they're
+   in, within those of the functions called, with "" for a final value *)
+let inputs : (string list, string) Hashtbl.t = Hashtbl.create 8
+
+let given key = match Hashtbl.find_opt inputs key with Some text -> String.trim text <> "" | None -> false
+
+let is_function ty = match (Type.prune ty).shape with Function _ -> true | _ -> false
+
+(* Where a function's body is among its parts *)
+let body_index params deps = List.length params + Option.fold ~none:0 ~some:(fun _ -> 1) deps
+
+(* The last expression of a chain of lets *)
+let rec final path (e : path Type.expr) =
+  match e.expr with
+  | Let {body; _} | Alias (_, _, body) -> final (path @ [1]) body
+  | Abstract (_, body) -> final (path @ [0]) body
+  | _ -> path
+
+(* The slots of a chain of lets at [path], [depth] calls in, within the
+   functions named [key] *)
+let rec layout key depth path (e : path Type.expr) =
+  (* The slot at [at] for [value], at [value_path], which is a call if it's a
+     function, showing its body if it's written out *)
+  let slot at name ty (value : path Type.expr) value_path =
+    if not (is_function ty) then [at, (Value, depth)]
+    else
+      let key = key @ [name] in
+      match value.expr with
+      | Function {params; deps; body} when given key ->
+        let body_path = value_path @ [body_index params deps] in
+        (at, (Call {key; returns = Some (final body_path body)}, depth))
+        :: layout key (depth + 1) body_path body
+      | _ -> [at, (Call {key; returns = None}, depth)]
+  in
+  match e.expr with
+  | Let {pat; defn; body} ->
+    let here =
+      match pat.pat with
+      | Var name -> slot (path @ [0]) name pat.ty defn (path @ [0; 1])
+      | _ -> [path @ [0], (Value, depth)]
+    in
+    here @ layout key depth (path @ [1]) body
+  | Abstract (_, body) -> layout key depth (path @ [0]) body
+  | Alias (_, _, body) -> layout key depth (path @ [1]) body
+  | _ -> slot path "" e.ty e path
 
 (* The free variables of each node, by path *)
 let free_variables (program : path Type.expr) =
@@ -1462,16 +1516,24 @@ let cache doc (program : path Type.expr) errors : path Runtime.cache =
       end
     | _ -> compute ()
 
+(* A program being evaluated: the one edited, or one made from it to call a
+   function, whose nodes are where [real] says in the one edited *)
+type scope = {
+  source : expr;
+  program : path Type.expr;
+  cache : path Runtime.cache;
+  real : path -> path;
+}
+
+(* The arguments given to a function, as the fields of a record *)
+let arguments key : (expr, string) result =
+  match strip (Parsing.parse ("{" ^ Hashtbl.find inputs key ^ "}")) with
+  | {expr = Record {rest = None; _}; _} as args -> Ok args
+  | _ -> Error "expected arguments"
+  | exception Parsing.Syntax_error {msg; _} -> Error msg
+
 let evaluation doc (program : path Type.expr) errors =
-  let cache = cache doc program errors in
-  let rec slots path (e : path Type.expr) =
-    match e.expr with
-    | Let {body; _} -> (path @ [0]) :: slots (path @ [1]) body
-    | Abstract (_, body) -> slots (path @ [0]) body
-    | Alias (_, _, body) -> slots (path @ [1]) body
-    | _ -> [path]
-  in
-  let ev = {slots = slots [] program; found = []; rest = None} in
+  let ev = {slots = layout [] 0 [] program; found = []; calls = []; rest = None} in
   let found path shown tooltip = ev.found <- (path, (shown, tooltip)) :: ev.found in
   let show_bound pat env env' =
     let bound = List.filteri (fun i _ -> i < List.length env' - List.length env) env' in
@@ -1479,28 +1541,89 @@ let evaluation doc (program : path Type.expr) errors =
     let show name v = Runtime.show (Option.value (List.assoc_opt name types) ~default:(Type.empty ())) v in
     String.concat ", " (List.rev_map (fun (name, v) -> name ^ " = " ^ show name v) bound)
   in
-  (* The whole program's value, which has its type in its tooltip *)
-  let result value =
-    let shown = Runtime.show program.ty value in
-    found (List.nth ev.slots (List.length ev.slots - 1)) shown
-      (Printf.sprintf "the %s %s" (Type.show program.ty) shown);
-    prune ();
-    Runtime.Done ()
+  (* A chain's value, which has its type in its tooltip *)
+  let result sc path ty value =
+    let shown = Runtime.show ty value in
+    found (sc.real path) shown (Printf.sprintf "the %s %s" (Type.show ty) shown)
   in
-  let rec go env path (e : path Type.expr) =
+  (* [sc] with [node] in place of the one at [path], checked, and the first
+     type error in it that isn't one in the program edited *)
+  let made sc path (node : expr) real =
+    let doc = match update (E sc.source) path (fun _ -> E node) with E e -> e | _ -> invalid_arg "made" in
+    let program, problems =
+      match locate [] (E doc) with
+      | E located -> check ~vars:prelude.vars located
+      | _ -> invalid_arg "made"
+    in
+    let problem =
+      List.find_map (fun (p, problem) ->
+          if is_prefix path p && not (List.mem (real p) errors) then Some (Type.describe problem) else None)
+        problems
+    in
+    let node = match find typed (E program) path with Some (E e) -> e | _ -> invalid_arg "made" in
+    {source = doc; program; cache = cache doc program (List.map fst problems); real}, node, problem
+  in
+  let rec go sc env path (e : path Type.expr) ~ty =
     match e.expr with
     | Let {pat; defn; body} ->
-      Runtime.after (Runtime.define ~cache env pat defn) (function
+      Runtime.after (Runtime.define ~cache:sc.cache env pat defn) (function
           | Some env' ->
             let shown = show_bound pat env env' in
-            found (path @ [0]) shown shown;
-            go env' (path @ [1]) body
-          | None -> result Runtime.hole)
-    | Abstract (_, body) -> go env (path @ [0]) body
-    | Alias (_, _, body) -> go env (path @ [1]) body
-    | _ -> Runtime.after (Runtime.eval ~cache env e) result
+            found (sc.real (path @ [0])) shown shown;
+            Runtime.after (call sc env path defn (path @ [0; 1]) (path @ [0])) (fun () ->
+                go sc env' (path @ [1]) body ~ty)
+          | None -> result sc (final path e) ty Runtime.hole; Done ())
+    | Abstract (_, body) -> go sc env (path @ [0]) body ~ty
+    | Alias (_, _, body) -> go sc env (path @ [1]) body ~ty
+    | _ ->
+      Runtime.after (Runtime.eval ~cache:sc.cache env e) (fun value ->
+          result sc path ty value;
+          call sc env path e path path)
+  (* Calls the function [value], at [value_path], if the slot at [at] has
+     arguments for it, with [whole], evaluated in [env], in place of it.
+     A function written out is called by binding its parameters to the
+     arguments and evaluating its body, as code outside any function, so its
+     bindings' values are found too. Any other is applied to them. *)
+  and call sc env whole (value : path Type.expr) value_path at =
+    let at = sc.real at in
+    match List.assoc_opt at ev.slots with
+    | Some (Call {key; _}, _) when given key ->
+      let fail msg = ev.calls <- (at, Error msg) :: ev.calls; Runtime.Done () in
+      let report = Option.iter (fun msg -> ev.calls <- (at, Error msg) :: ev.calls) in
+      let within prefix p = is_prefix prefix p in
+      let moved prefix target p = sc.real (target @ List.drop (List.length prefix) p) in
+      begin match arguments key, get untyped (E sc.source) value_path with
+        | Error msg, _ -> fail msg
+        | Ok args, E {expr = Function {params; deps; body}; _} ->
+          let body_path = value_path @ [body_index params deps] in
+          let probe : expr =
+            {expr = Let {pat = {pat = Record {fields = params; rest = false}; loc = ()}; defn = args; body}; loc = ()}
+          in
+          let real p = if within (whole @ [1]) p then moved (whole @ [1]) body_path p else sc.real p in
+          let sc, node, problem = made sc whole probe real in
+          report problem;
+          begin match node.expr with
+            | Let {pat; defn; body} ->
+              Runtime.after (Runtime.define ~cache:sc.cache env pat defn) (function
+                  | Some env -> go sc env (whole @ [1]) body ~ty:body.ty
+                  | None -> Done ())
+            | _ -> invalid_arg "call"
+          end
+        | Ok args, E f ->
+          let applied : expr = {expr = Apply {f; args = (match args.expr with Record r -> r.fields | _ -> []); deps = None}; loc = ()} in
+          let real p = if within (whole @ [0]) p then moved (whole @ [0]) value_path p else sc.real p in
+          let sc, node, problem = made sc whole applied real in
+          Runtime.after (Runtime.eval ~cache:sc.cache env node) (fun returned ->
+              let shown = Runtime.show node.ty returned in
+              ev.calls <- (at, match problem with Some msg -> Error msg | None -> Ok shown) :: ev.calls;
+              Done ())
+        | Ok _, _ -> fail "not a function"
+      end
+    | _ -> Done ()
   in
-  ev.rest <- Some (fun () -> go prelude.env [] program);
+  let top = {source = doc; program; cache = cache doc program errors; real = Fun.id} in
+  ev.rest <- Some (fun () ->
+      Runtime.after (go top prelude.env [] program ~ty:program.ty) (fun () -> prune (); Done ()));
   ev
 
 let now () = Js.to_float (new%js Js.date_now)##getTime
@@ -1520,31 +1643,117 @@ let run ev =
       try go (rest ()) with e ->
         ev.rest <- None;
         let msg = "evaluation failed: " ^ Printexc.to_string e in
-        Option.iter (fun path -> ev.found <- (path, (msg, msg)) :: ev.found)
-          (List.find_opt (fun path -> not (List.mem_assoc path ev.found)) ev.slots))
+        Option.iter (fun (path, _) -> ev.found <- (path, (msg, msg)) :: ev.found)
+          (List.find_opt (fun (path, _) -> not (List.mem_assoc path ev.found)) ev.slots))
     ev.rest
 
 (* The elements values are shown in, by path, as last drawn, so they can be
-   filled in as they're found *)
-let slot_elements : (path * Dom_html.element Js.t) list ref = ref []
+   filled in as they're found: the slot, and what in it shows the value *)
+let slot_elements : (path * (Dom_html.element Js.t * Dom_html.element Js.t)) list ref = ref []
 
-(* Shows the value for a slot, or that it's still being found *)
-let fill_slot ev path (el : Dom_html.element Js.t) =
-  let shown, tooltip, name =
+(* The last expressions of the bodies of functions called that are on the
+   same line as their calls, and so are shown in their calls' slots *)
+let merged : path list ref = ref []
+
+(* Shows the value for a slot, or that it's still being found. A call shows
+   what it returns, after its arguments. *)
+let fill_slot ev path ((_, el) : Dom_html.element Js.t * Dom_html.element Js.t) =
+  let pending = ev.rest <> None in
+  let value path =
     match List.assoc_opt path ev.found with
-    | Some (shown, tooltip) -> shown, tooltip, "value"
-    | None when ev.rest <> None -> "…", "evaluating", "value pending"
-    | None -> "", "", "value"
+    | Some (shown, tooltip) -> Some (shown, tooltip)
+    | None when pending -> Some ("…", "evaluating")
+    | None -> None
+  in
+  let shown, tooltip, name =
+    match List.assoc_opt path ev.slots with
+    | Some (Call {key; returns}, _) ->
+      let returned =
+        match List.assoc_opt path ev.calls, returns with
+        | Some (Error msg), _ -> Error msg
+        | Some (Ok shown), _ -> Ok (Some (shown, shown))
+        | None, Some r when List.mem r !merged ->
+          (* A function returned shows its own input, after this call's *)
+          Ok (match List.assoc_opt r ev.slots with Some (Call _, _) -> None | _ -> value r)
+        | None, Some _ -> Ok None
+        | None, None -> Ok (if given key && pending then Some ("…", "evaluating") else None)
+      in
+      begin match returned with
+        | Ok (Some (shown, tooltip)) -> " = " ^ shown, tooltip, "returned"
+        | Ok None -> "", "", "returned"
+        | Error msg -> "  " ^ msg, msg, "returned wrong"
+      end
+    | _ when List.mem path !merged -> "", "", "value"
+    | _ ->
+      match value path with
+      | Some (shown, tooltip) -> shown, tooltip, (if List.mem_assoc path ev.found then "value" else "value pending")
+      | None -> "", "", "value"
   in
   el##.className := Js.string name;
   el##.title := Js.string tooltip;
   el##.textContent := Js.some (Js.string shown)
 
-(* Each value is shown in the gutter, level with the line its node starts *)
-let slot ev path =
+(* Set below, to find the program's values again once arguments change *)
+let arguments_changed = ref (fun () -> ())
+
+(* The inputs for functions' arguments, by key, kept across redraws, so
+   what's being typed in one isn't lost *)
+let argument_inputs : (string list, Dom_html.inputElement Js.t) Hashtbl.t = Hashtbl.create 8
+
+let argument_input st key =
+  match Hashtbl.find_opt argument_inputs key with
+  | Some input -> input
+  | None ->
+    let input = Dom_html.createInput doc in
+    input##.className := Js.string "arguments";
+    let fit () =
+      input##.style##.width := Js.string (Printf.sprintf "%dch" (max 1 (String.length (Js.to_string input##.value))))
+    in
+    fit ();
+    (* Keys and clicks are its own, not the editor's *)
+    let own = Dom_html.handler (fun ev -> Dom_html.stopPropagation ev; Js._true) in
+    input##.onclick := own;
+    input##.ondblclick := own;
+    input##.onkeydown := Dom_html.handler (fun ev ->
+        Dom_html.stopPropagation ev;
+        let key = Js.Optdef.case ev##.key (fun () -> "") Js.to_string in
+        if key = "Enter" || key = "Escape" then input##blur;
+        Js._true);
+    input##.onfocus := Dom_html.handler (fun _ ->
+        Option.iter (fun cell -> leave st cell; !redraw ()) st.editing;
+        Js._true);
+    input##.oninput := Dom_html.handler (fun _ ->
+        fit ();
+        Hashtbl.replace inputs key (Js.to_string input##.value);
+        !arguments_changed ();
+        Js._true);
+    Hashtbl.replace argument_inputs key input;
+    input
+
+(* Each value is shown in the gutter, level with the line its node starts,
+   and those within calls a little further in. A call's slot has an input
+   for its arguments. *)
+let slot st ev path =
   let el = Dom_html.createSpan doc in
-  fill_slot ev path el;
-  slot_elements := (path, el) :: !slot_elements;
+  let shown =
+    match List.assoc_opt path ev.slots with
+    | Some (Call {key; _}, depth) ->
+      el##.className := Js.string "value call";
+      if depth > 0 then el##.style##.marginLeft := Js.string (Printf.sprintf "%dch" (4 + 2 * depth));
+      let name = if List.mem path !merged then "" else List.nth key (List.length key - 1) in
+      Dom.appendChild el (text (name ^ "("));
+      Dom.appendChild el (argument_input st key);
+      Dom.appendChild el (text ")");
+      let returned = Dom_html.createSpan doc in
+      Dom.appendChild el returned;
+      returned
+    | Some (Value, depth) ->
+      if depth > 0 then el##.style##.marginLeft := Js.string (Printf.sprintf "%dch" (4 + 2 * depth));
+      el
+    | None -> el
+  in
+  fill_slot ev path (el, shown);
+  slot_elements := (path, (el, shown)) :: !slot_elements;
   (el :> Dom.node Js.t)
 
 (* A type error, in a block under the line it's on *)
@@ -1639,7 +1848,7 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
           put g (List.nth breaks i);
           let p = path @ [i] in
           cell (Before p);
-          if List.mem p ctx.evaluation.slots then Dom.appendChild !line (slot ctx.evaluation p);
+          if List.mem_assoc p ctx.evaluation.slots then Dom.appendChild !line (slot st ctx.evaluation p);
           Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) p child);
           cell (After p);
           after_block := is_block child;
@@ -1741,6 +1950,15 @@ let draw st =
   let {program; problems; evaluation; _} = analyse st in
   let root = E program in
   let editor = Dom_html.getElementById "editor" in
+  (* An input for arguments being typed in stays focused *)
+  let focused =
+    Js.Opt.to_option doc##.activeElement
+    |> Fun.flip Option.bind (fun active ->
+        Hashtbl.fold (fun _ input found ->
+            if (input :> Dom_html.element Js.t) == active then Some (input, input##.selectionStart, input##.selectionEnd)
+            else found)
+          argument_inputs None)
+  in
   editor##.innerHTML := Js.string "";
   slot_elements := [];
   let ctx = {evaluation; problems; placed = false} in
@@ -1751,18 +1969,49 @@ let draw st =
       Dom.appendChild editor st.area
     | _ -> ()
   in
-  if List.mem [] evaluation.slots then Dom.appendChild editor (slot evaluation []);
+  if List.mem_assoc [] evaluation.slots then Dom.appendChild editor (slot st evaluation []);
   cell (Before []);
   let pending = ref [] in
   Dom.appendChild editor (render st ctx ~report:(fun msg -> pending := msg :: !pending) [] root);
   cell (After []);
   if st.editing <> None && not ctx.placed then Dom.appendChild editor st.area;
   List.iter (fun msg -> Dom.appendChild editor (problem_block false msg)) (List.rev !pending);
+  (* What a call returns is shown in its slot if its body's last expression
+     is on the same line *)
+  let top path = Option.map (fun (el, _) -> (el##getBoundingClientRect)##.top) (List.assoc_opt path !slot_elements) in
+  merged := List.filter_map (fun (path, (slot, _)) ->
+      match slot with
+      | Call {returns = Some r; _} ->
+        begin match top path, top r with
+          | Some a, Some b when Float.abs (Js.to_float a -. Js.to_float b) < 1. -> Some r
+          | _ -> None
+        end
+      | _ -> None)
+      evaluation.slots;
+  List.iter (fun r ->
+      match List.assoc_opt r evaluation.slots, List.assoc_opt r !slot_elements with
+      | Some (Call _, _), Some (el, _) ->
+        let call = List.find_map (fun (path, (slot, _)) ->
+            match slot with Call {returns = Some r'; _} when r' = r -> Some path | _ -> None)
+            evaluation.slots
+        in
+        Option.iter (fun path ->
+            Option.iter (fun (parent, _) -> el##.style##.marginLeft := Js.string ""; Dom.appendChild parent el)
+              (List.assoc_opt path !slot_elements))
+          call
+      | _ -> ())
+    !merged;
+  List.iter (fun (path, els) -> fill_slot evaluation path els) !slot_elements;
   let set id s = (Dom_html.getElementById id)##.textContent := Js.some (Js.string s) in
   (* Why the prelude didn't load, and what's happened in the editor *)
   set "output" (String.concat "\n" (List.filter (( <> ) "") [prelude_error; st.message]));
   set "source" (print untyped (E st.doc));
-  Option.iter (show_cell st) st.editing
+  Option.iter (show_cell st) st.editing;
+  Option.iter (fun (input, start, stop) ->
+      input##focus;
+      input##.selectionStart := start;
+      input##.selectionEnd := stop)
+    focused
 
 let move st path = if find untyped (root st) path <> None then st.cursor <- path
 
@@ -1810,6 +2059,7 @@ let () =
   area##setAttribute (Js.string "spellcheck") (Js.string "false");
   let st = {doc = program; cursor = []; editing = None; message = ""; undo = []; area} in
   redraw := (fun () -> draw st);
+  arguments_changed := (fun () -> analysis := None; draw st);
   let composing ev = Js.to_bool (Js.Unsafe.coerce ev)##.isComposing in
   (* Typing finishes tokens, but deleting doesn't, so they can be changed *)
   let changed ~typed =
