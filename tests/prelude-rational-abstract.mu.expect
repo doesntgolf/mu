@@ -1,0 +1,2 @@
+line 3, column 2: cannot unify {.num : *, ..} with Rational
+line 3, column 31: cannot unify Rational with {.num : [#neg(rec 'a. [#succ('a), #one]), #zero, #pos(rec 'b. [#succ('b), #one])], .den : rec 'c. [#succ('c), #one]}

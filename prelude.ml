@@ -1,11 +1,9 @@
 (* The prelude: a Mu record, whose fields are in scope in every program *)
 let source = {|
-; The naturals, from zero, the positive naturals, from one, the integers, and
-; the rationals, in lowest terms
+; The naturals, from zero, the positive naturals, from one, and the integers
 type Nat = rec 'n. [#succ('n), #zero] in
 type Positive = rec 'p. [#succ('p), #one] in
 type Int = [#neg(Positive), #zero, #pos(Positive)] in
-type Rational = {.num : Int, .den : Positive} in
 
 let nat =
 	let add(the Nat a, the Nat b) =
@@ -189,7 +187,11 @@ let int =
 	{.of_nat = of_nat, .negate = negate, .add = add, .sub = sub, .mul = mul, .read = read, .show = show}
 in
 
+; The rationals, abstract so they're always in lowest terms
 let rational =
+	abstract Rational in
+	; Only for num and den with no common factor
+	let lowest(the Int num, the Positive den) = the Rational {.num = num, .den = den} in
 	; a / b, for b dividing a, by subtracting b until it's all gone, which
 	; takes no more steps than a
 	let divide(the Positive a, the Positive b) =
@@ -206,44 +208,46 @@ let rational =
 	in
 	; num / den, in lowest terms
 	let make(the Int num, the Positive den) =
-		the Rational (num [
-			#zero -> {.num = #zero, .den = &#one},
-			#pos(n) -> let g = positive.gcd(n, den) in {.num = #pos(divide(n, g)), .den = divide(den, g)},
-			#neg(n) -> let g = positive.gcd(n, den) in {.num = #neg(divide(n, g)), .den = divide(den, g)}
-		])
+		num [
+			#zero -> lowest(#zero, &#one),
+			#pos(n) -> let g = positive.gcd(n, den) in lowest(#pos(divide(n, g)), divide(den, g)),
+			#neg(n) -> let g = positive.gcd(n, den) in lowest(#neg(divide(n, g)), divide(den, g))
+		]
 	in
-	let of_int(the Int n) = the Rational {.num = n, .den = &#one} in
-	let negate(the Rational a) = the Rational {.num = int.negate(a.num), .den = a.den} in
+	let of_int(the Int n) = lowest(n, &#one) in
+	let num(the Rational a) = a.num in
+	let den(the Rational a) = a.den in
+	let negate(the Rational a) = lowest(int.negate(a.num), a.den) in
 	let add(the Rational a, the Rational b) =
 		make(int.add(int.mul(a.num, #pos(b.den)), int.mul(b.num, #pos(a.den))), positive.mul(a.den, b.den))
 	in
-	let sub(the Rational a, the Rational b) = add(a, negate(b)) in
+	let sub(a, b) = add(a, negate(b)) in
 	let mul(the Rational a, the Rational b) = make(int.mul(a.num, b.num), positive.mul(a.den, b.den)) in
 	; 1 / a, unless a is zero
 	let inverse(the Rational a) =
 		a.num [
 			#zero -> #zero_division,
-			#pos(n) -> #ok(the Rational {.num = #pos(a.den), .den = n}),
-			#neg(n) -> #ok(the Rational {.num = #neg(a.den), .den = n})
+			#pos(n) -> #ok(lowest(#pos(a.den), n)),
+			#neg(n) -> #ok(lowest(#neg(a.den), n))
 		]
 	in
 	; a / b, unless b is zero
-	let div(the Rational a, the Rational b) =
+	let div(a, b) =
 		inverse(b) [
 			#ok(c) -> #ok(mul(a, c)),
 			#zero_division -> #zero_division
 		]
 	in
-	let compare(the Rational a, the Rational b) =
-		sub(a, b).num [
+	let compare(a, b) =
+		num(sub(a, b)) [
 			#neg(_) -> #less,
 			#zero -> #equal,
 			#pos(_) -> #greater
 		]
 	in
 	{
-		.make = make, .of_int = of_int, .negate = negate, .add = add, .sub = sub, .mul = mul,
-		.inverse = inverse, .div = div, .compare = compare
+		.make = make, .of_int = of_int, .num = num, .den = den, .negate = negate,
+		.add = add, .sub = sub, .mul = mul, .inverse = inverse, .div = div, .compare = compare
 	}
 in
 

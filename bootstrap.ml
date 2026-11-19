@@ -2222,11 +2222,15 @@ end = struct
         after text (function None -> notate value notes | text -> Done text)
     in
     let rec aux ty value =
+      let abstract = match (Type.prune ty).shape with Rigid {abs; _} -> Some abs.name | _ -> None in
       let ty, notes = look ty in
       after (match value with Hole -> Done None | _ -> notate value notes) (function
           | Some text -> add text; Done ()
           | None ->
             match value with
+            | Hole -> add "_"; Done ()
+            (* Abstract, unless it has a notation *)
+            | _ when Option.is_some abstract -> add ("<" ^ Option.get abstract ^ ">"); Done ()
             | Record values ->
               add "{";
               after (parts (typed (fields_of `Record ty) values)) (fun () -> add "}"; Done ())
@@ -2240,8 +2244,7 @@ end = struct
             | Nat n -> add (string_of_int n); Done () (* a numeral, of a type not known *)
             | Roll value ->
               add "&";
-              aux (match ty.shape with Recurs r -> r.body | _ -> Type.empty ()) value
-            | Hole -> add "_"; Done ())
+              aux (match ty.shape with Recurs r -> r.body | _ -> Type.empty ()) value)
     (* Fields, positional ones without their names *)
     and parts fields =
       let rec go i = function
