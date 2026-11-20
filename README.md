@@ -360,8 +360,10 @@ wherever it's used: with `let x = 5 in nat.add(x, x)`, it's the later use that d
 applied to. The notations are inferred once the whole program is checked, in order, and
 filling one in can pin down the types of others. In the typed program, every numeral's
 notation is filled in, so what's inferred is only a matter of how the program is written.
-The editor shows an inferred notation dimmed beside the numeral, and keeps inferring it as
-the program changes until one is chosen.
+The editor shows an inferred notation dimmed beside the numeral while it's selected, and
+keeps inferring it as the program changes until one is chosen. A numeral whose notation can't be inferred yet,
+which the rest of the program may still pin down, is underlined as a warning rather than an
+error, and says why only while it's selected.
 
 A notation is a variable, or a field within one, which must be known before the program
 runs: one bound outside any function's parameters, `recur`, or match, whose definition

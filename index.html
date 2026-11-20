@@ -8,11 +8,13 @@
     :root {
       --bg: #fdfdfc; --fg: #222; --dim: #888; --select: #dbe8ff; --hover: #f0f0ee;
       --error: #c62828; --error-bg: #fbeceb; --hole: #e6e6e3; --panel: #f4f4f2; --border: #e2e2de;
+      --warning: #a15c00; --warning-bg: #fcf3e3;
     }
     @media (prefers-color-scheme: dark) {
       :root {
         --bg: #1c1c1e; --fg: #e4e4e4; --dim: #8a8a8e; --select: #2d4470; --hover: #2a2a2c;
         --error: #ff7b72; --error-bg: #3a2526; --hole: #3a3a3c; --panel: #252527; --border: #38383b;
+        --warning: #e3b341; --warning-bg: #352d1d;
       }
     }
     body { margin: 0; background: var(--bg); color: var(--fg);
@@ -51,6 +53,8 @@
     .node:hover { background: var(--hover); }
     .node.selected, .node.selected .line { background: var(--select); }
     .error { text-decoration: underline wavy var(--error); text-underline-offset: 3px; }
+    /* Told only while selected */
+    .node.warning { text-decoration: underline wavy var(--warning); text-underline-offset: 3px; }
     /* Under the line with the error, and not widening the program, so the
        values stay beside it */
     .problem { width: fit-content; max-width: 70ch; margin: 2px -70ch 4px 0;
@@ -60,6 +64,7 @@
     .form-hole, .form-wildcard { background: var(--hole); padding: 0 2px; }
     .indent { padding-left: 2ch; }
     .problem.indent { margin-left: 2ch; padding-left: 8px; }
+    .problem.warning { border-left-color: var(--warning); background: var(--warning-bg); color: var(--warning); }
     /* The text being edited, which grows as it's typed */
     .cell { display: inline-block; min-width: 1ch; vertical-align: top; white-space: pre;
             outline: none; border-radius: 3px; background: var(--hover);

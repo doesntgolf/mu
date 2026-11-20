@@ -1832,18 +1832,28 @@ let slot st ev path =
   slot_elements := (path, (el, shown)) :: !slot_elements;
   (el :> Dom.node Js.t)
 
-(* A type error, in a block under the line it's on *)
-let problem_block indent msg =
+(* A problem's message, and whether it's only a warning *)
+type notice = {message : string; warning : bool}
+
+(* A problem, in a block under the line it's on *)
+let problem_block indent notice =
   let el = Dom_html.createDiv doc in
-  el##.className := Js.string (if indent then "problem indent" else "problem");
-  Dom.appendChild el (text msg);
+  let classes = ["problem"] @ (if indent then ["indent"] else []) @ (if notice.warning then ["warning"] else []) in
+  el##.className := Js.string (String.concat " " classes);
+  Dom.appendChild el (text notice.message);
   (el :> Dom.node Js.t)
 
-(* The values and type errors to show by path, and whether the cell has been
-   put in yet *)
+(* Problems that are only warnings: numerals whose notations aren't inferred,
+   which the rest of the program, as it's written, may yet pin down. They're
+   only told when their node is selected. *)
+let is_warning = function Type.No_notation _ | Type.Ambiguous_notation _ -> true | _ -> false
+
+(* The values, type errors, and warnings to show by path, and whether the
+   cell has been put in yet *)
 type context = {
   evaluation : evaluation;
   problems : (path * string) list;
+  warnings : (path * string) list;
   mutable placed : bool;
 }
 
@@ -1861,10 +1871,17 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
     let el = Dom_html.createSpan doc in
     let classes = ["node"; "form-" ^ form typed node] in
     let classes = if path = st.cursor && st.editing = None then "selected" :: classes else classes in
-    let problems = List.filter_map (fun (p, msg) -> if p = path then Some msg else None) ctx.problems in
-    let classes = if problems <> [] then "error" :: classes else classes in
+    let here = List.filter_map (fun (p, msg) -> if p = path then Some msg else None) in
+    let problems = here ctx.problems and warnings = here ctx.warnings in
+    let classes =
+      if problems <> [] then "error" :: classes
+      else if warnings <> [] then "warning" :: classes
+      else classes
+    in
     el##.className := Js.string (String.concat " " classes);
-    List.iter report problems;
+    List.iter (fun message -> report {message; warning = false}) problems;
+    if path = st.cursor && st.editing = None then
+      List.iter (fun message -> report {message; warning = true}) warnings;
     let select ev =
       Dom_html.stopPropagation ev;
       Option.iter (leave st) st.editing;
@@ -1876,10 +1893,10 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
     let line = ref (el :> Dom.node Js.t) and indented = ref false in
     let pending = ref [] in
     let flush () =
-      List.iter (fun msg -> Dom.appendChild el (problem_block !indented msg)) (List.rev !pending);
+      List.iter (fun notice -> Dom.appendChild el (problem_block !indented notice)) (List.rev !pending);
       pending := []
     in
-    let report = if block then (fun msg -> pending := msg :: !pending) else report in
+    let report = if block then (fun notice -> pending := notice :: !pending) else report in
     let new_line indent =
       flush ();
       indented := indent;
@@ -1934,13 +1951,15 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
             | None -> parts ?sugared typed node));
     let g = take () in
     if bracketed then put (String.trim g) (closing_break node) else put g None;
-    (* An inferred notation is shown, but apart from what's written *)
-    Option.iter (fun (name, fields) ->
-        let span = Dom_html.createSpan doc in
-        span##.className := Js.string "inferred";
-        Dom.appendChild span (text (" using " ^ String.concat "." (name :: fields)));
-        Dom.appendChild !line span)
-      (inferred st path node);
+    (* An inferred notation is shown only while it's selected, and apart from
+       what's written *)
+    if path = st.cursor && st.editing = None then
+      Option.iter (fun (name, fields) ->
+          let span = Dom_html.createSpan doc in
+          span##.className := Js.string "inferred";
+          Dom.appendChild span (text (" using " ^ String.concat "." (name :: fields)));
+          Dom.appendChild !line span)
+        (inferred st path node);
     flush ();
     (el :> Dom.node Js.t)
 
@@ -1981,12 +2000,13 @@ let show_cell st cell =
   selection##removeAllRanges;
   selection##addRange range
 
-(* The program as last checked, with its type errors and its evaluation,
-   which are only found again when it changes *)
+(* The program as last checked, with its type errors, warnings, and
+   evaluation, which are only found again when it changes *)
 type analysis = {
   of_doc : expr;
   program : path Type.expr;
   problems : (path * string) list;
+  warnings : (path * string) list;
   evaluation : evaluation;
 }
 
@@ -2027,8 +2047,12 @@ let analyse st =
       | E located -> check ~vars:prelude.vars located
       | _ -> invalid_arg "analyse"
     in
-    let problems = List.map (fun (path, problem) -> path, Type.describe problem) errors in
-    let a = {of_doc = st.doc; program; problems; evaluation = evaluation st.doc program (List.map fst errors)} in
+    let warnings, problems = List.partition (fun (_, problem) -> is_warning problem) errors in
+    let described = List.map (fun (path, problem) -> path, Type.describe problem) in
+    let a = {
+      of_doc = st.doc; program; problems = described problems; warnings = described warnings;
+      evaluation = evaluation st.doc program (List.map fst errors);
+    } in
     analysis := Some a;
     run a.evaluation;
     if a.evaluation.rest <> None then continue_later a.evaluation;
@@ -2060,7 +2084,7 @@ let draw_menu st (editor : Dom_html.element Js.t) =
   | _ -> st.menu <- None
 
 let draw st =
-  let {program; problems; evaluation; _} = analyse st in
+  let {program; problems; warnings; evaluation; _} = analyse st in
   let root = E program in
   let editor = Dom_html.getElementById "editor" in
   (* An input for arguments being typed in stays focused *)
@@ -2074,7 +2098,7 @@ let draw st =
   in
   editor##.innerHTML := Js.string "";
   slot_elements := [];
-  let ctx = {evaluation; problems = problems @ evaluation.problems; placed = false} in
+  let ctx = {evaluation; problems = problems @ evaluation.problems; warnings; placed = false} in
   let cell at =
     match st.editing with
     | Some cell when cell.at = at ->
@@ -2085,10 +2109,10 @@ let draw st =
   if List.mem_assoc [] evaluation.slots then Dom.appendChild editor (slot st evaluation []);
   cell (Before []);
   let pending = ref [] in
-  Dom.appendChild editor (render st ctx ~report:(fun msg -> pending := msg :: !pending) [] root);
+  Dom.appendChild editor (render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root);
   cell (After []);
   if st.editing <> None && not ctx.placed then Dom.appendChild editor st.area;
-  List.iter (fun msg -> Dom.appendChild editor (problem_block false msg)) (List.rev !pending);
+  List.iter (fun notice -> Dom.appendChild editor (problem_block false notice)) (List.rev !pending);
   (* What a call returns is shown in its slot if its body's last expression
      is on the same line *)
   let top path = Option.map (fun (el, _) -> (el##getBoundingClientRect)##.top) (List.assoc_opt path !slot_elements) in
