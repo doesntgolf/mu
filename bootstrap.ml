@@ -25,9 +25,9 @@ module Annot = struct
 end
 
 (* A numeral as written: a natural number, maybe after a minus sign, read
-   by the notation a variable holds, or a field within it, or else by the
-   naturals' own *)
-type numeral = {minus : bool; magnitude : int; notation : (string * string list) option}
+   by the notation a variable holds, or a field within it. Without one, it's
+   inferred, and filled in in the typed tree. *)
+type numeral = {minus : bool; magnitude : int; mutable notation : (string * string list) option}
 
 (* A numeral, written as it's read *)
 let write_numeral n =
@@ -253,6 +253,8 @@ module Type = struct
     | Not_constant of string (* a notation's variable, which isn't known before running *)
     | Unreadable of string (* a numeral, which its notation reads as this instead *)
     | Unmatchable (* a numeral pattern, which its notation reads as a function *)
+    | No_notation of t (* a numeral, which no notation in scope reads as this *)
+    | Ambiguous_notation of (string * string list) list (* a numeral, which these all could read *)
 
   (* A recursive type's binder is its own node, so cyclic types are cyclic
      graphs, and every layer of a cycle has the same notes. The index is
@@ -564,6 +566,11 @@ module Type = struct
       name ^ " isn't known until the program runs, so it can't be a notation"
     | Unreadable what -> "the notation reads this as " ^ what
     | Unmatchable -> "the notation reads this as something with a function in it, which can't be matched"
+    | No_notation ty -> "no notation in scope reads numerals as " ^ show ty
+    | Ambiguous_notation choices ->
+      "which notation reads this is ambiguous: it could be "
+      ^ String.concat " or " (List.map (fun (name, fields) -> String.concat "." (name :: fields)) choices)
+      ^ ", so write one with `using`"
 
   (* Copies a type, preserving cycles, with [leaf] choosing replacements for
      variables and abstract types, and [notes] for the copies' notes, which
@@ -907,8 +914,17 @@ module Type = struct
     | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> bound q) fields
     | Roll q | The (_, q) | Or (q, _) -> bound q
 
-  (* Whether patterns have numerals in notations other than the naturals' *)
-  let unread (pats : _ pat list) = List.exists (fun p -> Pat.uses (fun (p : _ pat) -> p.pat) p <> []) pats
+  (* Whether patterns have numerals, which are only known once they're read *)
+  let unread (pats : _ pat list) =
+    let rec has (p : _ pat) =
+      match p.pat with
+      | Numeral _ -> true
+      | Var _ | Wildcard -> false
+      | Record {fields; _} | Variant (_, fields) -> List.exists (fun (_, q) -> has q) fields
+      | Roll q | The (_, q) -> has q
+      | Or (q, r) -> has q || has r
+    in
+    List.exists has pats
 
   (* The problem, if patterns aren't exhaustive, following Maranget's
      usefulness algorithm. Closes the open variant rows they must close to
@@ -917,12 +933,12 @@ module Type = struct
      enough, there's no single least choice of rows to close, and it's
      ambiguous.
 
-     Patterns with numerals in other notations are only checked once they're
-     read, when [read] gives the patterns they're read as, or else they
-     don't count as missing anything. By then, checking is done, so no rows
-     can be closed. *)
+     Numerals are only known once they're read, when [read] gives the
+     patterns they're read as. Until then, they're wildcards, which match
+     whatever they'd be read as, so what's missing then is missing anyway,
+     and the rows closed then are needed anyway. Once they're read, checking
+     is done, so no more rows can be closed. *)
   let exhaustive ?read (pats : _ pat list) =
-    if read = None && unread pats then None else
     (* A wildcard in place of a pattern *)
     let wild (p : _ pat) = {p with pat = Wildcard; ty = empty ()} in
     let rec row_type ty =
@@ -944,20 +960,10 @@ module Type = struct
     (* Finds a value, as text, that no row matches, treating the open variant
        rows [closed] picks as closed, and collecting the open rows into [found] *)
     let found = ref [] in
-    (* A numeral as the rolls and tags it stands for *)
-    let rec unfold (p : _ pat) n =
-      match (prune p.ty).shape with
-      | Recurs r ->
-        let layer = if n = 0 then Pat.Variant ("zero", []) else Variant ("succ", [label 0, unfold p (n - 1)]) in
-        {p with pat = Roll {p with pat = layer; ty = r.body}}
-      | _ -> p
-    in
     let rec go closed n rows =
       let rec expand = function
         | {pat = Or (p, q); _} :: rest -> expand (p :: rest) @ expand (q :: rest)
         | {pat = The (_, p); ty; _} :: rest when not (is_error ty) -> expand (p :: rest)
-        | ({pat = Numeral {notation = None; magnitude; _}; ty; _} as p) :: rest when not (is_error ty) ->
-          expand (unfold p magnitude :: rest)
         | ({pat = Numeral _; ty; loc} as p) :: rest when not (is_error ty) ->
           let read = Option.bind read (fun read -> read loc) in
           expand (Option.value read ~default:{p with pat = Wildcard} :: rest)
@@ -1066,16 +1072,23 @@ module Type = struct
     (* Given each hole and wildcard's location, the variables known before
        running in scope there, and the type expected of it *)
     holes : ('loc -> (string * t) list -> t -> unit) option;
+    inferred : 'loc inferred list ref; (* numerals written without notations, last first *)
   }
+
+  (* A numeral whose notation is inferred, once its type is known well
+     enough that only one of the notations [known] where it's written fits *)
+  and 'loc inferred = {numeral : numeral; ty : t; known : (string * t) list; at : 'loc}
+
+  (* The variables known before running in scope, each once *)
+  let known scope =
+    let visible = List.fold_left (fun acc (name, ty) ->
+        if List.mem_assoc name acc then acc else acc @ [name, ty]) [] scope.vars
+    in
+    List.filter (fun (name, _) -> List.mem name scope.consts) visible
 
   (* Tells [scope.holes] of a hole or wildcard *)
   let hole scope loc expected =
-    Option.iter (fun holes ->
-        let visible = List.fold_left (fun acc (name, ty) ->
-            if List.mem_assoc name acc then acc else acc @ [name, ty]) [] scope.vars
-        in
-        holes loc (List.filter (fun (name, _) -> List.mem name scope.consts) visible) expected)
-      scope.holes
+    Option.iter (fun holes -> holes loc (known scope) expected) scope.holes
 
   (* [scope] with [binds] in it, which are known before running if [const] *)
   let within scope ~const binds =
@@ -1117,13 +1130,13 @@ module Type = struct
   let tagged tag payload =
     variant [tag, record payload] ~rest:(fresh ())
 
-  (* The type of a numeral: the naturals, in decimal notation *)
-  let natural index =
-    recursive ~notations:[Decimal] index (fun nat -> variant ["succ", record [label 0, nat]; "zero", empty ()])
+  (* The naturals, in decimal notation *)
+  let natural () =
+    recursive ~notations:[Decimal] (empty ()) (fun nat -> variant ["succ", record [label 0, nat]; "zero", empty ()])
 
   (* A numeral as a notation is given it, its sign and its magnitude *)
   let native () =
-    let magnitude () = record [label 0, natural (empty ())] in
+    let magnitude () = record [label 0, natural ()] in
     variant ["plus", magnitude (); "minus", magnitude ()]
 
   (* A notation for values of type [ty]: how it reads numerals, as [ty] or
@@ -1133,25 +1146,80 @@ module Type = struct
     let show = func (record [label 0, ty]) (empty ()) (native ()) in
     record ["read", read; "show", show] ~rest:(fresh ())
 
+  (* The type of numerals in the notation [binding] holds, or a field within
+     it, which has it as a note, and the problem with it, if any *)
+  let notated binding fields =
+    let ty = {(fresh ()) with notes = notes [Read {binding; fields}]} in
+    let rec go held = function
+      | [] -> expect (notation ty) held
+      | field :: fields ->
+        let inner = fresh () in
+        first (expect (record [field, inner] ~rest:(fresh ())) held) (fun () -> go inner fields)
+    in
+    ty, go (instantiate binding) fields
+
+  (* The notations among [known] variables, and fields within them a few
+     deep, that read numerals as [ty] *)
+  let notations_for known ty =
+    let wanted = notation ty in
+    let rec within depth name fields ty =
+      let inner =
+        match row_of `Record ty with
+        | Some row when depth > 0 ->
+          let fields' = fst (flatten `Record row) in
+          List.concat_map (fun (field, ty) -> within (depth - 1) name (fields @ [field]) ty)
+            (List.filteri (fun i (field, _) -> not (List.mem_assoc field (List.take i fields'))) fields')
+        | _ -> []
+      in
+      (if fits wanted ty then [name, fields] else []) @ inner
+    in
+    List.concat_map (fun (name, ty) -> within 2 name [] (instantiate ty)) known
+
   (* A numeral's type, and the problem with it, if any. Its notation must be
-     known before the program runs, and the type has it as a note. *)
-  let numeral scope index n =
+     known before the program runs. Without one, it's inferred once the
+     program is checked, so until then its type is weak: never generalized,
+     so it's the same type everywhere it's used. *)
+  let numeral scope at n =
     match n.notation with
-    | None when n.minus && n.magnitude > 0 -> natural index, Some (Unreadable "#negative")
-    | None -> natural index, None
+    | None ->
+      let ty = fresh ~level:0 () in
+      scope.inferred := {numeral = n; ty; known = known scope; at} :: !(scope.inferred);
+      ty, None
     | Some (name, fields) ->
       match List.assoc_opt name scope.vars with
       | None -> fresh (), Some (Unbound_variable name)
       | Some _ when not (List.mem name scope.consts) -> fresh (), Some (Not_constant name)
-      | Some binding ->
-        let ty = {(fresh ()) with notes = notes [Read {binding; fields}]} in
-        let rec go held = function
-          | [] -> expect (notation ty) held
-          | field :: fields ->
-            let inner = fresh () in
-            first (expect (record [field, inner] ~rest:(fresh ())) held) (fun () -> go inner fields)
-        in
-        ty, go (instantiate binding) fields
+      | Some binding -> notated binding fields
+
+  (* Fills in the notations of numerals written without them. Each is the one
+     notation that fits, of those known where it's written. Filling one in
+     can pin down the types of others, so it goes in order, until none can be.
+     The rest have none that fits, or more than one. *)
+  let infer report inferred =
+    (* The rest, once the first that only one notation fits is filled in *)
+    let rec fill before = function
+      | [] -> None
+      | n :: after ->
+        match notations_for n.known n.ty with
+        | [name, fields] ->
+          n.numeral.notation <- Some (name, fields);
+          let ty, problem = notated (List.assoc name n.known) fields in
+          Option.iter (report n.at) (first problem (fun () -> expect n.ty ty));
+          Some (List.rev_append before after)
+        | _ -> fill (n :: before) after
+    in
+    let rec go pending =
+      match fill [] pending with
+      | Some rest -> go rest
+      | None ->
+        List.iter (fun n ->
+            if not (is_error (prune n.ty)) then
+              match notations_for n.known n.ty with
+              | [] -> report n.at (No_notation n.ty)
+              | choices -> report n.at (Ambiguous_notation choices))
+          pending
+    in
+    go inferred
 
 
   (* A type annotation's type, with the problems in it reported at [loc].
@@ -1274,7 +1342,8 @@ module Type = struct
       node (The (ann, q)) ty (expect expected ty)
 
     | Numeral n ->
-      let ty, problem = numeral scope (fresh ()) n in
+      let n = {n with notation = n.notation} in (* a copy, to fill in if inferred *)
+      let ty, problem = numeral scope p.loc n in
       node (Numeral n) ty (found expected ty problem)
 
     (* Both sides must bind the same names, with the same types. All of them
@@ -1307,7 +1376,8 @@ module Type = struct
     | Hole -> hole scope e.loc expected; node Hole expected None
 
     | Numeral n ->
-      let ty, problem = numeral scope (empty ()) n in
+      let n = {n with notation = n.notation} in (* a copy, to fill in if inferred *)
+      let ty, problem = numeral scope e.loc n in
       node (Numeral n) ty (found expected ty problem)
 
     | Dep name ->
@@ -1501,24 +1571,25 @@ module Type = struct
       let problem = first problem (fun () -> expect layer_ty input_ty) in
       node (Recur {continue; forget; root; input; accs; body}) ty (found expected ty problem)
 
-  (* The problems with patterns that have numerals in other notations, once
+  (* The problems with patterns that have numerals, once
      [read] gives the patterns they're read as, where checking would have
      found them *)
   let exhaustive_read read (program : _ expr) =
     let problems = ref [] in
-    let check loc pats =
-      if unread pats then
+    (* Unless checking found them missing something already *)
+    let check ty loc pats =
+      if unread pats && not (is_error ty) then
         Option.iter (fun problem -> problems := (loc, problem) :: !problems) (exhaustive ~read pats)
     in
     let rec go (e : _ expr) =
       begin match e.expr with
-        | Match (_, clauses) -> check e.loc (List.map fst clauses)
-        | Let {pat; _} -> check pat.loc [pat]
+        | Match (_, clauses) -> check e.ty e.loc (List.map fst clauses)
+        | Let {pat; _} -> check pat.ty pat.loc [pat]
         | Function {params; deps; _} ->
           let ty = record (List.map (fun (name, (p : _ pat)) -> name, p.ty) params) in
-          check e.loc [{pat = Record {fields = params; rest = false}; ty; loc = e.loc}];
-          Option.iter (fun (p : _ pat) -> check p.loc [p]) deps
-        | Recur {root; accs; _} -> List.iter (fun (p : _ pat) -> check p.loc [p]) (root :: List.map fst accs)
+          check e.ty e.loc [{pat = Record {fields = params; rest = false}; ty; loc = e.loc}];
+          Option.iter (fun (p : _ pat) -> check p.ty p.loc [p]) deps
+        | Recur {root; accs; _} -> List.iter (fun (p : _ pat) -> check p.ty p.loc [p]) (root :: List.map fst accs)
         | _ -> ()
       end;
       ignore (Expr.map go Fun.id e.expr)
@@ -1530,7 +1601,10 @@ module Type = struct
   let program ?(vars = []) ?holes report e =
     level := 0;
     fun_level := 0;
-    let e = check {vars; types = []; deps = empty (); consts = List.map fst vars; report; holes} (fresh ()) e in
+    let inferred = ref [] in
+    let scope = {vars; types = []; deps = empty (); consts = List.map fst vars; report; holes; inferred} in
+    let e = check scope (fresh ()) e in
+    infer report (List.rev !inferred);
     decr level;
     generalize e.ty;
     e
@@ -2052,8 +2126,8 @@ module Runtime : sig
   val finish : 'a result -> 'a
   (* An evaluation, then [f] of its result *)
   val after : 'a result -> ('a -> 'b result) -> 'b result
-  (* What reading a program's numerals finds: the values of those in
-     notations other than the naturals', by where they are, which
+  (* What reading a program's numerals finds: their values, by where they
+     are, which
      evaluation is given, and the notations, for showing values *)
   type 'loc numerals
   (* A value of a type, in its type's notations, which are found in
@@ -2076,7 +2150,7 @@ module Runtime : sig
   val define :
     ?cache:'loc cache -> ?numerals:'loc numerals -> (string * value) list -> 'loc Type.pat -> 'loc Type.expr ->
     (string * value) list option result
-  (* Reads the numerals in notations other than the naturals', in a program
+  (* Reads the numerals in a program
      whose variables known before running are those of an environment.
      Gives their values, and where a notation reads one as something other
      than #ok. *)
@@ -2276,9 +2350,8 @@ end = struct
     in
     go a b
 
-  (* The environment with what [p] binds, if it matches. Numerals in
-     notations other than the naturals' match as the patterns [patterns] has
-     for them. *)
+  (* The environment with what [p] binds, if it matches. Numerals match as
+     the patterns [patterns] has for them. *)
   let rec bind patterns env (p : _ Type.pat) value =
     match p.pat, value with
     | _ when Type.is_error p.ty -> raise Indeterminate
@@ -2290,20 +2363,11 @@ end = struct
     | Pat.Roll _, Nat _ -> bind patterns env p (unfold value)
     | Pat.Roll p, Roll value -> bind patterns env p value
     | Pat.The (_, p), _ -> bind patterns env p value
-    | Pat.Numeral {notation = Some _; _}, _ ->
+    | Pat.Numeral _, _ ->
       begin match Hashtbl.find_opt patterns p.loc with
         | Some q -> bind patterns env q value
         | None -> raise Indeterminate (* not read *)
       end
-    | Pat.Numeral {magnitude = n; _}, _ ->
-      let rec is n = function
-        | Nat m -> n = m
-        | Roll (Variant ("zero", [])) -> n = 0
-        | Roll (Variant ("succ", [_, value])) -> n > 0 && is (n - 1) value
-        | Roll Hole | Hole -> raise Indeterminate
-        | _ -> false
-      in
-      if is n value then Some env else None
     | Pat.Or (p, q), _ ->
       begin match bind patterns env p value with
         | None -> bind patterns env q value
@@ -2362,8 +2426,8 @@ end = struct
     | exception Indeterminate -> return k Hole
 
   (* Evaluates [node], its parts with [part], and the bodies of functions
-     and recurs with [eval]. Numerals in notations other than the naturals'
-     have the values [numerals] has for them. *)
+     and recurs with [eval]. Numerals have the values [numerals] has for
+     them. *)
   and step numerals part env (node : _ Type.expr) k =
     match node.expr with
     | Expr.Record {fields = es; rest} ->
@@ -2445,8 +2509,7 @@ end = struct
           fields part env (List.map (fun (name, _, init) -> name, init) accs) (fun inits ->
               loop ((label 0, input) :: inits) k))
 
-    | Expr.Numeral {notation = None; magnitude; _} -> return k (Nat magnitude)
-    | Expr.Numeral {notation = Some _; _} ->
+    | Expr.Numeral _ ->
       return k (Option.value (Hashtbl.find_opt numerals.values node.loc) ~default:Hole)
 
     | Expr.Hole -> return k Hole
@@ -2470,9 +2533,8 @@ end = struct
 
   exception Unmatchable
 
-  (* The pattern a value of type [ty] matches as, at [loc]: a natural as a
-     numeral, and the rest as what they're made of, with abstract types seen
-     through. A function can't be matched, and a hole isn't known. *)
+  (* The pattern a value of type [ty] matches as, at [loc]: what it's made
+     of, with abstract types seen through. A function can't be matched, and a hole isn't known. *)
   let rec pattern_of loc ty value : _ Type.pat =
     let rec under ty =
       let ty = Type.prune ty in
@@ -2485,8 +2547,6 @@ end = struct
       name, pattern_of loc (Option.value (List.assoc_opt name types) ~default:(Type.empty ())) value
     in
     match value with
-    | Nat n when (match ty.shape with Recurs _ -> true | _ -> false) ->
-      node (Numeral {minus = false; magnitude = n; notation = None})
     | Nat _ -> pattern_of loc ty (unfold value)
     | Roll value -> node (Roll (pattern_of loc (match ty.shape with Recurs r -> r.body | _ -> Type.empty ()) value))
     | Record values -> node (Record {fields = List.map (part (fields_of `Record ty)) values; rest = false})

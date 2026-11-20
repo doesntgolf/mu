@@ -1193,20 +1193,15 @@ let notations st path =
   end;
   match !found with
   | None -> []
-  | Some (known, expected) ->
-    let wanted = Type.notation expected in
-    let rec within depth name fields ty =
-      let inner =
-        match Type.row_of `Record ty with
-        | Some row when depth > 0 ->
-          let fields' = fst (Type.flatten `Record row) in
-          List.concat_map (fun (field, ty) -> within (depth - 1) name (fields @ [field]) ty)
-            (List.filteri (fun i (field, _) -> not (List.mem_assoc field (List.take i fields'))) fields')
-        | _ -> []
-      in
-      (if Type.fits wanted ty then [name, fields] else []) @ inner
-    in
-    List.concat_map (fun (name, ty) -> within 2 name [] (Type.instantiate ty)) known
+  | Some (known, expected) -> Type.notations_for known expected
+
+(* The notation the numeral at [path] is inferred to be in, if it's written
+   without one and only one fits *)
+let inferred st path (node : checked) =
+  match node, numeral_at st path with
+  | (E {expr = Numeral {notation = Some notation; _}; _} | P {pat = Numeral {notation = Some notation; _}; _}),
+    Some {notation = None; _} -> Some notation
+  | _ -> None
 
 (* Opens the menu of notations for the selected numeral, if it is one *)
 let open_menu st =
@@ -1240,7 +1235,7 @@ let menu_key st m key =
   | _ -> st.menu <- None; false
 
 let choice_label = function
-  | None -> "none: a natural number"
+  | None -> "none: inferred from its use"
   | Some (name, fields) -> String.concat "." (name :: fields)
 
 (* Rows are a record's entries, a match's clauses, a recur's accumulators,
@@ -1934,9 +1929,18 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
           cell (After p);
           after_block := is_block child;
           i + 1)
-        0 (parts ?sugared typed node));
+        0 (match inferred st path node with
+            | Some _ -> List.map (fun n -> Text (write_numeral n)) (Option.to_list (numeral_at st path))
+            | None -> parts ?sugared typed node));
     let g = take () in
     if bracketed then put (String.trim g) (closing_break node) else put g None;
+    (* An inferred notation is shown, but apart from what's written *)
+    Option.iter (fun (name, fields) ->
+        let span = Dom_html.createSpan doc in
+        span##.className := Js.string "inferred";
+        Dom.appendChild span (text (" using " ^ String.concat "." (name :: fields)));
+        Dom.appendChild !line span)
+      (inferred st path node);
     flush ();
     (el :> Dom.node Js.t)
 

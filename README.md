@@ -342,13 +342,26 @@ SVG - structured documents, mathematical notation, and vector graphics.
 #### Numerals
 
 A numeral, like `42` or `-7`, is read by a notation, named after it with `using`, as in
-`-7 using int.numeral`. A notation is a record with `.read`, which takes the numeral as
+`-7 using int`. A notation is a record with `.read`, which takes the numeral as
 `[#plus(nat), #minus(nat)]`, its sign and magnitude, where `nat` is
 `rec 'n. [#succ('n), #zero]`, and gives back `#ok(x)`, or else another tag that says why
 it can't, and `.show`, which goes the other way, from a value to a numeral. So a notation
 for values of type `'a` has type
 `{.read : fun([#plus(nat), #minus(nat)]) -> [#ok('a), ..], .show : fun('a) -> [#plus(nat), #minus(nat)], ..}`,
-and a numeral it reads has type `'a`. Without `using`, a numeral is a natural number.
+and a numeral it reads has type `'a`.
+
+Without `using`, a numeral's notation is inferred, from the notations known where it's
+written, as the one notation that reads numerals as what it's used as. So in
+`nat.add(x, 2)`, `2` is read by the prelude's `nat`. There's no default: a numeral that no
+notation fits, or more than one does, as in `{1}`, is an error until it's given one. A
+numeral's type isn't generalized, like a weak type variable in OCaml, so it's one type
+wherever it's used: with `let x = 5 in nat.add(x, x)`, it's the later use that decides
+`x`'s notation, and a numeral pattern in a function is decided by what the function is
+applied to. The notations are inferred once the whole program is checked, in order, and
+filling one in can pin down the types of others. In the typed program, every numeral's
+notation is filled in, so what's inferred is only a matter of how the program is written.
+The editor shows an inferred notation dimmed beside the numeral, and keeps inferring it as
+the program changes until one is chosen.
 
 A notation is a variable, or a field within one, which must be known before the program
 runs: one bound outside any function's parameters, `recur`, or match, whose definition
@@ -358,9 +371,11 @@ variables notations need. A numeral its notation reads as something other than `
 error, which says what it read it as.
 
 A numeral in a pattern matches as the pattern for what it's read as, which can't have a
-function in it. So patterns with numerals in other notations are only checked for
-exhaustiveness once they're read, and as checking is done by then, without closing any
-variant rows. Where they aren't exhaustive, a value none of them match evaluates to a hole.
+function in it. So patterns with numerals are only fully checked for exhaustiveness once
+they're read. While checking, numerals count as wildcards, which match whatever they'll be
+read as, so what's missing then is missing anyway, and the variant rows closed then need to
+be. Once read, as checking is done by then, they're checked again without closing any more.
+Where they aren't exhaustive, a value none of them match evaluates to a hole.
 
 A numeral's type takes note of its notation, and unifying types takes the union of their
 notes, so values of the type are shown in it: by its `.show`, as a numeral. So with the

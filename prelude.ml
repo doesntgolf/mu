@@ -17,7 +17,7 @@ let nat =
 	in
 	let mul(the Nat a, the Nat b) =
 		the Nat (
-			recur (a <- a, acc = 0) do
+			recur (a <- a, acc = the Nat &#zero) do
 			a [
 				#zero -> acc,
 				#succ(a) ->

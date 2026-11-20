@@ -5,4 +5,4 @@ let bit = {
 	.show(b) = b [#off -> #plus(0), #on -> #plus(1)]
 } in
 let notations = {.bit = bit} in
-{1 using bit, 0 using notations.bit, -0}
+{1 using bit, 0 using notations.bit}
