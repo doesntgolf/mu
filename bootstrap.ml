@@ -1929,6 +1929,12 @@ module Parsing = struct
       | _ -> unexpected pos
     in
 
+    (* A type, written as an annotation. Nothing missing from it is offered
+       to be filled in, as it's read whole. *)
+    let annotation pos =
+      try type_expr pos with Syntax_error e -> raise (Syntax_error {e with expected = None})
+    in
+
     let rec pattern pos =
       let start = skip input pos in
       let p, pos = atomic_pattern pos in
@@ -1966,7 +1972,7 @@ module Parsing = struct
         pnode (Pat.Roll p) start pos
 
       | The, next ->
-        let ty, pos = type_expr next in
+        let ty, pos = annotation next in
         let p, next = pattern pos in
         pnode (Pat.The (ty, p)) start next
 
@@ -2060,14 +2066,14 @@ module Parsing = struct
       | Type, next ->
         begin match tokenize next with
           | Ident name, next ->
-            let ann, pos = type_expr (expect Equal next) in
+            let ann, pos = annotation (expect Equal next) in
             let body, next = expr (expect In pos) in
             enode (Expr.Alias (name, ann, body)) start next
           | _ -> unexpected next
         end
 
       | The, next ->
-        let ty, pos = type_expr next in
+        let ty, pos = annotation next in
         let e, next = operand pos in
         enode (Expr.The (ty, e)) start next
 
@@ -2110,7 +2116,7 @@ module Parsing = struct
       | EOF, _ -> x
       | _ -> unexpected pos
     in
-    whole expr, whole pattern, whole type_expr
+    whole expr, whole pattern, whole annotation
 
   let parse input = let expr, _, _ = grammar input in expr ()
   let parse_pattern input = let _, pattern, _ = grammar input in pattern ()

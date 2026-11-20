@@ -824,9 +824,10 @@ let step_over root at token =
   | None -> Some (root, After parent, filled)
 
 (* Tokens that change what's before them: `(` after a let's name makes it a
-   function's, `let f(_) = e`, with e its body, and after a tag, gives it a
-   payload, and `,` after the input of a recur starts its accumulators *)
-let special root at (token : Parsing.token) =
+   function's, `let f(_) = e`, with e its body, and right after an entry's
+   name, `{.f(_) = _}`, and after a tag, gives it a payload, and `,` after
+   the input of a recur starts its accumulators *)
+let special root at ~named (token : Parsing.token) =
   match at, token with
   | After path, Comma ->
     let* parent, i = split path in
@@ -852,6 +853,15 @@ let special root at (token : Parsing.token) =
             Some (update root parent (fun _ -> Binding (name, defn)), Into (parent @ [1; 0]), [])
           | _ -> None
         end
+      | _ -> None
+    end
+  (* Right after an entry's name, before its `=`, it's a function's *)
+  | Into path, LeftParen when named ->
+    let* parent, _ = split path in
+    begin match get untyped root parent with
+      | Entry (Some name, E ({expr = Hole; _} as value)) ->
+        let value = {value with expr = Function {params = [label 0, wildcard]; deps = None; body = hole_expr}} in
+        Some (update root parent (fun _ -> Entry (Some name, E value)), Into (parent @ [0; 0]), [])
       | _ -> None
     end
   | _ -> None
@@ -952,7 +962,9 @@ let step st cell ?token text =
     | Some token, _ ->
       attempt (fun () ->
           match step_over root cell.at token with
-          | None -> special root cell.at token
+          | None ->
+            let named = match cell.filled with next :: _ -> next Parsing.Equal | [] -> false in
+            special root cell.at ~named token
           | stepped -> stepped)
     | None, _ -> None
   in
@@ -975,7 +987,7 @@ let step st cell ?token text =
    finished. A token that doesn't fit by itself is tried along with the ones
    after it, for `abstract t in` and annotations, which only fit whole.
    Returns whether nothing is left that doesn't fit. *)
-let commit st cell ~all =
+let commit_tokens st cell ~all =
   let upto = if all then String.length cell.text else cell.caret in
   let prefix = String.sub cell.text 0 upto in
   let finished =
@@ -993,14 +1005,34 @@ let commit st cell ~all =
   if finished <> [] then begin
     (match cell.at with Into path -> clear st path | After _ | Before _ -> ());
     let last = List.fold_left (fun _ (_, _, stop) -> stop) 0 finished in
-    let rec go = function
+    (* Each token by itself, or else, if it can be [joined], along with
+       those after it *)
+    let rec go ~joined = function
       | [] -> last
       | (token, start, stop) :: rest ->
-        if step st cell ~token (String.sub prefix start (stop - start)) then go rest
-        else if rest <> [] && step st cell (String.sub prefix start (last - start)) then last
-        else start
+        if step st cell ~token (String.sub prefix start (stop - start)) then go ~joined rest
+        else if not joined then start
+        else
+          (* Along with all the tokens after it, so what only fits whole,
+             like an annotation, is read whole. Or else along with fewer,
+             if those left, like the bracket after `5 using nat`, then go
+             on each by itself. *)
+          let rec ends = function
+            | [] -> []
+            | (_, _, stop) :: rest -> (stop, rest) :: ends rest
+          in
+          let rec join = function
+            | [] -> start
+            | (stop, rest) :: shorter ->
+              let doc = st.doc and at = cell.at and filled = cell.filled in
+              let undo () = st.doc <- doc; cell.at <- at; cell.filled <- filled in
+              if not (step st cell (String.sub prefix start (stop - start))) then join shorter
+              else if go ~joined:false rest = last then last
+              else (undo (); join shorter)
+          in
+          join (List.rev (ends rest))
     in
-    let consumed = go finished in
+    let consumed = go ~joined:true finished in
     let rest = String.sub cell.text consumed (String.length cell.text - consumed) in
     let trimmed = Parsing.skip rest 0 in
     cell.text <- String.sub rest trimmed (String.length rest - trimmed);
@@ -1008,6 +1040,20 @@ let commit st cell ~all =
     cell.anchor <- cell.caret
   end;
   settle st cell
+
+(* Like [commit_tokens], but with [all], text that reads whole in place of
+   the node is put there as it is, and the cell goes after it *)
+let commit st cell ~all =
+  let whole = String.trim cell.text in
+  match cell.at with
+  | Into path when all && whole <> "" && fill st path whole ->
+    cell.at <- After path;
+    cell.text <- "";
+    cell.anchor <- 0;
+    cell.caret <- 0;
+    cell.filled <- [];
+    true
+  | _ -> commit_tokens st cell ~all
 
 (* Backspace at the start of the cell takes apart what's before it. An empty
    item goes with the comma before it, into the end of the item before that.
@@ -1305,7 +1351,7 @@ let delete_row st path =
     | after ->
       (* The next row, which takes its place, or else the one before *)
       let is_row path = Option.map (form untyped) (find untyped after path) = Some (form untyped node) in
-      let cursor = List.find_opt is_row [path; parent @ [i - 1]] in
+      let cursor = List.find_opt is_row (path :: if i > 0 then [parent @ [i - 1]] else []) in
       change st after (Option.value cursor ~default:parent)
 
 (* An item of holes, for a list read in a frame *)
@@ -1832,6 +1878,13 @@ let slot st ev path =
   slot_elements := (path, (el, shown)) :: !slot_elements;
   (el :> Dom.node Js.t)
 
+(* Puts the cell in [parent], apart from the node it's before or after, as
+   what's typed there is read *)
+let append_cell st parent at =
+  (match at with After _ -> Dom.appendChild parent (text " ") | _ -> ());
+  Dom.appendChild parent st.area;
+  (match at with Before _ -> Dom.appendChild parent (text " ") | _ -> ())
+
 (* A problem's message, and whether it's only a warning *)
 type notice = {message : string; warning : bool}
 
@@ -1922,7 +1975,7 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
       match st.editing with
       | Some cell when cell.at = at ->
         ctx.placed <- true;
-        Dom.appendChild !line st.area
+        append_cell st !line at
       | _ -> ()
     in
     let breaks =
@@ -2103,7 +2156,7 @@ let draw st =
     match st.editing with
     | Some cell when cell.at = at ->
       ctx.placed <- true;
-      Dom.appendChild editor st.area
+      append_cell st editor at
     | _ -> ()
   in
   if List.mem_assoc [] evaluation.slots then Dom.appendChild editor (slot st evaluation []);
