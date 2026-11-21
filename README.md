@@ -228,6 +228,21 @@ function that's only applied within another, like `f` in `fun(f, x) -> f(x)`, is
 inferred to have no existential quantifiers. So a function that creates an abstract type
 can't be passed to it - each of its applications would produce a different type.
 
+Each clause of a pattern match is generalized the same way, as if it were a function
+applied right away. The abstract types a clause introduces - by `abstract`, or by calling
+a function with existential types - become its existential quantifiers. The clauses'
+types must then be the same up to renaming them, and the match gives each a fresh
+abstract type, so the clauses can make values of different underlying types:
+
+```
+let shape = b [#rect -> abstract T in {.state = the T {.w = 2, .h = 3}, .area(the T d) = nat.mul(d.w, d.h)},
+               #square -> abstract T in {.state = the T 4, .area(the T d) = nat.mul(d, d)}] in
+shape.area(shape.state)
+```
+
+As with an application, each match makes its own abstract types, so the results of two
+matches have different types even if they're written the same.
+
 An abstract type is generalized along with its underlying type. If the underlying type
 contains type variables that get generalized at a `let`, the abstract type becomes a type
 constructor with those variables as its parameters:

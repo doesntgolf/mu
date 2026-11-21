@@ -1406,15 +1406,45 @@ module Type = struct
       node (Apply {f; args; deps}) output (found expected output problem)
 
     (* Each clause's pattern is checked before its body, so its variables'
-       types are known there *)
+       types are known there.
+
+       Like a function's body, each clause's body is checked a function
+       level deeper, against a copy of the type expected, so the abstract
+       types it introduces are existential. Clauses with them are joined as
+       if each were a function called right away: their types must be the
+       same up to renaming them, and the match opens them afresh. *)
     | Match (left, clauses) ->
       let ty = fresh () in
       let left = check scope ty left in
-      let clauses = List.map (fun (pat, body) ->
+      let joined = ref None in
+      let clauses = List.mapi (fun i (pat, body) ->
           let binds = ref [] in
           let pat = pattern scope binds ty pat in
-          pat, check (within scope ~const:false !binds) expected body)
+          incr fun_level;
+          let output = refresh () expected in
+          let body = check (within scope ~const:false !binds) output body in
+          decr fun_level;
+          let exists = existentials output in
+          let problem =
+            if exists = [] then expect expected output
+            else
+              let thunk = func (record []) (empty ()) output ~exists in
+              match !joined with
+              | None -> joined := Some (thunk, i); None
+              | Some (first, _) -> expect first thunk
+          in
+          pat, mark scope body problem)
           clauses
+      in
+      (* The first clause with existentials is where they don't match the
+         other clauses, if they don't *)
+      let clauses =
+        match !joined with
+        | None -> clauses
+        | Some (first, at) ->
+          let opened = match (open_exists first).shape with Function fn -> fn.output | _ -> assert false in
+          let problem = expect expected opened in
+          List.mapi (fun i (pat, body) -> pat, if i = at then mark scope body problem else body) clauses
       in
       node (Match (left, clauses)) expected (exhaustive (List.map fst clauses))
 
