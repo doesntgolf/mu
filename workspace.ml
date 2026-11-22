@@ -936,6 +936,23 @@ let load () =
     |> Option.map Js.to_string
   with _ -> None
 
+(* Whether types are shown beside the program, rather than values, which is
+   also saved in the browser *)
+let types_key = Js.string "mu-workspace-beside"
+
+let showing_types =
+  ref (try
+         Js.Optdef.case Dom_html.window##.localStorage (fun () -> false) (fun s ->
+             Js.Opt.case (s##getItem types_key) (fun () -> false) (fun v -> Js.to_string v = "types"))
+       with _ -> false)
+
+let show_types on =
+  showing_types := on;
+  try
+    Js.Optdef.iter Dom_html.window##.localStorage (fun s ->
+        s##setItem types_key (Js.string (if on then "types" else "values")))
+  with _ -> ()
+
 let save st =
   try
     Js.Optdef.iter Dom_html.window##.localStorage (fun s ->
@@ -1571,6 +1588,58 @@ let rec layout key depth path (e : path Type.expr) =
   | Alias (_, _, body) -> layout key depth (path @ [1]) body
   | _ -> slot path "" e.ty e path
 
+(* The types beside a chain of lets at [path], [depth] functions in: what
+   each let binds, and the chain's last expression, and within the functions
+   written out in it, the same for their bodies. Each slot has its names,
+   if any, with their types. *)
+let rec type_layout depth path (e : path Type.expr) =
+  let within (value : path Type.expr) value_path =
+    match value.expr with
+    | Function {params; deps; body} -> type_layout (depth + 1) (value_path @ [body_index params deps]) body
+    | _ -> []
+  in
+  match e.expr with
+  | Let {pat; defn; body} ->
+    let bound =
+      match Type.bound pat with
+      | [] -> [None, pat.ty]
+      | names -> List.map (fun (name, ty) -> Some name, ty) names
+    in
+    ((path @ [0], (Value, depth)), bound) :: within defn (path @ [0; 1]) @ type_layout depth (path @ [1]) body
+  | Abstract (_, body) -> type_layout depth (path @ [0]) body
+  | Alias (_, _, body) -> type_layout depth (path @ [1]) body
+  | _ -> ((path, (Value, depth)), [None, e.ty]) :: within e path
+
+(* The types beside the program, as if they were values found. Each slot
+   outside any function is shown together with those within it, so a type
+   variable has the same name in each. A type that's an error isn't shown. *)
+let types program =
+  let rec groups = function
+    | [] -> []
+    | slot :: rest ->
+      let inner = List.take_while (fun ((_, (_, depth)), _) -> depth > 0) rest in
+      (slot :: inner) :: groups (List.drop (List.length inner) rest)
+  in
+  let show group =
+    let tys = List.concat_map (fun (_, bound) -> List.filter_map (fun (_, ty) ->
+        if Type.is_error (Type.prune ty) then None else Some ty) bound) group in
+    let shown = ref (Type.show_all tys) in
+    List.map (fun ((path, _), bound) ->
+        let each (name, ty) =
+          let ty =
+            if Type.is_error (Type.prune ty) then ""
+            else match !shown with s :: rest -> shown := rest; s | [] -> ""
+          in
+          match name with Some name -> name ^ " : " ^ ty | None -> ty
+        in
+        let text = String.concat ", " (List.map each bound) in
+        path, (text, text))
+      group
+  in
+  let layout = type_layout 0 [] program in
+  {slots = List.map fst layout; found = List.concat_map show (groups layout);
+   calls = []; problems = []; rest = None}
+
 (* The free variables of each node, by path *)
 let free_variables (program : path Type.expr) =
   let table = Hashtbl.create 64 in
@@ -1853,7 +1922,7 @@ let fill_slot ev path ((_, el) : Dom_html.element Js.t * Dom_html.element Js.t) 
   in
   el##.className := Js.string name;
   el##.title := Js.string (arrows tooltip);
-  el##.textContent := Js.some (Js.string shown)
+  el##.textContent := Js.some (Js.string (arrows shown))
 
 (* Set below, to find the program's values again once arguments change *)
 let arguments_changed = ref (fun () -> ())
@@ -2125,7 +2194,7 @@ let rec continue_later ev =
         let problems = ev.problems in
         run ev;
         if ev.problems != problems then !redraw ()
-        else List.iter (fun (path, el) -> fill_slot ev path el) !slot_elements;
+        else if not !showing_types then List.iter (fun (path, el) -> fill_slot ev path el) !slot_elements;
         if ev.rest <> None then continue_later ev
       | _ -> ())
 
@@ -2177,7 +2246,12 @@ let draw_menu st (editor : Dom_html.element Js.t) =
   | _ -> st.menu <- None
 
 let draw st =
-  let {program; problems; warnings; evaluation; _} = analyse st in
+  let {program; problems; warnings; evaluation = values; _} = analyse st in
+  (* Beside the program: the values found, or the types, as if found *)
+  let evaluation =
+    if not !showing_types then values
+    else types program
+  in
   let root = E program in
   let editor = Dom_html.getElementById "editor" in
   (* An input for arguments being typed in stays focused *)
@@ -2191,7 +2265,7 @@ let draw st =
   in
   editor##.innerHTML := Js.string "";
   slot_elements := [];
-  let ctx = {evaluation; problems = problems @ evaluation.problems; warnings; placed = false} in
+  let ctx = {evaluation; problems = problems @ values.problems; warnings; placed = false} in
   let cell at =
     match st.editing with
     | Some cell when cell.at = at ->
@@ -2312,6 +2386,25 @@ let () =
       end;
       Js._true);
   listen "compositionend" (fun _ -> changed ~typed:true; Js._true);
+  (* Values or types beside the program. A button clicked isn't kept
+     focused, so keys go on to the editor. *)
+  let buttons = doc##querySelectorAll (Js.string "#beside button") in
+  let each f = for i = 0 to buttons##.length - 1 do Js.Opt.iter (buttons##item i) f done in
+  let for_types b =
+    Js.Opt.case (b##getAttribute (Js.string "data-beside")) (fun () -> false) (fun v -> Js.to_string v = "types")
+  in
+  let pressed () =
+    each (fun b -> b##setAttribute (Js.string "aria-pressed") (Js.string (string_of_bool (for_types b = !showing_types))))
+  in
+  each (fun b ->
+      b##.onmousedown := Dom_html.handler (fun _ -> Js._false);
+      b##.onclick := Dom_html.handler (fun _ ->
+          show_types (for_types b);
+          pressed ();
+          b##blur;
+          draw st;
+          Js._false));
+  pressed ();
   let inside = Dom_html.handler (fun ev -> Dom_html.stopPropagation ev; Js._true) in
   area##.onclick := inside;
   area##.ondblclick := inside;

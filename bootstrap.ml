@@ -441,8 +441,10 @@ module Type = struct
 
   (* A variable that appears once is shown as `*`, or a row variable as
      nothing after `..`, since its name would say nothing. So the variables
-     are counted first, then shown. *)
-  let show ty =
+     are counted first, then shown. Types shown all together share their
+     variables' names, and a variable appears once if it does in all of
+     them. *)
+  let show_all tys =
     let buf = Buffer.create 32 in
     let count = ref 0 and vars = ref [] and recs = ref [] in
     let uses = ref [] and counting = ref true in
@@ -556,14 +558,13 @@ module Type = struct
           | _ -> go rest)
         rest
     in
-    go ty;
+    List.iter (fun ty -> recs := []; go ty) tys;
     counting := false;
-    Buffer.clear buf;
     count := 0;
     vars := [];
-    recs := [];
-    go ty;
-    Buffer.contents buf
+    List.map (fun ty -> Buffer.clear buf; recs := []; go ty; Buffer.contents buf) tys
+
+  let show ty = List.hd (show_all [ty])
 
   (* Whether a node's type is an error, so the node has one *)
   let is_error ty = match ty.shape with Error _ -> true | _ -> false

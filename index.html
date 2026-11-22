@@ -76,10 +76,21 @@
     summary { cursor: pointer; }
     #source { white-space: pre-wrap; }
     .help { color: var(--dim); font-size: 13px; }
+    /* What's shown beside the program: values or types */
+    #beside { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+    #beside button { font: inherit; font-size: 13px; color: var(--dim); background: transparent;
+                     border: 1px solid var(--border); padding: 2px 12px; cursor: pointer; }
+    #beside button:first-child { border-radius: 6px 0 0 6px; }
+    #beside button:last-child { border-radius: 0 6px 6px 0; border-left: none; }
+    #beside button:hover { background: var(--hover); }
+    #beside button[aria-pressed="true"] { background: var(--select); color: var(--fg); }
   </style>
 </head>
 <body>
   <main>
+    <div id="beside" role="group" aria-label="Shown beside the program">
+      <button type="button" data-beside="values">Values</button><button type="button" data-beside="types">Types</button>
+    </div>
     <div id="program"><div id="editor"></div></div>
     <pre id="output"></pre>
     <p class="help">
