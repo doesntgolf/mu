@@ -1,0 +1,1 @@
+line 2, column 16: abstract type T escapes the rest of the bind, which the builder may run more than once

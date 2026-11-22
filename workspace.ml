@@ -172,10 +172,10 @@ let parts ?(sugared = false) s node =
      operand of `&` or `the`, which would take the match *)
   let open_ended x =
     match s.of_expr x with
-    | Let _ | Function _ | Abstract _ | Alias _ | Recur _ -> true
+    | Let _ | Function _ | Abstract _ | Alias _ | Recur _ | With _ | Bind _ -> true
     | _ -> false
   in
-  let prefixed x = match s.of_expr x with The _ | Roll _ -> true | _ -> false in
+  let prefixed x = match s.of_expr x with The _ | Roll _ | Pure _ -> true | _ -> false in
   let rec has_match x =
     match s.of_expr x with
     | Match _ -> true
@@ -219,6 +219,10 @@ let parts ?(sugared = false) s node =
         @ List.concat_map (fun (q, init) -> [Text ", "; Part (Acc (q, init))]) accs
         @ [Text ") do "; Part (E body)]
       | The (ann, r) -> [Text "the "; Part (T ann); Text " "] @ parens (has_match r) (E r)
+      | With {builder; body} -> [Text "with "; Part (E builder); Text " do "; Part (E body)]
+      | Bind {pat; defn; body} ->
+        [Text "let "; Part (P pat); Text " <- "; Part (E defn); Text " in "; Part (E body)]
+      | Pure r -> Text "pure " :: parens (has_match r) (E r)
       | Abstract (name, body) -> [Text ("abstract " ^ name ^ " in "); Part (E body)]
       | Alias (name, ann, body) -> [Text ("type " ^ name ^ " = "); Part (T ann); Text " in "; Part (E body)]
     end
@@ -258,8 +262,8 @@ let form s = function
       | Record _ -> "record" | Field _ -> "field" | Variant _ -> "variant" | Match _ -> "match"
       | Function _ -> "fun" | Apply _ -> "apply" | Dep _ -> "dep" | Var _ -> "var" | Let _ -> "let"
       | Roll _ -> "roll" | Recur _ -> "recur" | The _ -> "the" | Abstract _ -> "abstract"
-      | Alias _ -> "alias" | Numeral _ -> "numeral"
-      | Hole -> "hole"
+      | Alias _ -> "alias" | Numeral _ -> "numeral" | With _ -> "with" | Bind _ -> "bind"
+      | Pure _ -> "pure" | Hole -> "hole"
     end
   | P q ->
     begin match s.of_pat q with
@@ -385,6 +389,9 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
           | _ -> bad ()
         end
       | The _, [T ann; r] -> The (ann, e r)
+      | With _, [builder; body] -> With {builder = e builder; body = e body}
+      | Bind _, [P pat; defn; body] -> Bind {pat; defn = e defn; body = e body}
+      | Pure _, [r] -> Pure (e r)
       | Abstract (name, _), [body] -> Abstract (name, e body)
       | Alias (name, _, _), [T ann; body] -> Alias (name, ann, e body)
       | Var name, [] -> Var name
@@ -459,7 +466,7 @@ let tokens text =
 (* Whether typing more could make it a different token *)
 let extendable : Parsing.token -> bool = function
   | Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Number _ | Dot | Underscore
-  | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | Or -> true
+  | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or -> true
   | _ -> false
 
 (* Whether some text is only holes and the tokens around them, which reading
@@ -825,10 +832,26 @@ let step_over root at token =
 
 (* Tokens that change what's before them: `(` after a let's name makes it a
    function's, `let f(_) = e`, with e its body, and right after an entry's
-   name, `{.f(_) = _}`, and after a tag, gives it a payload, and `,` after
-   the input of a recur starts its accumulators *)
+   name, `{.f(_) = _}`, and after a tag, gives it a payload, `,` after
+   the input of a recur starts its accumulators, and `<-` after a let's
+   pattern, before its `=`, makes it a bind *)
 let special root at ~named (token : Parsing.token) =
+  let bind binding =
+    let* let_path, j = split binding in
+    match get untyped root let_path, get untyped root binding with
+    | E ({expr = Let {pat; defn; body}; _} as e), (Binding _ as binding) when j = 0 && not (sugar untyped binding) ->
+      let root = update root let_path (fun _ -> E {e with expr = Bind {pat; defn; body}}) in
+      let defn_path = let_path @ [1] in
+      Some (root, (if hole (E defn) then Into defn_path else Before defn_path), [])
+    | _ -> None
+  in
   match at, token with
+  | After path, LeftArrow ->
+    let* binding, i = split path in
+    if i = 0 then bind binding else None
+  | Into path, LeftArrow when named ->
+    let* binding, i = split path in
+    if i = 1 then bind binding else None
   | After path, Comma ->
     let* parent, i = split path in
     begin match get untyped root parent with

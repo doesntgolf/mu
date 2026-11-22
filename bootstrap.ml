@@ -124,6 +124,12 @@ module Expr = struct
         body : 'e
       }
 
+    (* `with builder do body`, where body's binds and pures use builder's
+       fields *)
+    | With of {builder : 'e; body : 'e}
+    | Bind of {pat : 'p; defn : 'e; body : 'e} (* `let p <- e in body` *)
+    | Pure of 'e (* `pure e` *)
+
     | The of Annot.t * 'e
     | Abstract of string * 'e (* `abstract t in e` *)
     | Alias of string * Annot.t * 'e (* `type T = annotation in e` *)
@@ -153,15 +159,23 @@ module Expr = struct
     | Recur {continue; forget; root; input; accs; body} ->
       Recur {continue; forget; root = p root; input = e input;
              accs = List.map (fun (q, x) -> p q, e x) accs; body = e body}
+    | With {builder; body} -> With {builder = e builder; body = e body}
+    | Bind {pat; defn; body} -> Bind {pat = p pat; defn = e defn; body = e body}
+    | Pure x -> Pure (e x)
     | The (ann, x) -> The (ann, e x)
     | Abstract (name, x) -> Abstract (name, e x)
     | Alias (name, ann, x) -> Alias (name, ann, e x)
     | Numeral n -> Numeral n
     | Hole -> Hole
 
+  (* The variable a `with` binds its builder to, which binds and pures use.
+     It's a keyword, so it can't be written as a variable. *)
+  let builder_name = "with"
+
   (* The variables free in an expression, given how to see the shapes of
      expressions and patterns, with "@" if it uses dependencies outside any
-     function. [each] is given each subexpression's. *)
+     function, and [builder_name] if it binds or pures outside any `with`.
+     [each] is given each subexpression's. *)
   let free ?(each = fun _ _ -> ()) shape pat_shape e =
     let union = List.fold_left (List.fold_left (fun acc v -> if List.mem v acc then acc else v :: acc)) [] in
     let without bound vars = List.filter (fun v -> not (List.mem v bound)) vars in
@@ -176,6 +190,7 @@ module Expr = struct
         | Hole -> []
         | Record {fields; rest} -> all (List.map snd fields @ Option.to_list rest)
         | Field (e, _) | Roll e | The (_, e) | Abstract (_, e) | Alias (_, _, e) -> go e
+        | Pure e -> union [[builder_name]; go e]
         | Variant (_, fields) -> all (List.map snd fields)
         | Match (e, clauses) ->
           union (go e :: List.map (fun (p, body) -> union [uses p; without (binds p) (go body)]) clauses)
@@ -184,6 +199,9 @@ module Expr = struct
           union (List.map uses ps @ [without ("@" :: List.concat_map binds ps) (go body)])
         | Apply {f; args; deps} -> all (f :: List.map snd args @ Option.to_list deps)
         | Let {pat; defn; body} -> union [uses pat; go defn; without (binds pat) (go body)]
+        | With {builder; body} -> union [go builder; without [builder_name] (go body)]
+        (* body is a function's, though it keeps the enclosing dependencies *)
+        | Bind {pat; defn; body} -> union [[builder_name]; uses pat; go defn; without (binds pat) (go body)]
         | Recur {continue; forget; root; input; accs; body} ->
           let ps = root :: List.map fst accs in
           let bound = continue :: forget :: List.concat_map binds ps in
@@ -247,7 +265,9 @@ module Type = struct
     | Ambiguous (* patterns only exhaustive if unknown variant types are closed *)
     | Escapes_parameter (* an existential type, through a function's parameter *)
     | Escapes_recursion of string (* an abstract type, from one iteration to the next *)
+    | Escapes_bind of string (* an abstract type, out of the rest of a bind *)
     | Index_escapes (* a `recur`'s index, out of it *)
+    | No_builder of string (* a bind or pure, outside any `with`, by the builder's field it uses *)
     | Unknown_type of string
     | Not_positive of string (* a recursive type's variable, where it can't be *)
     | Not_constant of string (* a notation's variable, which isn't known before running *)
@@ -559,7 +579,11 @@ module Type = struct
        and which ones is ambiguous: add a catch-all clause or a type annotation"
     | Escapes_parameter -> "abstract type escapes through a parameter"
     | Escapes_recursion name -> "abstract type " ^ name ^ " escapes the recursion"
+    | Escapes_bind name ->
+      "abstract type " ^ name ^ " escapes the rest of the bind, which the builder may run more than once"
     | Index_escapes -> "recursion index escapes"
+    | No_builder field ->
+      (if String.equal field "bind" then "`let p <- e`" else "`pure`") ^ " must be within a `with`, which gives its builder"
     | Unknown_type name -> "unknown type " ^ name
     | Not_positive _ -> "recursive type is not strictly positive"
     | Not_constant name ->
@@ -1509,39 +1533,53 @@ module Type = struct
       let x = check scope (repr ty) x in
       node (The (ann, x)) ty (expect expected ty)
 
-    (* The parameters and body are checked against a refreshed copy of the
-       function type expected, unless it has existential types, which the
-       body determines. They're copies so that the function's own abstract
-       types aren't unified with variables from outside it, which would make
-       them the outside's (see [occurs]) rather than existential. *)
     | Function {params; deps; body} ->
-      incr fun_level;
-      let inputs, deps_ty, output =
-        match (prune expected).shape with
-        | Function fn when fn.exists = [] ->
-          let copy = refresh () in
-          copy fn.inputs, copy fn.deps, copy fn.output
-        | _ -> fresh (), fresh (), fresh ()
+      let (params, deps, body), ty, problem = lambda scope expected e.loc params deps body in
+      node (Function {params; deps; body}) ty problem
+
+    (* body is checked with the builder bound like a let's, so each bind and
+       pure instantiates its type *)
+    | With {builder; body} ->
+      incr level;
+      let ty = fresh () in
+      let builder = check scope ty builder in
+      decr level;
+      generalize ty;
+      let body = check (within scope ~const:false [Expr.builder_name, ty]) expected body in
+      node (With {builder; body}) expected None
+
+    (* `let p <- e in body` is checked as builder.bind(e, fun(p) -> body),
+       except that body keeps the enclosing function's dependencies *)
+    | Bind {pat; defn; body} ->
+      let bind, problem = builder scope "bind" in
+      let defn_ty = fresh () and rest = fresh () and output = fresh () in
+      let shape = func (record [label 0, defn_ty; label 1, rest]) (empty ()) output in
+      let ((defn, pat, body), continuation), mismatch =
+        against shape bind (fun () ->
+            let defn = check scope defn_ty defn in
+            let exhaustive_of params _ = exhaustive [List.assoc (label 0) params] in
+            let (params, _, body), ty, problem =
+              lambda ~keeps_deps:true ~exhaustive_of scope rest e.loc [label 0, pat] None body
+            in
+            (* The builder may run it more than once, each time with its
+               own abstract types *)
+            let problem =
+              match ty.shape with
+              | Function {exists = abs :: _; _} -> Some (Escapes_bind abs.name)
+              | _ -> problem
+            in
+            (defn, List.assoc (label 0) params, body), problem)
       in
-      let binds = ref [] in
-      let slots = slots params in
-      let fields = record slots in
-      let params, _ = against inputs fields (fun () -> each (pattern scope binds) params slots) in
-      let problem = exhaustive [{pat = Record {fields = params; rest = false}; ty = fields; loc = e.loc}] in
-      let deps = Option.map (fun p ->
-          let p = pattern scope binds deps_ty p in
-          pmark scope p (exhaustive [p]))
-          deps
-      in
-      let body = check {(within scope ~const:false !binds) with deps = deps_ty} output body in
-      decr fun_level;
-      let exists = existentials output in
-      let escapes =
-        if mentions exists fields || mentions exists deps_ty then Some Escapes_parameter
-        else None
-      in
-      let ty = func fields deps_ty output ~exists in
-      node (Function {params; deps; body}) ty (found expected ty (first problem (fun () -> escapes)))
+      let problem = first problem (fun () -> first mismatch (fun () -> continuation)) in
+      node (Bind {pat; defn; body}) output (found expected output problem)
+
+    (* `pure e` is checked as builder.pure(e) *)
+    | Pure x ->
+      let pure, problem = builder scope "pure" in
+      let arg = fresh () and output = fresh () in
+      let shape = func (record [label 0, arg]) (empty ()) output in
+      let x, mismatch = against shape pure (fun () -> check scope arg x) in
+      node (Pure x) output (found expected output (first problem (fun () -> mismatch)))
 
     (* `recur (p <- e, acc = init, ...) do body`. Within body, [continue]
        continues with a subterm of e and new accumulators. p matches e's top
@@ -1601,6 +1639,61 @@ module Type = struct
       let problem = first problem (fun () -> expect layer_ty input_ty) in
       node (Recur {continue; forget; root; input; accs; body}) ty (found expected ty problem)
 
+  (* The field [name] of the innermost `with`'s builder, a fresh instance of
+     it, opened like a function that's applied *)
+  and builder scope name =
+    match List.assoc_opt Expr.builder_name scope.vars with
+    | None -> fresh (), Some (No_builder name)
+    | Some ty ->
+      let field = fresh () in
+      let problem = expect (record [name, field] ~rest:(fresh ())) (instantiate ty) in
+      open_exists field, problem
+
+  (* A function's parameters and body, and its type, and the problem with
+     it, if any: that it isn't the type expected, among others.
+
+     The parameters and body are checked against a refreshed copy of the
+     function type expected, unless it has existential types, which the
+     body determines. They're copies so that the function's own abstract
+     types aren't unified with variables from outside it, which would make
+     them the outside's (see [occurs]) rather than existential. The body
+     sees the function's dependencies, unless it [keeps_deps] of the
+     enclosing function. [exhaustive_of] checks the parameters, given their
+     record type, as a pattern for the whole record by default. *)
+  and lambda ?(keeps_deps = false) ?exhaustive_of scope expected loc params deps body =
+    incr fun_level;
+    let inputs, deps_ty, output =
+      match (prune expected).shape with
+      | Function fn when fn.exists = [] ->
+        let copy = refresh () in
+        copy fn.inputs, copy fn.deps, copy fn.output
+      | _ -> fresh (), fresh (), fresh ()
+    in
+    let binds = ref [] in
+    let slots = slots params in
+    let fields = record slots in
+    let params, _ = against inputs fields (fun () -> each (pattern scope binds) params slots) in
+    let problem =
+      match exhaustive_of with
+      | Some exhaustive_of -> exhaustive_of params fields
+      | None -> exhaustive [{pat = Record {fields = params; rest = false}; ty = fields; loc}]
+    in
+    let deps = Option.map (fun p ->
+        let p = pattern scope binds deps_ty p in
+        pmark scope p (exhaustive [p]))
+        deps
+    in
+    let inner = within scope ~const:false !binds in
+    let body = check (if keeps_deps then inner else {inner with deps = deps_ty}) output body in
+    decr fun_level;
+    let exists = existentials output in
+    let escapes =
+      if mentions exists fields || mentions exists deps_ty then Some Escapes_parameter
+      else None
+    in
+    let ty = func fields deps_ty output ~exists in
+    (params, deps, body), ty, found expected ty (first problem (fun () -> escapes))
+
   (* The problems with patterns that have numerals, once
      [read] gives the patterns they're read as, where checking would have
      found them *)
@@ -1620,6 +1713,7 @@ module Type = struct
           check e.ty e.loc [{pat = Record {fields = params; rest = false}; ty; loc = e.loc}];
           Option.iter (fun (p : _ pat) -> check p.ty p.loc [p]) deps
         | Recur {root; accs; _} -> List.iter (fun (p : _ pat) -> check p.ty p.loc [p]) (root :: List.map fst accs)
+        | Bind {pat; _} -> check e.ty e.loc [pat]
         | _ -> ()
       end;
       ignore (Expr.map go Fun.id e.expr)
@@ -1655,6 +1749,8 @@ module Parsing = struct
     | Rec
     | Recur
     | Do
+    | With
+    | Pure
     | Or
     | Underscore
     | LeftParen
@@ -1690,6 +1786,8 @@ module Parsing = struct
     | Rec -> "rec"
     | Recur -> "recur"
     | Do -> "do"
+    | With -> "with"
+    | Pure -> "pure"
     | Or -> "or"
     | Underscore -> "_"
     | LeftParen -> "("
@@ -1797,6 +1895,8 @@ module Parsing = struct
         | "rec" -> Rec
         | "recur" -> Recur
         | "do" -> Do
+        | "with" -> With
+        | "pure" -> Pure
         | "or" -> Or
         | "_" -> Underscore
         | _ -> Ident sym
@@ -2014,8 +2114,8 @@ module Parsing = struct
       let e, pos = atomic_expr pos in
       compound_expr start e pos
 
-    (* The operand of `&` and `the T` takes field accesses and applications,
-       but not a match, so `&e [clauses]` matches on `&e` *)
+    (* The operand of `&`, `the T` and `pure` takes field accesses and
+       applications, but not a match, so `&e [clauses]` matches on `&e` *)
     and operand pos =
       let start = skip input pos in
       let e, pos = atomic_expr pos in
@@ -2059,13 +2159,20 @@ module Parsing = struct
 
       | Let, next ->
         let pat, pos = pattern next in
-        let defn, next =
-          match pat.pat, tokenize pos with
-          | Pat.Var _, (LeftParen, _) -> lambda Equal pos (* `let f(x) = e` *)
-          | _ -> expr (expect Equal pos)
-        in
-        let body, next = expr (expect In next) in
-        enode (Expr.Let {pat; defn; body}) start next
+        begin match pat.pat, tokenize pos with
+          | _, (LeftArrow, next) ->
+            let defn, next = expr next in
+            let body, next = expr (expect In next) in
+            enode (Expr.Bind {pat; defn; body}) start next
+          | shape, token ->
+            let defn, next =
+              match shape, token with
+              | Pat.Var _, (LeftParen, _) -> lambda Equal pos (* `let f(x) = e` *)
+              | _ -> expr (expect Equal pos)
+            in
+            let body, next = expr (expect In next) in
+            enode (Expr.Let {pat; defn; body}) start next
+        end
 
       | Fun, next -> lambda ~start Arrow next
 
@@ -2084,6 +2191,15 @@ module Parsing = struct
         enode (Expr.Roll e) start next
 
       | Recur, next -> recur start (expect LeftParen next)
+
+      | With, next ->
+        let builder, pos = expr next in
+        let body, next = expr (expect Do pos) in
+        enode (Expr.With {builder; body}) start next
+
+      | Pure, next ->
+        let e, next = operand next in
+        enode (Expr.Pure e) start next
 
       | Abstract, next ->
         begin match tokenize next with
@@ -2545,10 +2661,34 @@ end = struct
           fields part env (List.map (fun (name, _, init) -> name, init) accs) (fun inits ->
               loop ((label 0, input) :: inits) k))
 
+    | Expr.With {builder; body} ->
+      part env builder (fun builder -> part ((Expr.builder_name, builder) :: env) body k)
+
+    (* The rest is a closure that keeps the enclosing function's
+       dependencies *)
+    | Expr.Bind {pat; defn; body} ->
+      part env defn (fun value ->
+          let rest = Native (fun args k ->
+              match bind numerals.patterns env pat (List.assoc (label 0) args) with
+              | Some env -> eval numerals env body k
+              | None | exception Indeterminate -> return k Hole)
+          in
+          use env "bind" [label 0, value; label 1, rest] k)
+
+    | Expr.Pure e -> part env e (fun value -> use env "pure" [label 0, value] k)
+
     | Expr.Numeral _ ->
       return k (Option.value (Hashtbl.find_opt numerals.values node.loc) ~default:Hole)
 
     | Expr.Hole -> return k Hole
+
+  (* Applies the field [name] of the innermost `with`'s builder to [args],
+     without dependencies *)
+  and use env name args k =
+    known (fun () -> List.assoc name (fields_of (List.assoc Expr.builder_name env))) (function
+        | Native f -> f args k
+        | Closure f -> f (Record []) args k
+        | _ -> return k Hole)
 
   (* Evaluates a node outside any function, through [cache] *)
   let rec outside numerals cache env (node : _ Type.expr) =
@@ -2690,7 +2830,11 @@ end = struct
       | Record {fields; rest} -> each (go known) (List.map snd fields @ Option.to_list rest)
       | Variant (_, fields) -> each (go known) (List.map snd fields)
       | Apply {f; args; deps} -> each (go known) (f :: List.map snd args @ Option.to_list deps)
-      | Field (e, _) | Roll e | The (_, e) | Abstract (_, e) | Alias (_, _, e) -> go known e
+      | With {builder; body} -> after (go known builder) (fun () -> go known body)
+      | Bind {pat; defn; body} ->
+        after (go known defn) (fun () ->
+            after (pattern known pat) (fun () -> go (without (Pat.binds pat_shape pat) known) body))
+      | Field (e, _) | Roll e | The (_, e) | Abstract (_, e) | Alias (_, _, e) | Pure e -> go known e
       | Var _ | Dep _ | Hole -> Done ()
     in
     after (go known program) (fun () ->

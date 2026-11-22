@@ -251,5 +251,19 @@ let rational =
 	}
 in
 
-{.nat = nat, .positive = positive, .int = int, .rational = rational}
+; Builders, for `with`: an optional value, and a value or the error
+; that stopped it
+let option = {
+	.bind(x, k) = x [#some(a) -> k(a), #none -> #none],
+	.pure(a) = #some(a)
+} in
+let result = {
+	.bind(x, k) = x [#ok(a) -> k(a), #error(e) -> #error(e)],
+	.pure(a) = #ok(a)
+} in
+
+{
+	.nat = nat, .positive = positive, .int = int, .rational = rational,
+	.option = option, .result = result
+}
 |}

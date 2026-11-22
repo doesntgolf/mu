@@ -51,7 +51,7 @@ scrutinee, as in `x [#some(y) -> y, #none -> d]`. Patterns mirror expressions: v
 alternatives (`p or q`).
 
 Patterns must be exhaustive everywhere they occur - in a match, a `let`, a function's
-parameters, and a `recur`. Patterns close exactly the open variant types they must close to
+parameters, a `recur`, and a bind. Patterns close exactly the open variant types they must close to
 be exhaustive, at any depth, to just the tags they handle. So
 `x [#some(#a) -> e1, #none -> e2]` gives `x` the type `[#some([#a]), #none]`, while adding
 a clause `#some(_) -> e3` leaves the payload's type open. A variant type that's already
@@ -318,6 +318,48 @@ dependencies. Externally, registries can be used as mappings from a petname to t
 hash representing a package. File trees form a local registry with file paths as petnames.
 
 
+### Builders
+
+Code that passes values through a chain of steps, like optional values, results that
+may be errors, or state, can be written with a builder: a record of how to combine the
+steps. `with <builder> do <body>` gives the builder for `body`, where
+
+- `let p <- e in rest` means `builder.bind(e, fun(p) -> rest)`
+- `pure e` means `builder.pure(e)`
+
+```
+with option do
+let x <- lookup(env, #a) in
+let y <- lookup(env, #b) in
+pure nat.add(x, y)
+```
+
+The prelude has two builders, `option`, for `#some` and `#none`, and `result`, for `#ok`
+and `#error`. Any record works as a builder, so long as it has the fields its binds and
+pures use, which are checked like the applications they mean. Since there's no type of
+builders, there are no higher kinded types, nor a type class: each bind is checked on its
+own. So with `result`, the errors from each step are joined into one variant type:
+
+```
+with result do
+let n <- parse(s) in    ; might be #error(#bad_digit)
+let d <- recip(n) in    ; might be #error(#divide_by_zero)
+pure nat.add(d, d)
+```
+
+has type `[#ok(nat), #error([#bad_digit, #divide_by_zero, ..]), ..]`.
+
+The builder is bound like a `let`, so each bind and pure has its own instance of its type,
+as if its name were written there, and binds can be at different types. A builder that's a
+parameter or dependency isn't generalized, though, so within the function each of its
+fields can only be used at one type: `fun(x, y, using m) -> with m do let a <- x in let b
+<- y in pure {a, b}` needs `x` and `y` to have the same type.
+
+Binds and pures use the builder of the innermost `with` around them, which is lexical, so
+it reaches into functions written within it. Other than the dependencies, which the rest of
+a bind shares with the function around it, the rest is a function: the builder may run it
+any number of times, so abstract types introduced in it can't escape it.
+
 ## Editing and evaluation environment
 
 Although the current bootstrapping interpreter parses code in a familiar text format, the
@@ -381,7 +423,7 @@ which the rest of the program may still pin down, is underlined as a warning rat
 error, and says why only while it's selected.
 
 A notation is a variable, or a field within one, which must be known before the program
-runs: one bound outside any function's parameters, `recur`, or match, whose definition
+runs: one bound outside any function's parameters, `recur`, match, or bind, whose definition
 uses only what's known before running, and no dependencies. Numerals are read in a pass
 of their own, after checking and before running, which finds the values of only the
 variables notations need. A numeral its notation reads as something other than `#ok` is an

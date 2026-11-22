@@ -1,0 +1,1 @@
+the rec _. [#nil, #cons({[#p, #q, ..'a], [#x, #y, ..'b]}, rec 'c. [#cons({[#p, #q, ..'a], [#x, #y, ..'b]}, 'c), #nil, ..'d]), ..'d] &#cons({#p, #x}, &#cons({#p, #y}, &#cons({#q, #x}, &#cons({#q, #y}, &#nil))))
