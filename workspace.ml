@@ -1481,6 +1481,23 @@ let closing_break node =
 
 let text s = (doc##createTextNode (Js.string s) :> Dom.node Js.t)
 
+(* Text as it's shown, with arrows drawn as arrows rather than as they're
+   typed. Text in the cell is as typed. *)
+let arrows s =
+  let buf = Buffer.create (String.length s) in
+  let n = String.length s in
+  let rec go i =
+    if i < n then
+      match s.[i], if i + 1 < n then s.[i + 1] else ' ' with
+      | '-', '>' -> Buffer.add_string buf "→"; go (i + 2)
+      | '<', '-' -> Buffer.add_string buf "←"; go (i + 2)
+      | c, _ -> Buffer.add_char buf c; go (i + 1)
+  in
+  go 0;
+  Buffer.contents buf
+
+let code s = text (arrows s)
+
 let trim_end s =
   let n = ref (String.length s) in
   while !n > 0 && s.[!n - 1] = ' ' do decr n done;
@@ -1835,7 +1852,7 @@ let fill_slot ev path ((_, el) : Dom_html.element Js.t * Dom_html.element Js.t) 
       | `Nothing -> "", "", "value"
   in
   el##.className := Js.string name;
-  el##.title := Js.string tooltip;
+  el##.title := Js.string (arrows tooltip);
   el##.textContent := Js.some (Js.string shown)
 
 (* Set below, to find the program's values again once arguments change *)
@@ -1916,7 +1933,7 @@ let problem_block indent notice =
   let el = Dom_html.createDiv doc in
   let classes = ["problem"] @ (if indent then ["indent"] else []) @ (if notice.warning then ["warning"] else []) in
   el##.className := Js.string (String.concat " " classes);
-  Dom.appendChild el (text notice.message);
+  Dom.appendChild el (code notice.message);
   (el :> Dom.node Js.t)
 
 (* Problems that are only warnings: numerals whose notations aren't inferred,
@@ -1987,12 +2004,12 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
     let put gap = function
       | Some (Ends_line indent) ->
         let gap = if !after_block then String.trim gap else trim_end gap in
-        if gap <> "" then Dom.appendChild !line (text gap);
+        if gap <> "" then Dom.appendChild !line (code gap);
         new_line indent
       | Some (Starts_line indent) ->
         new_line indent;
-        Dom.appendChild !line (text (String.trim gap ^ " "))
-      | None -> if gap <> "" then Dom.appendChild !line (text gap)
+        Dom.appendChild !line (code (String.trim gap ^ " "))
+      | None -> if gap <> "" then Dom.appendChild !line (code gap)
     in
     let cell at =
       match st.editing with
