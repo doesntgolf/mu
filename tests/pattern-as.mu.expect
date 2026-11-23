@@ -1,0 +1,1 @@
+the {[#a, #none, ..'a], rec _. [#cons([#a, #none, ..'a], rec _. [#nil, ..]), #nil]} {#a, &#cons(#a, &#nil)}

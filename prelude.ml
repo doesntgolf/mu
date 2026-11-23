@@ -8,21 +8,21 @@ type Int = [#neg(Positive), #zero, #pos(Positive)] in
 let nat =
 	let add(the Nat a, the Nat b) =
 		the Nat (
-			recur (a <- a, b = b) do
+			recur add(&a <- a, b = b) do
 			a [
 				#zero -> b,
-				#succ(a) -> continue(a, &#succ(b))
+				#succ(a) -> add(a, &#succ(b))
 			]
 		)
 	in
 	let mul(the Nat a, the Nat b) =
 		the Nat (
-			recur (a <- a, acc = the Nat &#zero) do
+			recur mul(&a <- a, acc = the Nat &#zero) do
 			a [
 				#zero -> acc,
 				#succ(a) ->
 					let acc = add(acc, b) in
-					continue(a, acc)
+					mul(a, acc)
 			]
 		)
 	in
@@ -39,42 +39,42 @@ let positive =
 	; The positive n + 1, for a natural n
 	let of_succ(the Nat n) =
 		the Positive (
-			recur (n <- n, acc = the Positive &#one) do
+			recur of_succ(&n <- n, acc = the Positive &#one) do
 			n [
 				#zero -> acc,
-				#succ(n) -> continue(n, &#succ(acc))
+				#succ(n) -> of_succ(n, &#succ(acc))
 			]
 		)
 	in
 	let to_nat(the Positive p) =
 		the Nat (
-			recur (p <- p, acc = 1) do
+			recur to_nat(&p <- p, acc = 1) do
 			p [
 				#one -> acc,
-				#succ(p) -> continue(p, &#succ(acc))
+				#succ(p) -> to_nat(p, &#succ(acc))
 			]
 		)
 	in
 	let add(the Positive a, the Positive b) =
 		the Positive (
-			recur (a <- a, b = b) do
+			recur add(&a <- a, b = b) do
 			a [
 				#one -> &#succ(b),
-				#succ(a) -> continue(a, &#succ(b))
+				#succ(a) -> add(a, &#succ(b))
 			]
 		)
 	in
 	let mul(the Positive a, the Positive b) =
 		the Positive (
-			recur (a <- a, acc = b) do
+			recur mul(&a <- a, acc = b) do
 			a [
 				#one -> acc,
-				#succ(a) -> continue(a, add(acc, b))
+				#succ(a) -> mul(a, add(acc, b))
 			]
 		)
 	in
 	let compare(the Positive a, the Positive b) =
-		recur (a <- a, b = b) do
+		recur compare(&a <- a, b = b) do
 		a [
 			#one -> b [
 				&#one -> #equal,
@@ -82,22 +82,22 @@ let positive =
 			],
 			#succ(a) -> b [
 				&#one -> #greater,
-				&#succ(b) -> continue(a, b)
+				&#succ(b) -> compare(a, b)
 			]
 		]
 	in
 	; a - b
 	let difference(the Positive a, the Positive b) =
 		the Int (
-			recur (a <- a, b = b) do
+			recur difference(&a <- a, b = b) do
 			a [
 				#one -> b [
 					&#one -> #zero,
 					&#succ(b) -> #neg(b)
 				],
 				#succ(a) -> b [
-					&#one -> #pos(forget(a)),
-					&#succ(b) -> continue(a, b)
+					&#one -> #pos(a),
+					&#succ(b) -> difference(a, b)
 				]
 			]
 		)
@@ -106,13 +106,13 @@ let positive =
 	; until they're equal, which takes fewer steps than their sum
 	let gcd(the Positive a, the Positive b) =
 		the Positive (
-			recur (steps <- nat.add(to_nat(a), to_nat(b)), a = a, b = b) do
+			recur gcd(&steps <- nat.add(to_nat(a), to_nat(b)), a = a, b = b) do
 			steps [
 				#zero -> a,
 				#succ(steps) -> difference(a, b) [
 					#zero -> a,
-					#pos(d) -> continue(steps, d, b),
-					#neg(d) -> continue(steps, a, d)
+					#pos(d) -> gcd(steps, d, b),
+					#neg(d) -> gcd(steps, a, d)
 				]
 			]
 		)
@@ -196,11 +196,11 @@ let rational =
 	; takes no more steps than a
 	let divide(the Positive a, the Positive b) =
 		the Positive (
-			recur (steps <- positive.to_nat(a), rest = a, quotient = the Positive &#one) do
+			recur divide(&steps <- positive.to_nat(a), rest = a, quotient = the Positive &#one) do
 			steps [
 				#zero -> quotient,
 				#succ(steps) -> positive.difference(rest, b) [
-					#pos(rest) -> continue(steps, rest, &#succ(quotient)),
+					#pos(rest) -> divide(steps, rest, &#succ(quotient)),
 					_ -> quotient
 				]
 			]

@@ -47,8 +47,9 @@ record, which can also contain a row variable. Record types are written like
 
 Variants are eliminated by `match`, which is written as a list of clauses after the
 scrutinee, as in `x [#some(y) -> y, #none -> d]`. Patterns mirror expressions: variables,
-`_`, records (`{p, .x = q}`, or `{.x = q, ..}` to allow other fields), variants, and
-alternatives (`p or q`).
+`_`, records (`{p, .x = q}`, or `{.x = q, ..}` to allow other fields), variants,
+alternatives (`p or q`), and `p as x`, which binds `x` to the whole of what `p` matches. `as`
+binds looser than `or`, so `p or q as x` names whichever matched.
 
 Patterns must be exhaustive everywhere they occur - in a match, a `let`, a function's
 parameters, a `recur`, and a bind. Patterns close exactly the open variant types they must close to
@@ -129,24 +130,23 @@ type index as the parent; when rolling a new layer onto a recursive type, the in
 the new parent is always in the absent state. Type inference and checking of the type
 index then uses plain unification.
 
-The form is `recur (p <- e, a = x, b = y) do body`, with zero or more accumulators
+The form is `recur f(p <- e, a = x, b = y) do body`, with zero or more accumulators
 (here `a` and `b`, with initial values `x` and `y`):
 
 ```
-recur (l <- xs, last = #none) do
-  l [#nil -> last, #cons(x, t) -> continue(t, #some(x))]
+recur last(&l <- xs, found = #none) do
+  l [#nil -> found, #cons(x, t) -> last(t, #some(x))]
 ```
 
-The pattern `p` matches the top layer of `e`, already unrolled, and the accumulators are
-patterns too. Within `body`, `continue` is a function which continues the recursion with
+The pattern `p` matches `e`, and its `&` unrolls `e`'s top layer; the accumulators are
+patterns too. Within `body`, the name `f` is a function which continues the recursion with
 a subterm of `e` as its first argument, and new accumulator values as its following ones.
-`continue` and `forget` (below) are ordinary values - they can be stored, passed around,
-or renamed. A nested `recur` binds its own, so to use the outer ones within it, bind them
-to other names first, as in `let outer = continue in recur ...`.
+It's an ordinary value - it can be stored, passed around, or renamed. A nested `recur` has
+its own name, so the inner one can continue the outer one by its name.
 
-The subterms of `e` get the fresh index, and `continue` only accepts that index. `p`'s own
-type is the unrolled layer, and rolling always gives an absent index, so the only values
-`continue` can be applied to are subterms of `e` - their subterms, found by unrolling
+The subterms of `e` get the fresh index, and `f` only accepts that index. The layer `p`
+unrolls has subterms with the index, but rolling always gives an absent index, so the only
+values `f` can be applied to are subterms of `e` - their subterms, found by unrolling
 deeper, are fine too. A few more rules keep that true:
 
  - The index is shared by every iteration, so it may not occur in the accumulators' types.
@@ -158,10 +158,10 @@ deeper, are fine too. A few more rules keep that true:
    Subterms of `e` returned by the `recur` are still subterms of `e`, so if `e` is itself
    a subterm in an enclosing `recur`, that one can continue with them.
 
-A subterm only takes on the index when it's passed to `continue`, which is also how the
-recursive type of `e` is inferred: passing a child to `continue` gives it the type of `e`
-itself. Functions written outside of the `recur`, like a `length` function, take an
-index-polymorphic type, so they also work on subterms.
+A subterm only takes on the index when it's passed to `f`, which is also how the recursive
+type of `e` is inferred: passing a child to `f` gives it the type of `e` itself. Functions
+written outside of the `recur`, like a `length` function, take an index-polymorphic type,
+so they also work on subterms.
 
 Like a function application, each iteration of a `recur` introduces its own abstract
 types - both those created by `abstract`, and those opened by calling a function with
@@ -169,27 +169,26 @@ existential types. So abstract types introduced in the body may not occur in the
 or the accumulators, which would carry them between iterations. Otherwise, an iteration
 could apply its own operations to another iteration's values, which may have a different
 underlying type. To pass such a value along, wrap it in a function that creates it, like
-`continue(t, fun() -> k())`, or introduce the abstract type outside of the `recur`.
+`f(t, fun() -> k())`, or introduce the abstract type outside of the `recur`.
 
-Within `body`, `forget` turns a layer of `e` - a subterm passed to `continue`, or the
-current layer rolled back up as `&p` - into plain data, of `e`'s own type. Like the index
-in the result, the forgotten value is still a subterm of `e`. `forget` is needed when a
+Outside of its `&`, `p` matches `e` itself, as of each iteration, so `&l as node` names
+the node the recursion is at, with `e`'s own type. It can't be continued with, since it
+doesn't have the fresh index, but it's plain data, which can go in an accumulator, and if
+`e` is a subterm in an enclosing `recur`, it's a subterm there too. That's needed when a
 value must be both recursed on and used as plain data. In merging two sorted lists, the
 inner `recur` over the second list must sometimes pass the whole remaining list on to the
 outer `recur`, while its tail is also recursed on:
 
 ```
 let merge(xs, ys) =
-  recur (xl <- xs, ys = ys) do
-    let outer = continue in
-    let forget_outer = forget in
+  recur merge(&xl as xs <- xs, ys = ys) do
     xl [#nil -> ys,
         #cons(x, xt) ->
-          recur (yl <- ys) do
-            yl [#nil -> forget_outer(&xl),
+          recur inner(&yl as rest <- ys) do
+            yl [#nil -> xs,
                 #cons(y, yt) ->
-                  @less(x, y) [#true -> &#cons(x, outer(xt, forget(&yl))),
-                               #false -> &#cons(y, continue(yt))]]]
+                  @less(x, y) [#true -> &#cons(x, merge(xt, rest)),
+                               #false -> &#cons(y, inner(yt))]]]
 in ...
 ```
 

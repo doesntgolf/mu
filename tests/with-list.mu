@@ -1,7 +1,7 @@
 ; A builder may run the rest of a bind more than once
-let append(xs, ys) = recur (l <- xs) do l [#nil -> ys, #cons(x, t) -> &#cons(x, continue(t))] in
+let append(xs, ys) = recur append(&l <- xs) do l [#nil -> ys, #cons(x, t) -> &#cons(x, append(t))] in
 let list = {
-  .bind(xs, k) = recur (l <- xs) do l [#nil -> &#nil, #cons(x, t) -> append(k(x), continue(t))],
+  .bind(xs, k) = recur bind(&l <- xs) do l [#nil -> &#nil, #cons(x, t) -> append(k(x), bind(t))],
   .pure(a) = &#cons(a, &#nil)
 } in
 with list do

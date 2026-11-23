@@ -214,8 +214,8 @@ let parts ?(sugared = false) s node =
         @ Text "(" :: sep_by ", " (items e args @ using e deps) @ [Text ")"]
       | Let {pat; defn; body} -> [Text "let "; Part (Binding (pat, defn)); Text " in "; Part (E body)]
       | Roll r -> Text "&" :: parens (has_match r) (E r)
-      | Recur {root; input; accs; body; _} ->
-        [Text "recur ("; Part (P root); Text " <- "; Part (E input)]
+      | Recur {name; root; input; accs; body} ->
+        [Text ("recur " ^ name ^ "("); Part (P root); Text " <- "; Part (E input)]
         @ List.concat_map (fun (q, init) -> [Text ", "; Part (Acc (q, init))]) accs
         @ [Text ") do "; Part (E body)]
       | The (ann, r) -> [Text "the "; Part (T ann); Text " "] @ parens (has_match r) (E r)
@@ -237,11 +237,12 @@ let parts ?(sugared = false) s node =
         Text "{" :: sep_by ", " (entries @ rest) @ [Text "}"]
       | Variant (tag, []) -> [Text ("#" ^ tag)]
       | Variant (tag, fields) -> Text ("#" ^ tag ^ "(") :: sep_by ", " (items p fields) @ [Text ")"]
-      | Roll r -> Text "&" :: parens (match s.of_pat r with Or _ -> true | _ -> false) (P r)
+      | Roll r -> Text "&" :: parens (match s.of_pat r with Or _ | As _ -> true | _ -> false) (P r)
       | The (ann, r) -> [Text "the "; Part (T ann); Text " "; Part (P r)]
       | Or (l, r) ->
-        parens (match s.of_pat l with Or _ -> true | _ -> open_pattern l) (P l)
-        @ [Text " or "; Part (P r)]
+        parens (match s.of_pat l with Or _ | As _ -> true | _ -> open_pattern l) (P l)
+        @ Text " or " :: parens (match s.of_pat r with As _ -> true | _ -> false) (P r)
+      | As (l, name) -> parens (open_pattern l) (P l) @ [Text (" as " ^ name)]
     end
   | T ann -> [Text (annotation ann)]
   | Entry (None, x) -> [Part x]
@@ -268,7 +269,7 @@ let form s = function
   | P q ->
     begin match s.of_pat q with
       | Var _ -> "var" | Wildcard -> "wildcard" | Record _ -> "record" | Variant _ -> "variant"
-      | Roll _ -> "roll" | The _ -> "the" | Or _ -> "or" | Numeral _ -> "numeral"
+      | Roll _ -> "roll" | The _ -> "the" | Or _ -> "or" | As _ -> "as" | Numeral _ -> "numeral"
     end
   | T _ -> "type"
   | Entry _ -> "entry"
@@ -385,7 +386,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
         begin match List.rev cs with
           | E body :: accs ->
             let accs = List.rev_map (function Acc (q, init) -> q, init | _ -> bad ()) accs in
-            Recur {continue = r.continue; forget = r.forget; root; input; accs; body}
+            Recur {name = r.name; root; input; accs; body}
           | _ -> bad ()
         end
       | The _, [T ann; r] -> The (ann, e r)
@@ -415,6 +416,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
       | Roll _, [r] -> Roll (p r)
       | The _, [T ann; r] -> The (ann, p r)
       | Or _, [l; r] -> Or (p l, p r)
+      | As (_, name), [l] -> As (p l, name)
       | Var name, [] -> Var name
       | Wildcard, [] -> Wildcard
       | Numeral n, [] -> Numeral n
@@ -466,7 +468,7 @@ let tokens text =
 (* Whether typing more could make it a different token *)
 let extendable : Parsing.token -> bool = function
   | Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Number _ | Dot | Underscore
-  | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or -> true
+  | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or | As -> true
   | _ -> false
 
 (* Whether some text is only holes and the tokens around them, which reading
@@ -528,7 +530,7 @@ let clauses_frame = list_frame "_ [" "]" parse_expr "_ -> _" (fun read ->
     | Some (Match (l, _)) when hole (E l) -> Some (Some ([], 1), List.tl (children untyped read))
     | _ -> None)
 
-let accs_frame = list_frame "recur (_ <- _, " ") do _" parse_expr "_ = _" (fun read ->
+let accs_frame = list_frame "recur f(_ <- _, " ") do _" parse_expr "_ = _" (fun read ->
     match shape_of read with
     | Some (Recur {root; input; body; _}) when hole (P root) && hole (E input) && hole (E body) ->
       Some (Some ([], 2), all_but_last (List.drop 2 (children untyped read)))
@@ -764,7 +766,24 @@ let place root at text =
 (* Text after or before a node that doesn't fit with it might with what the
    node is the last or first part of *)
 let rec around root at text =
-  match place root at text with
+  (* `as` names the whole of the patterns that end where it's typed, as
+     it does when read: `&l as x` names the `&l`, and `p or q as x` either *)
+  let rec named path =
+    match split path with
+    | Some (parent, i) ->
+      begin match get untyped root parent with
+        | P {pat = Roll _; _} -> named parent
+        | P {pat = Or _; _} when i = 1 -> named parent
+        | _ -> path
+      end
+    | None -> path
+  in
+  let outer =
+    match at, tokens text with
+    | After path, (Parsing.As, _, _) :: _ when named path <> path -> place root (After (named path)) text
+    | _ -> None
+  in
+  match if outer <> None then outer else place root at text with
   | Some placed -> Some placed
   | None ->
     let* parent, i = split (path_of at) in
@@ -852,17 +871,22 @@ let special root at ~named (token : Parsing.token) =
   | Into path, LeftArrow when named ->
     let* binding, i = split path in
     if i = 1 then bind binding else None
+  (* After the input, or after the last of what ends it, like a payload's *)
   | After path, Comma ->
-    let* parent, i = split path in
-    begin match get untyped root parent with
-      | E {expr = Recur ({accs = []; _} as r); _} as recur when i = 1 ->
+    let rec input path =
+      let* parent, i = split path in
+      let node = get untyped root parent in
+      match node, List.rev (parts_at root parent) with
+      | E {expr = Recur ({accs = []; _} as r); _}, _ when i = 1 ->
         let acc = wildcard, hole_expr in
-        Some (update root parent (fun _ -> match recur with
+        Some (update root parent (fun _ -> match node with
             | E e -> E {e with expr = Recur {r with accs = [acc]}}
-            | _ -> recur),
+            | _ -> node),
               Into (parent @ [2; 0]), [])
+      | _, Part _ :: _ when i = List.length (children untyped node) - 1 -> input parent
       | _ -> None
-    end
+    in
+    input path
   | After path, LeftParen ->
     begin match get untyped root path, split path with
       | E ({expr = Variant (tag, []); _} as e), _ ->

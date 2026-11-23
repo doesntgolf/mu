@@ -48,6 +48,7 @@ module Pat = struct
     | Variant of string * (string * 'p) list
     | Roll of 'p
     | Or of 'p * 'p
+    | As of 'p * string (* `p as x` *)
     | The of Annot.t * 'p
     | Numeral of numeral
 
@@ -62,6 +63,7 @@ module Pat = struct
     | Variant (tag, fields) -> Variant (tag, List.map (fun (name, p) -> name, f p) fields)
     | Roll p -> Roll (f p)
     | Or (p, q) -> Or (f p, f q)
+    | As (p, name) -> As (f p, name)
     | The (ann, p) -> The (ann, f p)
     | Numeral n -> Numeral n
 
@@ -73,13 +75,14 @@ module Pat = struct
     | Wildcard | Numeral _ -> []
     | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> binds shape q) fields
     | Roll q | The (_, q) | Or (q, _) -> binds shape q
+    | As (q, name) -> binds shape q @ [name]
 
   let rec uses shape p =
     match shape p with
     | Numeral n -> notation_uses n
     | Var _ | Wildcard -> []
     | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> uses shape q) fields
-    | Roll q | The (_, q) -> uses shape q
+    | Roll q | The (_, q) | As (q, _) -> uses shape q
     | Or (q, r) -> uses shape q @ uses shape r
 end
 
@@ -113,11 +116,10 @@ module Expr = struct
       }
 
     | Roll of 'e
-    (* `recur (p <- e, acc = init, ...) do body`, where p matches [root] and
-       body sees [continue] and [forget] *)
+    (* `recur name(p <- e, acc = init, ...) do body`, where p matches [root],
+       and body continues the recursion by applying [name] *)
     | Recur of {
-        continue : string;
-        forget : string;
+        name : string;
         root : 'p;
         input : 'e;
         accs : ('p * 'e) list;
@@ -156,8 +158,8 @@ module Expr = struct
     | Var name -> Var name
     | Let {pat; defn; body} -> Let {pat = p pat; defn = e defn; body = e body}
     | Roll x -> Roll (e x)
-    | Recur {continue; forget; root; input; accs; body} ->
-      Recur {continue; forget; root = p root; input = e input;
+    | Recur {name; root; input; accs; body} ->
+      Recur {name; root = p root; input = e input;
              accs = List.map (fun (q, x) -> p q, e x) accs; body = e body}
     | With {builder; body} -> With {builder = e builder; body = e body}
     | Bind {pat; defn; body} -> Bind {pat = p pat; defn = e defn; body = e body}
@@ -202,9 +204,9 @@ module Expr = struct
         | With {builder; body} -> union [go builder; without [builder_name] (go body)]
         (* body is a function's, though it keeps the enclosing dependencies *)
         | Bind {pat; defn; body} -> union [[builder_name]; uses pat; go defn; without (binds pat) (go body)]
-        | Recur {continue; forget; root; input; accs; body} ->
+        | Recur {name; root; input; accs; body} ->
           let ps = root :: List.map fst accs in
-          let bound = continue :: forget :: List.concat_map binds ps in
+          let bound = name :: List.concat_map binds ps in
           union (go input :: List.map uses ps @ List.map (fun (_, init) -> go init) accs
                  @ [without bound (go body)])
       in
@@ -267,6 +269,7 @@ module Type = struct
     | Escapes_recursion of string (* an abstract type, from one iteration to the next *)
     | Escapes_bind of string (* an abstract type, out of the rest of a bind *)
     | Index_escapes (* a `recur`'s index, out of it *)
+    | Not_unrolled (* a `recur`'s pattern, which doesn't unroll its input *)
     | No_builder of string (* a bind or pure, outside any `with`, by the builder's field it uses *)
     | Unknown_type of string
     | Not_positive of string (* a recursive type's variable, where it can't be *)
@@ -583,6 +586,7 @@ module Type = struct
     | Escapes_bind name ->
       "abstract type " ^ name ^ " escapes the rest of the bind, which the builder may run more than once"
     | Index_escapes -> "recursion index escapes"
+    | Not_unrolled -> "a `recur`'s pattern must unroll its input, as in `&p`"
     | No_builder field ->
       (if String.equal field "bind" then "`let p <- e`" else "`pure`") ^ " must be within a `with`, which gives its builder"
     | Unknown_type name -> "unknown type " ^ name
@@ -938,6 +942,7 @@ module Type = struct
     | Wildcard | Numeral _ -> []
     | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> bound q) fields
     | Roll q | The (_, q) | Or (q, _) -> bound q
+    | As (q, name) -> bound q @ [name, p.ty]
 
   (* Whether patterns have numerals, which are only known once they're read *)
   let unread (pats : _ pat list) =
@@ -946,7 +951,7 @@ module Type = struct
       | Numeral _ -> true
       | Var _ | Wildcard -> false
       | Record {fields; _} | Variant (_, fields) -> List.exists (fun (_, q) -> has q) fields
-      | Roll q | The (_, q) -> has q
+      | Roll q | The (_, q) | As (q, _) -> has q
       | Or (q, r) -> has q || has r
     in
     List.exists has pats
@@ -988,6 +993,7 @@ module Type = struct
     let rec go closed n rows =
       let rec expand = function
         | {pat = Or (p, q); _} :: rest -> expand (p :: rest) @ expand (q :: rest)
+        | {pat = As (p, _); _} :: rest -> expand (p :: rest)
         | {pat = The (_, p); ty; _} :: rest when not (is_error ty) -> expand (p :: rest)
         | ({pat = Numeral _; ty; loc} as p) :: rest when not (is_error ty) ->
           let read = Option.bind read (fun read -> read loc) in
@@ -1334,8 +1340,9 @@ module Type = struct
         | _ -> None)
 
   (* Checks a pattern against the type of what it matches, adding the names
-     it binds to [binds] *)
-  let rec pattern scope binds expected (p : _ Pat.untyped) : _ pat =
+     it binds to [binds]. Given a [layer], it's a recur's root pattern, whose
+     unrolling at the top gives that layer, rather than the matched type's. *)
+  let rec pattern ?layer scope binds expected (p : _ Pat.untyped) : _ pat =
     let node pat ty problem = pmark scope {pat; ty; loc = p.loc} problem in
     match p.pat with
     | Var name -> node (Var name) expected (bind binds name expected)
@@ -1356,14 +1363,22 @@ module Type = struct
       node (Variant (tag, fields)) ty problem
 
     | Roll q ->
-      let body = fresh () in
-      let ty = recursive (fresh ()) (fun _ -> body) in
-      let q, problem = against expected ty (fun () -> pattern scope binds body q) in
-      node (Roll q) ty problem
+      begin match layer with
+        | Some layer -> node (Roll (pattern scope binds layer q)) expected None
+        | None ->
+          let body = fresh () in
+          let ty = recursive (fresh ()) (fun _ -> body) in
+          let q, problem = against expected ty (fun () -> pattern scope binds body q) in
+          node (Roll q) ty problem
+      end
+
+    | As (q, name) ->
+      let q = pattern ?layer scope binds expected q in
+      node (As (q, name)) expected (bind binds name expected)
 
     | The (ann, q) ->
       let ty = annotation scope p.loc ann in
-      let q = pattern scope binds (repr ty) q in
+      let q = pattern ?layer scope binds (repr ty) q in
       node (The (ann, q)) ty (expect expected ty)
 
     | Numeral n ->
@@ -1375,8 +1390,8 @@ module Type = struct
        are bound either way, so none are found unbound. *)
     | Or (q, r) ->
       let left = ref [] and right = ref [] in
-      let q = pattern scope left expected q in
-      let r = pattern scope right expected r in
+      let q = pattern ?layer scope left expected q in
+      let r = pattern ?layer scope right expected r in
       let same = List.compare_lengths !left !right = 0
                  && List.for_all (fun (name, _) -> List.mem_assoc name !right) !left in
       let problem =
@@ -1582,26 +1597,35 @@ module Type = struct
       let x, mismatch = against shape pure (fun () -> check scope arg x) in
       node (Pure x) output (found expected output (first problem (fun () -> mismatch)))
 
-    (* `recur (p <- e, acc = init, ...) do body`. Within body, [continue]
-       continues with a subterm of e and new accumulators. p matches e's top
-       layer, whose subterms get a fresh index, so only they can be
-       continued with. The index can't escape into the accumulators or
-       anything outside, which is checked like an existential's level. On the
-       way out it becomes e's own index, since the subterms are still e's
-       subterms, and [forget] does the same for a layer within body.
+    (* `recur name(p <- e, acc = init, ...) do body`. Within body, [name]
+       continues with a subterm of e and new accumulators. p matches e, and
+       its `&` unrolls e's top layer, whose subterms get a fresh index, so
+       only they can be continued with. The index can't escape into the
+       accumulators or anything outside, which is checked like an
+       existential's level. On the way out it becomes e's own index, since
+       the subterms are still e's subterms. What p binds with `as`, outside
+       its `&`, is e itself, at e's own type.
 
-       p is checked a function level deeper, so its variables can't be
-       unified with anything outside. For the same reason, e is only checked
-       against the layer p matches once body is. *)
-    | Recur {continue; forget; root; input; accs; body} ->
+       p is checked a function level deeper, so the variables in its layer
+       can't be unified with anything outside. For the same reason, e is only
+       checked against the layer p matches once body is. *)
+    | Recur {name; root; input; accs; body} ->
+      let input_ty = fresh () in
       let level = !fun_level + 1 in
       fun_level := level;
       let binds = ref [] in
       let root_ty = fresh () in
-      let root = pattern scope binds root_ty root in
-      let root = pmark scope root (exhaustive [root]) in
+      let rec unrolls (p : _ Pat.untyped) =
+        match p.pat with
+        | Roll _ -> true
+        | As (q, _) | The (_, q) -> unrolls q
+        | Or (q, r) -> unrolls q && unrolls r
+        | _ -> false
+      in
+      let unrolled = match root.pat with Wildcard -> true | _ -> unrolls root in
+      let root = pattern ~layer:root_ty scope binds input_ty root in
+      let root = pmark scope root (if unrolled then exhaustive [root] else Some Not_unrolled) in
       decr fun_level;
-      let input_ty = fresh () in
       let input = check scope input_ty input in
       let accs = List.map (fun (p, init) ->
           let ty = fresh () in
@@ -1616,14 +1640,8 @@ module Type = struct
       let layer = recursive (make (Rigid {abs = index; view = empty ()})) (fun _ -> root_ty) in
       let output = fresh () in
       let continue_ty = func (record (List.mapi (fun i ty -> label i, ty) (layer :: acc_tys))) (empty ()) output in
-      (* Any index, so both subterms and the re-rolled layer can be forgotten.
-         It has the layer's notes, which are e's, whatever its index. *)
-      let forget_ty =
-        let any = {shape = Recurs {body = root_ty; index = fresh ~level:generic ()}; notes = layer.notes} in
-        func (record [label 0, any]) (empty ()) input_ty
-      in
       let counter = !counter in (* abstract types made after this are made within *)
-      let scope = within scope ~const:false (!binds @ [continue, continue_ty; forget, forget_ty]) in
+      let scope = within scope ~const:false (!binds @ [name, continue_ty]) in
       let body = check scope output body in
       decr fun_level;
       (* Each iteration introduces its own abstract types, so they can't be
@@ -1638,7 +1656,7 @@ module Type = struct
       let copy = copy (fun ty -> match ty.shape with Rigid x when x.abs == index -> Some outer | _ -> None) in
       let layer_ty = copy layer and ty = copy output in
       let problem = first problem (fun () -> expect layer_ty input_ty) in
-      node (Recur {continue; forget; root; input; accs; body}) ty (found expected ty problem)
+      node (Recur {name; root; input; accs; body}) ty (found expected ty problem)
 
   (* The field [name] of the innermost `with`'s builder, a fresh instance of
      it, opened like a function that's applied *)
@@ -1753,6 +1771,7 @@ module Parsing = struct
     | With
     | Pure
     | Or
+    | As
     | Underscore
     | LeftParen
     | RightParen
@@ -1790,6 +1809,7 @@ module Parsing = struct
     | With -> "with"
     | Pure -> "pure"
     | Or -> "or"
+    | As -> "as"
     | Underscore -> "_"
     | LeftParen -> "("
     | RightParen -> ")"
@@ -1899,6 +1919,7 @@ module Parsing = struct
         | "with" -> With
         | "pure" -> Pure
         | "or" -> Or
+        | "as" -> As
         | "_" -> Underscore
         | _ -> Ident sym
       in
@@ -2066,12 +2087,29 @@ module Parsing = struct
       try type_expr pos with Syntax_error e -> raise (Syntax_error {e with expected = None})
     in
 
+    (* `as` binds looser than `or`, so `p or q as x` names either *)
     let rec pattern pos =
+      let start = skip input pos in
+      let p, pos = or_pattern pos in
+      let rec names p pos =
+        match tokenize pos with
+        | As, next ->
+          begin match tokenize next with
+            | Ident name, next ->
+              let p, next = pnode (Pat.As (p, name)) start next in
+              names p next
+            | _ -> unexpected next
+          end
+        | _ -> p, pos
+      in
+      names p pos
+
+    and or_pattern pos =
       let start = skip input pos in
       let p, pos = atomic_pattern pos in
       match tokenize pos with
       | Or, next ->
-        let q, next = pattern next in
+        let q, next = or_pattern next in
         pnode (Pat.Or (p, q)) start next
       | _ -> p, pos
 
@@ -2191,7 +2229,11 @@ module Parsing = struct
         let e, next = operand next in
         enode (Expr.Roll e) start next
 
-      | Recur, next -> recur start (expect LeftParen next)
+      | Recur, next ->
+        begin match tokenize next with
+          | Ident name, next -> recur name start (expect LeftParen next)
+          | _ -> unexpected next
+        end
 
       | With, next ->
         let builder, pos = expr next in
@@ -2238,8 +2280,8 @@ module Parsing = struct
       let start = Option.value start ~default:params_start in
       enode (Expr.Function {params; deps; body}) start next
 
-    (* `recur (p <- e, acc = init, ...) do body` *)
-    and recur start pos =
+    (* `recur name(p <- e, acc = init, ...) do body` *)
+    and recur name start pos =
       let root, pos = pattern pos in
       let input, pos = expr (expect LeftArrow pos) in
       let rec accs pos =
@@ -2254,7 +2296,7 @@ module Parsing = struct
       in
       let accs, pos = accs pos in
       let body, next = expr (expect Do pos) in
-      enode (Expr.Recur {continue = "continue"; forget = "forget"; root; input; accs; body}) start next
+      enode (Expr.Recur {name; root; input; accs; body}) start next
     in
 
     let whole read () =
@@ -2516,6 +2558,7 @@ end = struct
     | Pat.Roll _, Nat _ -> bind patterns env p (unfold value)
     | Pat.Roll p, Roll value -> bind patterns env p value
     | Pat.The (_, p), _ -> bind patterns env p value
+    | Pat.As (p, name), _ -> Option.map (fun env -> (name, value) :: env) (bind patterns env p value)
     | Pat.Numeral _, _ ->
       begin match Hashtbl.find_opt patterns p.loc with
         | Some q -> bind patterns env q value
@@ -2644,15 +2687,13 @@ end = struct
     | Expr.The (_, e) | Expr.Abstract (_, e) | Expr.Alias (_, _, e) -> part env e k
 
     (* Unlike a closure, keeps the enclosing function's dependencies *)
-    | Expr.Recur {continue; forget; root; input; accs; body} ->
-      let identity = Native (fun args k -> return k (List.assoc (label 0) args)) in
+    | Expr.Recur {name; root; input; accs; body} ->
       let accs = List.mapi (fun i (p, init) -> label (i + 1), p, init) accs in
-      (* The first argument is a layer of e, which root matches unrolled *)
+      (* The first argument is a subterm of e, or e itself, which root matches *)
       let rec loop args k =
-        let env = (continue, Native loop) :: (forget, identity) :: env in
-        let layer = match unfold (List.assoc (label 0) args) with Roll value -> value | hole -> hole in
+        let env = (name, Native loop) :: env in
         match
-          let env = matched (bind numerals.patterns env root layer) in
+          let env = matched (bind numerals.patterns env root (List.assoc (label 0) args)) in
           matched (bind_fields numerals.patterns env (List.map (fun (name, p, _) -> name, p) accs) args)
         with
         | env -> eval numerals env body k
@@ -2779,7 +2820,7 @@ end = struct
             | exception Indeterminate -> ())
       | Var _ | Wildcard -> Done ()
       | Record {fields; _} | Variant (_, fields) -> each (pattern known) (List.map snd fields)
-      | Roll q | The (_, q) -> pattern known q
+      | Roll q | The (_, q) | As (q, _) -> pattern known q
       | Or (q, r) -> each (pattern known) [q; r]
     in
     let rec go known (e : _ Type.expr) =
@@ -2822,12 +2863,12 @@ end = struct
         let ps = List.map snd params @ Option.to_list deps in
         after (each (pattern known) ps) (fun () ->
             go (without (List.concat_map (Pat.binds pat_shape) ps) known) body)
-      | Recur {continue; forget; root; input; accs; body} ->
+      | Recur {name; root; input; accs; body} ->
         after (go known input) (fun () ->
             after (each (fun (_, init) -> go known init) accs) (fun () ->
                 let ps = root :: List.map fst accs in
                 after (each (pattern known) ps) (fun () ->
-                    go (without (continue :: forget :: List.concat_map (Pat.binds pat_shape) ps) known) body)))
+                    go (without (name :: List.concat_map (Pat.binds pat_shape) ps) known) body)))
       | Record {fields; rest} -> each (go known) (List.map snd fields @ Option.to_list rest)
       | Variant (_, fields) -> each (go known) (List.map snd fields)
       | Apply {f; args; deps} -> each (go known) (f :: List.map snd args @ Option.to_list deps)
