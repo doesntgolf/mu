@@ -2153,7 +2153,8 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
 let read_cell st cell =
   let text = Js.Opt.case st.area##.textContent (fun () -> "") Js.to_string in
   let length = String.length text in
-  let offset (node : Dom.node Js.t) offset =
+  let offset node offset =
+    let node : Dom.node Js.t = Js.Opt.get node (fun () -> raise Not_found) in
     let is_text = Js.Opt.case st.area##.firstChild (fun () -> false) (fun child -> child == node) in
     if is_text then min offset length
     else if node == (st.area :> Dom.node Js.t) && offset = 0 then 0
