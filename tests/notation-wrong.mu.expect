@@ -1,3 +1,3 @@
-line 4, column 2: cannot unify {.read : fun([#plus(rec 'a. [#succ('a), #zero]), #minus(rec 'b. [#succ('b), #zero])]) -> [#ok('c), ..], .show : fun('c) -> [#plus(rec 'd. [#succ('d), #zero]), #minus(rec 'e. [#succ('e), #zero])], ..} with fun(*) -> [#ok([#on, ..]), ..]
+line 4, column 2: cannot unify {.read : fun([#plus(rec 'a. [#succ('a), #zero]), #minus(rec 'b. [#succ('b), #zero]), ..]) -> [#ok('c), ..], .show : fun('c) -> [#plus(rec 'd. [#succ('d), #zero]), #minus(rec 'e. [#succ('e), #zero]), #char(rec 'f. [#succ('f), #zero])], ..} with fun(*) -> [#ok([#on, ..]), ..]
 line 4, column 20: no field .show
 line 4, column 34: unbound variable nothing

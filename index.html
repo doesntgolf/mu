@@ -40,14 +40,14 @@
     @media (prefers-reduced-motion: reduce) { .pending::after { animation: none; } }
     /* A function returned, called right after the call that returned it */
     .value .value { position: static; margin-left: 0; }
-    /* Notations to choose from, under a numeral */
+    /* Notations to choose from, under a literal */
     .menu { position: absolute; z-index: 1; min-width: 16ch; padding: 4px 0; white-space: pre;
             background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
             box-shadow: 0 2px 8px rgb(0 0 0 / 15%); }
     .choice { padding: 0 10px; cursor: pointer; }
     .choice:hover { background: var(--hover); }
     .choice.picked { background: var(--select); }
-    /* A numeral's notation, inferred rather than written */
+    /* A literal's notation, inferred rather than written */
     .inferred { color: var(--dim); }
     .node { border-radius: 3px; }
     .node:hover { background: var(--hover); }
@@ -98,7 +98,7 @@
       Enter or i: edit &middot; I: type before, wrapping it &middot; A: type after &middot;
       d: replace with a hole, or delete a row or a hole in a list &middot;
       K/J: move a row up/down &middot; o/O: insert a row after/before &middot;
-      n: choose a numeral's notation &middot; u: undo
+      n: choose a literal's notation &middot; u: undo
     </p>
     <p class="help">
       Editing: finished tokens become structure, with holes and closing brackets filled in,

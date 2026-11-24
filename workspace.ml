@@ -194,7 +194,7 @@ let parts ?(sugared = false) s node =
     begin match s.of_expr x with
       | Var name -> [Text name]
       | Hole -> [Text "_"]
-      | Numeral n -> [Text (write_numeral n)]
+      | Literal n -> [Text (write_literal n)]
       | Dep name -> [Text ("@" ^ name)]
       | Record {fields; rest} ->
         let entries = List.map (fun (name, x) -> [Part (Entry (name, E x))]) (named fields) in
@@ -230,7 +230,7 @@ let parts ?(sugared = false) s node =
     begin match s.of_pat q with
       | Var name -> [Text name]
       | Wildcard -> [Text "_"]
-      | Numeral n -> [Text (write_numeral n)]
+      | Literal n -> [Text (write_literal n)]
       | Record {fields; rest} ->
         let entries = List.map (fun (name, x) -> [Part (Entry (name, P x))]) (named fields) in
         let rest = if rest then [[Part (Rest None)]] else [] in
@@ -263,13 +263,13 @@ let form s = function
       | Record _ -> "record" | Field _ -> "field" | Variant _ -> "variant" | Match _ -> "match"
       | Function _ -> "fun" | Apply _ -> "apply" | Dep _ -> "dep" | Var _ -> "var" | Let _ -> "let"
       | Roll _ -> "roll" | Recur _ -> "recur" | The _ -> "the" | Abstract _ -> "abstract"
-      | Alias _ -> "alias" | Numeral _ -> "numeral" | With _ -> "with" | Bind _ -> "bind"
+      | Alias _ -> "alias" | Literal _ -> "literal" | With _ -> "with" | Bind _ -> "bind"
       | Pure _ -> "pure" | Hole -> "hole"
     end
   | P q ->
     begin match s.of_pat q with
       | Var _ -> "var" | Wildcard -> "wildcard" | Record _ -> "record" | Variant _ -> "variant"
-      | Roll _ -> "roll" | The _ -> "the" | Or _ -> "or" | As _ -> "as" | Numeral _ -> "numeral"
+      | Roll _ -> "roll" | The _ -> "the" | Or _ -> "or" | As _ -> "as" | Literal _ -> "literal"
     end
   | T _ -> "type"
   | Entry _ -> "entry"
@@ -397,7 +397,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
       | Alias (name, _, _), [T ann; body] -> Alias (name, ann, e body)
       | Var name, [] -> Var name
       | Dep name, [] -> Dep name
-      | Numeral n, [] -> Numeral n
+      | Literal n, [] -> Literal n
       | Hole, [] -> Hole
       | _ -> bad ()
     in
@@ -419,7 +419,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
       | As (_, name), [l] -> As (p l, name)
       | Var name, [] -> Var name
       | Wildcard, [] -> Wildcard
-      | Numeral n, [] -> Numeral n
+      | Literal n, [] -> Literal n
       | _ -> bad ()
     in
     P {pat = shape; loc}
@@ -467,7 +467,7 @@ let tokens text =
 
 (* Whether typing more could make it a different token *)
 let extendable : Parsing.token -> bool = function
-  | Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Number _ | Dot | Underscore
+  | Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Literal _ | Dot | Underscore
   | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or | As -> true
   | _ -> false
 
@@ -665,11 +665,11 @@ let place root at text =
   let original = get untyped root path in
   let standin = match original with E _ | P _ -> "_" | _ -> frame.standin in
   let start = String.length frame.prefix in
-  (* `using` after a numeral names its notation, so it's read with the
-     numeral, rather than what stands for it *)
+  (* `using` after a literal names its notation, so it's read with the
+     literal, rather than what stands for it *)
   let names_notation =
     match at, original, tokens text with
-    | After _, (E {expr = Numeral {notation = None; _}; _} | P {pat = Numeral {notation = None; _}; _}),
+    | After _, (E {expr = Literal {notation = None; _}; _} | P {pat = Literal {notation = None; _}; _}),
       (Parsing.Using, _, _) :: _ -> true
     | _ -> false
   in
@@ -926,7 +926,7 @@ type cell = {
   before : expr; (* the program when editing began, for undo *)
 }
 
-(* The notations a numeral can be chosen to be in, as a menu under it, with
+(* The notations a literal can be chosen to be in, as a menu under it, with
    one picked out *)
 type menu = {
   where : path;
@@ -1281,14 +1281,14 @@ let change st root cursor =
   st.message <- "";
   save st
 
-(* Choosing a numeral's notation *)
+(* Choosing a literal's notation *)
 
-let numeral_at st path =
+let literal_at st path =
   match get untyped (root st) path with
-  | E {expr = Numeral n; _} | P {pat = Numeral n; _} -> Some n
+  | E {expr = Literal n; _} | P {pat = Literal n; _} -> Some n
   | _ -> None
 
-(* The notations the numeral at [path] could be in: the variables known
+(* The notations the literal at [path] could be in: the variables known
    before running in scope there, and fields within them a few deep, which
    are notations for the type it needs. That's found with a hole, or a
    wildcard, in its place. *)
@@ -1301,36 +1301,36 @@ let notations st path =
           if loc = path then found := Some (known, expected)))
     | _ -> ()
   end;
-  match !found with
-  | None -> []
-  | Some (known, expected) -> Type.notations_for known expected
+  match !found, literal_at st path with
+  | Some (known, expected), Some n -> Type.notations_for known n.written expected
+  | _ -> []
 
-(* The notation the numeral at [path] is inferred to be in, if it's written
+(* The notation the literal at [path] is inferred to be in, if it's written
    without one and only one fits *)
 let inferred st path (node : checked) =
-  match node, numeral_at st path with
-  | (E {expr = Numeral {notation = Some notation; _}; _} | P {pat = Numeral {notation = Some notation; _}; _}),
+  match node, literal_at st path with
+  | (E {expr = Literal {notation = Some notation; _}; _} | P {pat = Literal {notation = Some notation; _}; _}),
     Some {notation = None; _} -> Some notation
   | _ -> None
 
-(* Opens the menu of notations for the selected numeral, if it is one *)
+(* Opens the menu of notations for the selected literal, if it is one *)
 let open_menu st =
-  match numeral_at st st.cursor with
+  match literal_at st st.cursor with
   | Some n ->
     let choices = None :: List.map Option.some (notations st st.cursor) in
     let choices = if List.mem n.notation choices then choices else choices @ [n.notation] in
     let picked = Option.value (List.find_index (( = ) n.notation) choices) ~default:0 in
     st.menu <- Some {where = st.cursor; choices; picked}
-  | None -> st.message <- "only a numeral has a notation to choose"
+  | None -> st.message <- "only a literal has a notation to choose"
 
-(* Puts the numeral the menu is for in the notation picked *)
+(* Puts the literal the menu is for in the notation picked *)
 let choose st m =
   st.menu <- None;
   let notation = List.nth m.choices m.picked in
   let root =
     update (root st) m.where (function
-        | E ({expr = Numeral n; _} as e) -> E {e with expr = Numeral {n with notation}}
-        | P ({pat = Numeral n; _} as p) -> P {p with pat = Numeral {n with notation}}
+        | E ({expr = Literal n; _} as e) -> E {e with expr = Literal {n with notation}}
+        | P ({pat = Literal n; _} as p) -> P {p with pat = Literal {n with notation}}
         | node -> node)
   in
   change st root m.where
@@ -1562,7 +1562,7 @@ type evaluation = {
   slots : (path * (slot * int)) list; (* where values go, and how many calls in *)
   mutable found : (path * (string * string)) list; (* each with a tooltip *)
   mutable calls : (path * (string, string) result) list; (* what each call returns, or what's wrong *)
-  mutable problems : (path * string) list; (* numerals their notations don't read *)
+  mutable problems : (path * string) list; (* literals their notations don't read *)
   mutable rest : (unit -> unit Runtime.result) option; (* what's left, unless it's done *)
 }
 
@@ -1758,7 +1758,7 @@ type scope = {
   source : expr;
   program : path Type.expr;
   cache : path Runtime.cache;
-  numerals : path Runtime.numerals;
+  literals : path Runtime.literals;
   real : path -> path;
 }
 
@@ -1780,19 +1780,19 @@ let evaluation doc (program : path Type.expr) errors =
       | [] -> Runtime.Done []
       | (name, v) :: rest ->
         let ty = Option.value (List.assoc_opt name types) ~default:(Type.empty ()) in
-        Runtime.after (Runtime.show ~numerals:sc.numerals ty v) (fun shown ->
+        Runtime.after (Runtime.show ~literals:sc.literals ty v) (fun shown ->
             Runtime.after (go rest) (fun shown_rest -> Done ((name ^ " = " ^ shown) :: shown_rest)))
     in
     Runtime.after (go (List.rev bound)) (fun shown -> Done (String.concat ", " shown))
   in
   (* A chain's value, which has its type in its tooltip *)
   let result sc path ty value =
-    Runtime.after (Runtime.show ~numerals:sc.numerals ty value) (fun shown ->
+    Runtime.after (Runtime.show ~literals:sc.literals ty value) (fun shown ->
         found (sc.real path) shown (Printf.sprintf "the %s %s" (Type.show ty) shown);
         Done ())
   in
   (* [sc] with [node] in place of the one at [path], checked and its
-     numerals read, and the first problem in it that isn't one in the
+     literals read, and the first problem in it that isn't one in the
      program edited *)
   let made sc path (node : expr) real =
     let doc = match update (E sc.source) path (fun _ -> E node) with E e -> e | _ -> invalid_arg "made" in
@@ -1802,7 +1802,7 @@ let evaluation doc (program : path Type.expr) errors =
       | _ -> invalid_arg "made"
     in
     let cache = cache doc program (List.map fst type_errors) in
-    Runtime.after (Runtime.read ~cache prelude.vars prelude.env program) (fun (numerals, unread) ->
+    Runtime.after (Runtime.read ~cache prelude.vars prelude.env program) (fun (literals, unread) ->
         let problem =
           List.find_map (fun (p, problem) ->
               if is_prefix path p && not (List.mem (real p) errors || List.mem_assoc (real p) ev.problems)
@@ -1811,12 +1811,12 @@ let evaluation doc (program : path Type.expr) errors =
             (type_errors @ unread)
         in
         let node = match find typed (E program) path with Some (E e) -> e | _ -> invalid_arg "made" in
-        Done ({source = doc; program; cache; numerals; real}, node, problem))
+        Done ({source = doc; program; cache; literals; real}, node, problem))
   in
   let rec go sc env path (e : path Type.expr) ~ty =
     match e.expr with
     | Let {pat; defn; body} ->
-      Runtime.after (Runtime.define ~cache:sc.cache ~numerals:sc.numerals env pat defn) (function
+      Runtime.after (Runtime.define ~cache:sc.cache ~literals:sc.literals env pat defn) (function
           | Some env' ->
             Runtime.after (show_bound sc pat env env') (fun shown ->
                 found (sc.real (path @ [0])) shown shown;
@@ -1826,7 +1826,7 @@ let evaluation doc (program : path Type.expr) errors =
     | Abstract (_, body) -> go sc env (path @ [0]) body ~ty
     | Alias (_, _, body) -> go sc env (path @ [1]) body ~ty
     | _ ->
-      Runtime.after (Runtime.eval ~cache:sc.cache ~numerals:sc.numerals env e) (fun value ->
+      Runtime.after (Runtime.eval ~cache:sc.cache ~literals:sc.literals env e) (fun value ->
           Runtime.after (result sc path ty value) (fun () -> call sc env path e path path))
   (* Calls the function [value], at [value_path], if the slot at [at] has
      arguments for it, with [whole], evaluated in [env], in place of it.
@@ -1853,7 +1853,7 @@ let evaluation doc (program : path Type.expr) errors =
               report problem;
               match node.expr with
               | Let {pat; defn; body} ->
-                Runtime.after (Runtime.define ~cache:sc.cache ~numerals:sc.numerals env pat defn) (function
+                Runtime.after (Runtime.define ~cache:sc.cache ~literals:sc.literals env pat defn) (function
                     | Some env -> go sc env (whole @ [1]) body ~ty:body.ty
                     | None -> Done ())
               | _ -> invalid_arg "call")
@@ -1861,20 +1861,20 @@ let evaluation doc (program : path Type.expr) errors =
           let applied : expr = {expr = Apply {f; args = (match args.expr with Record r -> r.fields | _ -> []); deps = None}; loc = ()} in
           let real p = if within (whole @ [0]) p then moved (whole @ [0]) value_path p else sc.real p in
           Runtime.after (made sc whole applied real) (fun (sc, node, problem) ->
-              Runtime.after (Runtime.eval ~cache:sc.cache ~numerals:sc.numerals env node) (fun returned ->
-                  Runtime.after (Runtime.show ~numerals:sc.numerals node.ty returned) (fun shown ->
+              Runtime.after (Runtime.eval ~cache:sc.cache ~literals:sc.literals env node) (fun returned ->
+                  Runtime.after (Runtime.show ~literals:sc.literals node.ty returned) (fun shown ->
                       ev.calls <- (at, match problem with Some msg -> Error msg | None -> Ok shown) :: ev.calls;
                       Done ())))
         | Ok _, _ -> fail "not a function"
       end
     | _ -> Done ()
   in
-  (* The numerals are read first, which is the first part of evaluating *)
+  (* The literals are read first, which is the first part of evaluating *)
   let cache = cache doc program errors in
   ev.rest <- Some (fun () ->
-      Runtime.after (Runtime.read ~cache prelude.vars prelude.env program) (fun (numerals, unread) ->
+      Runtime.after (Runtime.read ~cache prelude.vars prelude.env program) (fun (literals, unread) ->
           ev.problems <- List.map (fun (path, problem) -> path, Type.describe problem) unread;
-          let top = {source = doc; program; cache; numerals; real = Fun.id} in
+          let top = {source = doc; program; cache; literals; real = Fun.id} in
           Runtime.after (go top prelude.env [] program ~ty:program.ty) (fun () -> prune (); Done ())));
   ev
 
@@ -2029,7 +2029,7 @@ let problem_block indent notice =
   Dom.appendChild el (code notice.message);
   (el :> Dom.node Js.t)
 
-(* Problems that are only warnings: numerals whose notations aren't inferred,
+(* Problems that are only warnings: literals whose notations aren't inferred,
    which the rest of the program, as it's written, may yet pin down. They're
    only told when their node is selected. *)
 let is_warning = function Type.No_notation _ | Type.Ambiguous_notation _ -> true | _ -> false
@@ -2133,7 +2133,7 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
           after_block := is_block child;
           i + 1)
         0 (match inferred st path node with
-            | Some _ -> List.map (fun n -> Text (write_numeral n)) (Option.to_list (numeral_at st path))
+            | Some _ -> List.map (fun n -> Text (write_literal n)) (Option.to_list (literal_at st path))
             | None -> parts ?sugared typed node));
     let g = take () in
     if bracketed then put (String.trim g) (closing_break node) else put g None;
@@ -2210,7 +2210,7 @@ let soon =
     channel##.port2##postMessage 0
 
 (* Runs the evaluation a slice at a time, while it's still the program's,
-   filling in values as they're found, and drawing it all again if numerals
+   filling in values as they're found, and drawing it all again if literals
    are found that their notations don't read *)
 let rec continue_later ev =
   soon (fun () ->
@@ -2245,10 +2245,10 @@ let analyse st =
     if a.evaluation.rest <> None then continue_later a.evaluation;
     a
 
-(* The menu of notations, under the numeral it's for *)
+(* The menu of notations, under the literal it's for *)
 let draw_menu st (editor : Dom_html.element Js.t) =
   match st.menu with
-  | Some m when m.where = st.cursor && st.editing = None && numeral_at st m.where <> None ->
+  | Some m when m.where = st.cursor && st.editing = None && literal_at st m.where <> None ->
     Js.Opt.iter (editor##querySelector (Js.string ".node.selected")) (fun node ->
         let box = node##getBoundingClientRect and outer = editor##getBoundingClientRect in
         let el = Dom_html.createDiv doc in

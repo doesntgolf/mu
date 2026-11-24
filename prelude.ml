@@ -4,6 +4,9 @@ let source = {|
 type Nat = rec 'n. [#succ('n), #zero] in
 type Positive = rec 'p. [#succ('p), #one] in
 type Int = [#neg(Positive), #zero, #pos(Positive)] in
+; Bytes, as their bits, most significant first
+type Bit = [#0, #1] in
+type Byte = {Bit, Bit, Bit, Bit, Bit, Bit, Bit, Bit} in
 
 let nat =
 	let add(the Nat a, the Nat b) =
@@ -26,13 +29,86 @@ let nat =
 			]
 		)
 	in
+	let compare(the Nat a, the Nat b) =
+		recur compare(&a <- a, b = b) do
+		a [
+			#zero -> b [
+				&#zero -> #equal,
+				&#succ(_) -> #less
+			],
+			#succ(a) -> b [
+				&#zero -> #greater,
+				&#succ(b) -> compare(a, b)
+			]
+		]
+	in
 	; So nat is a notation, the naturals' own: numerals as themselves
 	let read(n) = n [
 		#plus(m) -> #ok(the Nat m),
 		#minus(_) -> #negative
 	] in
 	let show(the Nat m) = #plus(m) in
-	{.add = add, .mul = mul, .read = read, .show = show}
+	{.add = add, .mul = mul, .compare = compare, .read = read, .show = show}
+in
+
+let byte =
+	; n / 2, and what's left, as a bit
+	let halve(the Nat n) =
+		recur halve(&n <- n, half = the Nat 0, odd = the Bit #0) do
+		n [
+			#zero -> {half, odd},
+			#succ(n) -> odd [
+				#0 -> halve(n, half, #1),
+				#1 -> halve(n, &#succ(half), #0)
+			]
+		]
+	in
+	; The byte n, if it's less than 256
+	let of_nat(the Nat n) =
+		nat.compare(n, 256) [
+			#less ->
+				let {n, h} = halve(n) in
+				let {n, g} = halve(n) in
+				let {n, f} = halve(n) in
+				let {n, e} = halve(n) in
+				let {n, d} = halve(n) in
+				let {n, c} = halve(n) in
+				let {n, b} = halve(n) in
+				let {_, a} = halve(n) in
+				#ok(the Byte {a, b, c, d, e, f, g, h}),
+			_ -> #too_large
+		]
+	in
+	let to_nat(the Byte {a, b, c, d, e, f, g, h}) =
+		let bit(n, x) =
+			let n = nat.add(n, n) in
+			x [#0 -> n, #1 -> &#succ(n)]
+		in
+		bit(bit(bit(bit(bit(bit(bit(bit(0, a), b), c), d), e), f), g), h)
+	in
+	; Numerals from 0 to 255, and ASCII characters, as themselves
+	let read(n) = n [
+		#plus(n) -> of_nat(n),
+		#minus(_) -> #negative,
+		#char(c) -> of_nat(c) [
+			#ok({#0, ..} as b) -> #ok(b),
+			_ -> #not_ascii
+		]
+	] in
+	; As a character if it's printable, or a space, tab, or newline, or else
+	; as a numeral
+	let show(the Byte b) =
+		let n = to_nat(b) in
+		b [
+			{#0, #0, #0, _, _, _, _, _} -> n [
+				9 or 10 or 13 -> #char(n),
+				_ -> #plus(n)
+			],
+			{#0, #1, #1, #1, #1, #1, #1, #1} or {#1, ..} -> #plus(n),
+			_ -> #char(n)
+		]
+	in
+	{.of_nat = of_nat, .to_nat = to_nat, .read = read, .show = show}
 in
 
 let positive =
@@ -263,7 +339,7 @@ let result = {
 } in
 
 {
-	.nat = nat, .positive = positive, .int = int, .rational = rational,
+	.nat = nat, .byte = byte, .positive = positive, .int = int, .rational = rational,
 	.option = option, .result = result
 }
 |}

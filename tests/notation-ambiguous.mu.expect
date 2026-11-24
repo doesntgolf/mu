@@ -1,1 +1,1 @@
-line 2, column 2: which notation reads this is ambiguous: it could be nat or positive or int, so write one with `using`
+line 2, column 2: which notation reads this is ambiguous: it could be nat or byte or positive or int, so write one with `using`

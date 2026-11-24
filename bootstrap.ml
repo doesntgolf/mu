@@ -24,19 +24,42 @@ module Annot = struct
   and row = {fields : (string * t) list; rest : t option}
 end
 
-(* A numeral as written: a natural number, maybe after a minus sign, read
-   by the notation a variable holds, or a field within it. Without one, it's
-   inferred, and filled in in the typed tree. *)
-type numeral = {minus : bool; magnitude : int; mutable notation : (string * string list) option}
+(* What a literal says *)
+type written =
+  | Number of {minus : bool; magnitude : int} (* a numeral, like 42 or -7 *)
+  | Char of int (* a character, like \a, by its code point *)
 
-(* A numeral, written as it's read *)
-let write_numeral n =
-  (if n.minus then "-" else "") ^ string_of_int n.magnitude
+(* A literal as written, read by the notation a variable holds, or a field
+   within it. Without one, it's inferred, and filled in in the typed tree. *)
+type literal = {written : written; mutable notation : (string * string list) option}
+
+(* The characters with names, written \name *)
+let char_names = ["newline", 0x0A; "space", 0x20; "tab", 0x09; "return", 0x0D; "backspace", 0x08; "formfeed", 0x0C]
+
+(* Whether a code point is a character, not a surrogate *)
+let is_char c = 0 <= c && c <= 0x10FFFF && not (0xD800 <= c && c <= 0xDFFF)
+
+(* A character as it's written: by name, as itself if it's printable, or
+   else as \u and its code point in hex *)
+let write_char c =
+  match List.find_opt (fun (_, c') -> c = c') char_names with
+  | Some (name, _) -> "\\" ^ name
+  | None when c < 0x20 || (0x7F <= c && c < 0xA0) -> Printf.sprintf "\\u%04x" c
+  | None ->
+    let buf = Buffer.create 4 in
+    Buffer.add_utf_8_uchar buf (Uchar.of_int c);
+    "\\" ^ Buffer.contents buf
+
+(* A literal, written as it's read *)
+let write_literal n =
+  (match n.written with
+   | Number {minus; magnitude} -> (if minus then "-" else "") ^ string_of_int magnitude
+   | Char c -> write_char c)
   ^ match n.notation with
   | Some (name, fields) -> " using " ^ String.concat "." (name :: fields)
   | None -> ""
 
-(* The variables a numeral's notation uses *)
+(* The variables a literal's notation uses *)
 let notation_uses n = match n.notation with Some (name, _) -> [name] | None -> []
 
 (* The shapes of patterns, whose subpatterns are ['p] *)
@@ -50,7 +73,7 @@ module Pat = struct
     | Or of 'p * 'p
     | As of 'p * string (* `p as x` *)
     | The of Annot.t * 'p
-    | Numeral of numeral
+    | Literal of literal
 
   (* Patterns as read, at a location ['loc] of the front end's choosing *)
   type 'loc untyped = {pat : 'loc untyped t; loc : 'loc}
@@ -65,21 +88,21 @@ module Pat = struct
     | Or (p, q) -> Or (f p, f q)
     | As (p, name) -> As (f p, name)
     | The (ann, p) -> The (ann, f p)
-    | Numeral n -> Numeral n
+    | Literal n -> Literal n
 
   (* The names a pattern binds, and the variables its notations use, given
      how to see patterns' shapes *)
   let rec binds shape p =
     match shape p with
     | Var name -> [name]
-    | Wildcard | Numeral _ -> []
+    | Wildcard | Literal _ -> []
     | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> binds shape q) fields
     | Roll q | The (_, q) | Or (q, _) -> binds shape q
     | As (q, name) -> binds shape q @ [name]
 
   let rec uses shape p =
     match shape p with
-    | Numeral n -> notation_uses n
+    | Literal n -> notation_uses n
     | Var _ | Wildcard -> []
     | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> uses shape q) fields
     | Roll q | The (_, q) | As (q, _) -> uses shape q
@@ -136,7 +159,7 @@ module Expr = struct
     | Abstract of string * 'e (* `abstract t in e` *)
     | Alias of string * Annot.t * 'e (* `type T = annotation in e` *)
 
-    | Numeral of numeral
+    | Literal of literal
     | Hole (* `_` *)
 
   (* Expressions as read, at a location ['loc] of the front end's choosing *)
@@ -167,7 +190,7 @@ module Expr = struct
     | The (ann, x) -> The (ann, e x)
     | Abstract (name, x) -> Abstract (name, e x)
     | Alias (name, ann, x) -> Alias (name, ann, e x)
-    | Numeral n -> Numeral n
+    | Literal n -> Literal n
     | Hole -> Hole
 
   (* The variable a `with` binds its builder to, which binds and pures use.
@@ -188,7 +211,7 @@ module Expr = struct
         match shape e with
         | Var name -> [name]
         | Dep _ -> ["@"]
-        | Numeral n -> notation_uses n
+        | Literal n -> notation_uses n
         | Hole -> []
         | Record {fields; rest} -> all (List.map snd fields @ Option.to_list rest)
         | Field (e, _) | Roll e | The (_, e) | Abstract (_, e) | Alias (_, _, e) -> go e
@@ -225,13 +248,13 @@ module Type = struct
   type t = {shape : shape; notes : notes}
 
   (* A notation, other than the plain one, that values can be written and
-     shown in. A numeral written in one gives its type that notation, so
+     shown in. A literal written in one gives its type that notation, so
      values of the type are shown in it. Earlier ones are preferred, when a
      type has several. *)
   and note =
     | Decimal (* naturals, rec 'n. [#succ('n), #zero], as numerals *)
     (* The notation a variable known before running holds, or a field within
-       it, which shows values as numerals. The variable is the one whose
+       it, which shows values as literals. The variable is the one whose
        type, where it's bound, is [binding]. *)
     | Read of {binding : t; fields : string list}
 
@@ -274,10 +297,11 @@ module Type = struct
     | Unknown_type of string
     | Not_positive of string (* a recursive type's variable, where it can't be *)
     | Not_constant of string (* a notation's variable, which isn't known before running *)
-    | Unreadable of string (* a numeral, which its notation reads as this instead *)
-    | Unmatchable (* a numeral pattern, which its notation reads as a function *)
-    | No_notation of t (* a numeral, which no notation in scope reads as this *)
-    | Ambiguous_notation of (string * string list) list (* a numeral, which these all could read *)
+    | Unreadable of string (* a literal, which its notation reads as this instead *)
+    | Unmatchable (* a literal pattern, which its notation reads as a function *)
+    | No_notation of written * t (* a literal, which no notation in scope reads as this *)
+    | Not_read of written (* a literal of a kind its notation doesn't read *)
+    | Ambiguous_notation of (string * string list) list (* a literal, which these all could read *)
 
   (* A recursive type's binder is its own node, so cyclic types are cyclic
      graphs, and every layer of a cycle has the same notes. The index is
@@ -572,6 +596,9 @@ module Type = struct
   (* Whether a node's type is an error, so the node has one *)
   let is_error ty = match ty.shape with Error _ -> true | _ -> false
 
+  (* What literals like [written] are called *)
+  let kind = function Number _ -> "numerals" | Char _ -> "characters"
+
   let describe = function
     | Mismatch {why; _} -> why
     | Unbound_variable name -> "unbound variable " ^ name
@@ -595,7 +622,8 @@ module Type = struct
       name ^ " isn't known until the program runs, so it can't be a notation"
     | Unreadable what -> "the notation reads this as " ^ what
     | Unmatchable -> "the notation reads this as something with a function in it, which can't be matched"
-    | No_notation ty -> "no notation in scope reads numerals as " ^ show ty
+    | No_notation (written, ty) -> "no notation in scope reads " ^ kind written ^ " as " ^ show ty
+    | Not_read written -> "the notation doesn't read " ^ kind written
     | Ambiguous_notation choices ->
       "which notation reads this is ambiguous: it could be "
       ^ String.concat " or " (List.map (fun (name, fields) -> String.concat "." (name :: fields)) choices)
@@ -939,16 +967,16 @@ module Type = struct
   let rec bound (p : _ pat) =
     match p.pat with
     | Var name -> [name, p.ty]
-    | Wildcard | Numeral _ -> []
+    | Wildcard | Literal _ -> []
     | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> bound q) fields
     | Roll q | The (_, q) | Or (q, _) -> bound q
     | As (q, name) -> bound q @ [name, p.ty]
 
-  (* Whether patterns have numerals, which are only known once they're read *)
+  (* Whether patterns have literals, which are only known once they're read *)
   let unread (pats : _ pat list) =
     let rec has (p : _ pat) =
       match p.pat with
-      | Numeral _ -> true
+      | Literal _ -> true
       | Var _ | Wildcard -> false
       | Record {fields; _} | Variant (_, fields) -> List.exists (fun (_, q) -> has q) fields
       | Roll q | The (_, q) | As (q, _) -> has q
@@ -963,7 +991,7 @@ module Type = struct
      enough, there's no single least choice of rows to close, and it's
      ambiguous.
 
-     Numerals are only known once they're read, when [read] gives the
+     Literals are only known once they're read, when [read] gives the
      patterns they're read as. Until then, they're wildcards, which match
      whatever they'd be read as, so what's missing then is missing anyway,
      and the rows closed then are needed anyway. Once they're read, checking
@@ -995,7 +1023,7 @@ module Type = struct
         | {pat = Or (p, q); _} :: rest -> expand (p :: rest) @ expand (q :: rest)
         | {pat = As (p, _); _} :: rest -> expand (p :: rest)
         | {pat = The (_, p); ty; _} :: rest when not (is_error ty) -> expand (p :: rest)
-        | ({pat = Numeral _; ty; loc} as p) :: rest when not (is_error ty) ->
+        | ({pat = Literal _; ty; loc} as p) :: rest when not (is_error ty) ->
           let read = Option.bind read (fun read -> read loc) in
           expand (Option.value read ~default:{p with pat = Wildcard} :: rest)
         | row -> [row]
@@ -1103,12 +1131,12 @@ module Type = struct
     (* Given each hole and wildcard's location, the variables known before
        running in scope there, and the type expected of it *)
     holes : ('loc -> (string * t) list -> t -> unit) option;
-    inferred : 'loc inferred list ref; (* numerals written without notations, last first *)
+    inferred : 'loc inferred list ref; (* literals written without notations, last first *)
   }
 
-  (* A numeral whose notation is inferred, once its type is known well
+  (* A literal whose notation is inferred, once its type is known well
      enough that only one of the notations [known] where it's written fits *)
-  and 'loc inferred = {numeral : numeral; ty : t; known : (string * t) list; at : 'loc}
+  and 'loc inferred = {literal : literal; ty : t; known : (string * t) list; at : 'loc}
 
   (* The variables known before running in scope, each once *)
   let known scope =
@@ -1165,24 +1193,35 @@ module Type = struct
   let natural () =
     recursive ~notations:[Decimal] (empty ()) (fun nat -> variant ["succ", record [label 0, nat]; "zero", empty ()])
 
-  (* A numeral as a notation is given it, its sign and its magnitude *)
-  let native () =
+  (* A literal as a notation is given it, and gives it back: a numeral's
+     sign and magnitude, or a character's code point *)
+  let numeral () =
     let magnitude () = record [label 0, natural ()] in
-    variant ["plus", magnitude (); "minus", magnitude ()]
+    ["plus", magnitude (); "minus", magnitude ()]
+  let character () = ["char", record [label 0, natural ()]]
+  let given = function Number _ -> numeral () | Char _ -> character ()
 
-  (* A notation for values of type [ty]: how it reads numerals, as [ty] or
-     something else that says why not, and how it shows values *)
-  let notation ty =
-    let read = func (record [label 0, native ()]) (empty ()) (variant ["ok", record [label 0, ty]] ~rest:(fresh ())) in
-    let show = func (record [label 0, ty]) (empty ()) (native ()) in
+  (* A notation for values of type [ty]: how it reads literals like
+     [written], as [ty] or something else that says why not, and how it
+     shows values, as any literal. It may read other literals too. *)
+  let notation written ty =
+    let read =
+      func (record [label 0, variant (given written) ~rest:(fresh ())]) (empty ())
+        (variant ["ok", record [label 0, ty]] ~rest:(fresh ()))
+    in
+    let show = func (record [label 0, ty]) (empty ()) (variant (numeral () @ character ())) in
     record ["read", read; "show", show] ~rest:(fresh ())
 
-  (* The type of numerals in the notation [binding] holds, or a field within
-     it, which has it as a note, and the problem with it, if any *)
-  let notated binding fields =
+  (* The type of literals like [written] in the notation [binding] holds, or
+     a field within it, which has it as a note, and the problem with it, if
+     any *)
+  let notated written binding fields =
     let ty = {(fresh ()) with notes = notes [Read {binding; fields}]} in
+    let reads given = record ["read", func (record [label 0, given]) (empty ()) (fresh ())] ~rest:(fresh ()) in
     let rec go held = function
-      | [] -> expect (notation ty) held
+      | [] when fits (reads (fresh ())) held && not (fits (reads (variant (given written) ~rest:(fresh ()))) held) ->
+        Some (Not_read written)
+      | [] -> expect (notation written ty) held
       | field :: fields ->
         let inner = fresh () in
         first (expect (record [field, inner] ~rest:(fresh ())) held) (fun () -> go inner fields)
@@ -1190,9 +1229,9 @@ module Type = struct
     ty, go (instantiate binding) fields
 
   (* The notations among [known] variables, and fields within them a few
-     deep, that read numerals as [ty] *)
-  let notations_for known ty =
-    let wanted = notation ty in
+     deep, that read literals like [written] as [ty] *)
+  let notations_for known written ty =
+    let wanted = notation written ty in
     let rec within depth name fields ty =
       let inner =
         match row_of `Record ty with
@@ -1206,23 +1245,23 @@ module Type = struct
     in
     List.concat_map (fun (name, ty) -> within 2 name [] (instantiate ty)) known
 
-  (* A numeral's type, and the problem with it, if any. Its notation must be
+  (* A literal's type, and the problem with it, if any. Its notation must be
      known before the program runs. Without one, it's inferred once the
      program is checked, so until then its type is weak: never generalized,
      so it's the same type everywhere it's used. *)
-  let numeral scope at n =
+  let literal scope at n =
     match n.notation with
     | None ->
       let ty = fresh ~level:0 () in
-      scope.inferred := {numeral = n; ty; known = known scope; at} :: !(scope.inferred);
+      scope.inferred := {literal = n; ty; known = known scope; at} :: !(scope.inferred);
       ty, None
     | Some (name, fields) ->
       match List.assoc_opt name scope.vars with
       | None -> fresh (), Some (Unbound_variable name)
       | Some _ when not (List.mem name scope.consts) -> fresh (), Some (Not_constant name)
-      | Some binding -> notated binding fields
+      | Some binding -> notated n.written binding fields
 
-  (* Fills in the notations of numerals written without them. Each is the one
+  (* Fills in the notations of literals written without them. Each is the one
      notation that fits, of those known where it's written. Filling one in
      can pin down the types of others, so it goes in order, until none can be.
      The rest have none that fits, or more than one. *)
@@ -1231,10 +1270,10 @@ module Type = struct
     let rec fill before = function
       | [] -> None
       | n :: after ->
-        match notations_for n.known n.ty with
+        match notations_for n.known n.literal.written n.ty with
         | [name, fields] ->
-          n.numeral.notation <- Some (name, fields);
-          let ty, problem = notated (List.assoc name n.known) fields in
+          n.literal.notation <- Some (name, fields);
+          let ty, problem = notated n.literal.written (List.assoc name n.known) fields in
           Option.iter (report n.at) (first problem (fun () -> expect n.ty ty));
           Some (List.rev_append before after)
         | _ -> fill (n :: before) after
@@ -1245,8 +1284,8 @@ module Type = struct
       | None ->
         List.iter (fun n ->
             if not (is_error (prune n.ty)) then
-              match notations_for n.known n.ty with
-              | [] -> report n.at (No_notation n.ty)
+              match notations_for n.known n.literal.written n.ty with
+              | [] -> report n.at (No_notation (n.literal.written, n.ty))
               | choices -> report n.at (Ambiguous_notation choices))
           pending
     in
@@ -1381,10 +1420,10 @@ module Type = struct
       let q = pattern ?layer scope binds (repr ty) q in
       node (The (ann, q)) ty (expect expected ty)
 
-    | Numeral n ->
+    | Literal n ->
       let n = {n with notation = n.notation} in (* a copy, to fill in if inferred *)
-      let ty, problem = numeral scope p.loc n in
-      node (Numeral n) ty (found expected ty problem)
+      let ty, problem = literal scope p.loc n in
+      node (Literal n) ty (found expected ty problem)
 
     (* Both sides must bind the same names, with the same types. All of them
        are bound either way, so none are found unbound. *)
@@ -1415,10 +1454,10 @@ module Type = struct
 
     | Hole -> hole scope e.loc expected; node Hole expected None
 
-    | Numeral n ->
+    | Literal n ->
       let n = {n with notation = n.notation} in (* a copy, to fill in if inferred *)
-      let ty, problem = numeral scope e.loc n in
-      node (Numeral n) ty (found expected ty problem)
+      let ty, problem = literal scope e.loc n in
+      node (Literal n) ty (found expected ty problem)
 
     | Dep name ->
       let ty = fresh () in
@@ -1713,7 +1752,7 @@ module Type = struct
     let ty = func fields deps_ty output ~exists in
     (params, deps, body), ty, found expected ty (first problem (fun () -> escapes))
 
-  (* The problems with patterns that have numerals, once
+  (* The problems with patterns that have literals, once
      [read] gives the patterns they're read as, where checking would have
      found them *)
   let exhaustive_read read (program : _ expr) =
@@ -1792,7 +1831,7 @@ module Parsing = struct
     | Tag of string
     | TypeVar of string
     | Dep of string
-    | Number of bool * int (* minus, and magnitude *)
+    | Literal of written
     | EOF
 
   let string_of_token = function
@@ -1830,7 +1869,7 @@ module Parsing = struct
     | Tag sym -> "#" ^ sym
     | TypeVar sym -> "'" ^ sym
     | Dep sym -> "@" ^ sym
-    | Number (minus, n) -> (if minus then "-" else "") ^ string_of_int n
+    | Literal written -> write_literal {written; notation = None}
     | EOF -> "end of input"
 
   let line_and_col_of_pos input target =
@@ -1889,8 +1928,36 @@ module Parsing = struct
       if not (String.for_all (function '0'..'9' -> true | _ -> false) sym) then
         fail pos "expected a number";
       match int_of_string_opt sym with
-      | Some n -> Number (minus, n), next
+      | Some magnitude -> Literal (Number {minus; magnitude}), next
       | None -> fail pos "number too large"
+    in
+
+    (* A character after a backslash: itself, or its name, or u and its code
+       point in hex *)
+    let character pos =
+      let is_alnum = function 'a'..'z' | 'A'..'Z' | '0'..'9' -> true | _ -> false in
+      let char_of c next = Literal (Char c), next in
+      match char pos with
+      | c when is_alnum c ->
+        let stop = ref pos in
+        while is_alnum (char !stop) do incr stop done;
+        let word = String.sub input pos (!stop - pos) in
+        let hex = String.sub word 1 (String.length word - 1) in
+        if String.length word = 1 then char_of (Char.code c) !stop
+        else begin match List.assoc_opt word char_names with
+          | Some c -> char_of c !stop
+          | None when c = 'u' && 4 <= String.length hex && String.length hex <= 6
+                      && String.for_all (function '0'..'9' | 'a'..'f' | 'A'..'F' -> true | _ -> false) hex ->
+            let c = int_of_string ("0x" ^ hex) in
+            if is_char c then char_of c !stop else fail pos "not a character"
+          | None -> fail pos "unknown character name"
+        end
+      | c when c <= ' ' || c = '\127' -> fail pos "expected a character, or its name, like \\space"
+      | c when c < '\128' -> char_of (Char.code c) (pos+1)
+      | _ ->
+        let d = String.get_utf_8_uchar input pos in
+        if Uchar.utf_decode_is_valid d then char_of (Uchar.to_int (Uchar.utf_decode_uchar d)) (pos + Uchar.utf_decode_length d)
+        else fail pos "expected a character"
     in
 
     let prefixed token =
@@ -1928,6 +1995,7 @@ module Parsing = struct
     (* A numeral, which is digits only, maybe after a minus sign *)
     | '0'..'9' -> number false pos
     | '-' when '0' <= char (pos+1) && char (pos+1) <= '9' -> number true (pos+1)
+    | '\\' -> character (pos+1)
 
     | '.' when char (pos+1) = '.' -> DotDot, pos+2
     | '.' when is_symbol_char (char (pos+1)) -> prefixed (fun sym -> Field sym)
@@ -1973,8 +2041,8 @@ module Parsing = struct
     let enode expr start stop = {Expr.expr; loc = (start, stop)}, stop in
     let pnode pat start stop = {Pat.pat; loc = (start, stop)}, stop in
 
-    (* A numeral, and `using v.f...`, naming its notation *)
-    let numeral minus magnitude pos =
+    (* A literal, and `using v.f...`, naming its notation *)
+    let literal written pos =
       match tokenize pos with
       | Using, next ->
         begin match tokenize next with
@@ -1985,10 +2053,10 @@ module Parsing = struct
               | _ -> List.rev acc, pos
             in
             let fields, pos = fields [] next in
-            {minus; magnitude; notation = Some (name, fields)}, pos
+            {written; notation = Some (name, fields)}, pos
           | _ -> unexpected next
         end
-      | _ -> {minus; magnitude; notation = None}, pos
+      | _ -> {written; notation = None}, pos
     in
 
     (* Comma separated, up to [closer]: positional items, `.name <sep> item`,
@@ -2118,9 +2186,9 @@ module Parsing = struct
       match tokenize pos with
       | Ident name, next -> pnode (Pat.Var name) start next
       | Underscore, next -> pnode Pat.Wildcard start next
-      | Number (minus, n), next ->
-        let n, next = numeral minus n next in
-        pnode (Pat.Numeral n) start next
+      | Literal written, next ->
+        let n, next = literal written next in
+        pnode (Pat.Literal n) start next
 
       | LeftParen, next ->
         let p, pos = pattern next in
@@ -2187,9 +2255,9 @@ module Parsing = struct
       match tokenize pos with
       | Ident name, next -> enode (Expr.Var name) start next
       | Underscore, next -> enode Expr.Hole start next
-      | Number (minus, n), next ->
-        let n, next = numeral minus n next in
-        enode (Expr.Numeral n) start next
+      | Literal written, next ->
+        let n, next = literal written next in
+        enode (Expr.Literal n) start next
       | Dep name, next -> enode (Expr.Dep name) start next
 
       | LeftParen, next ->
@@ -2321,13 +2389,13 @@ module Runtime : sig
   val finish : 'a result -> 'a
   (* An evaluation, then [f] of its result *)
   val after : 'a result -> ('a -> 'b result) -> 'b result
-  (* What reading a program's numerals finds: their values, by where they
+  (* What reading a program's literals finds: their values, by where they
      are, which
      evaluation is given, and the notations, for showing values *)
-  type 'loc numerals
+  type 'loc literals
   (* A value of a type, in its type's notations, which are found in
-     [numerals] if they're ones variables hold *)
-  val show : ?numerals:'loc numerals -> Type.t -> value -> string result
+     [literals] if they're ones variables hold *)
+  val show : ?literals:'loc literals -> Type.t -> value -> string result
   (* Whether two values are the same, as far as can be told cheaply: those
      with no functions in them if they're equal within a budget of steps,
      and functions only if they're one value *)
@@ -2339,19 +2407,19 @@ module Runtime : sig
      through the cache. *)
   type 'loc cache = 'loc Type.expr -> (string * value) list -> (unit -> value result) -> value result
   val eval :
-    ?cache:'loc cache -> ?numerals:'loc numerals -> (string * value) list -> 'loc Type.expr -> value result
+    ?cache:'loc cache -> ?literals:'loc literals -> (string * value) list -> 'loc Type.expr -> value result
   (* The environment within `let p = e in ...`, unless binding it depends on
      a hole *)
   val define :
-    ?cache:'loc cache -> ?numerals:'loc numerals -> (string * value) list -> 'loc Type.pat -> 'loc Type.expr ->
+    ?cache:'loc cache -> ?literals:'loc literals -> (string * value) list -> 'loc Type.pat -> 'loc Type.expr ->
     (string * value) list option result
-  (* Reads the numerals in a program
+  (* Reads the literals in a program
      whose variables known before running are those of an environment.
      Gives their values, and where a notation reads one as something other
      than #ok. *)
   val read :
     ?cache:'loc cache -> (string * Type.t) list -> (string * value) list -> 'loc Type.expr ->
-    ('loc numerals * ('loc * Type.error) list) result
+    ('loc literals * ('loc * Type.error) list) result
   (* A record's field, which is a hole if the record is *)
   val field : value -> string -> value
   (* What isn't known, like the value of a hole *)
@@ -2378,6 +2446,9 @@ end = struct
     | Roll of value
     (* The natural [n], &#succ(...&#zero), as a machine integer *)
     | Nat of int
+    (* The byte [n], its eight bits {#0, #1, ...}, most significant first, as
+       a machine integer *)
+    | Byte of int
     | Hole
 
   (* Raised when evaluation needs to know more about a hole than that it is
@@ -2388,11 +2459,23 @@ end = struct
      variable can have *)
   let deps_name = "@"
 
-  (* A natural's outer roll and tag, so it can be taken apart *)
+  (* A natural's outer roll and tag, or a byte's bits, so it can be taken
+     apart *)
   let unfold = function
     | Nat 0 -> Roll (Variant ("zero", []))
     | Nat n -> Roll (Variant ("succ", [label 0, Nat (n - 1)]))
+    | Byte n -> Record (List.init 8 (fun i -> label i, Variant (string_of_int ((n lsr (7 - i)) land 1), [])))
     | value -> value
+
+  (* A record, which is a byte if it's eight bits *)
+  let record values =
+    let rec bits i n = function
+      | [] -> if i = 8 then Byte n else Record values
+      | (name, Variant (("0" | "1") as bit, [])) :: values when name = label i ->
+        bits (i + 1) (2 * n + int_of_string bit) values
+      | _ -> Record values
+    in
+    bits 0 0 values
 
   (* A roll, which is a natural if it's the successor of one *)
   let roll = function
@@ -2402,10 +2485,11 @@ end = struct
   (* Programs are well typed, except where marked as erroneous, which
      evaluates to a hole. So evaluation can't go wrong: the failures below
      are assertions. Patterns are exhaustive too, except where a problem is
-     found with them once numerals are read, and a value no pattern matches
+     found with them once literals are read, and a value no pattern matches
      is a hole as well. *)
-  let fields_of = function
+  let rec fields_of = function
     | Record fields -> fields
+    | Byte _ as value -> fields_of (unfold value)
     | Hole -> raise Indeterminate
     | _ -> assert false
 
@@ -2422,9 +2506,9 @@ end = struct
     | Native f -> f args k
     | _ -> Done Hole
 
-  type 'loc numerals = {
-    values : ('loc, value) Hashtbl.t; (* of numeral expressions *)
-    patterns : ('loc, 'loc Type.pat) Hashtbl.t; (* of numeral patterns, which their values are matched as *)
+  type 'loc literals = {
+    values : ('loc, value) Hashtbl.t; (* of literal expressions *)
+    patterns : ('loc, 'loc Type.pat) Hashtbl.t; (* of literal patterns, which their values are matched as *)
     (* The values of the variables notations are in, by the types they're
        bound with, as notes have them *)
     mutable bindings : (Type.t * (unit -> value result)) list;
@@ -2432,26 +2516,30 @@ end = struct
 
   let unread () = {values = Hashtbl.create 0; patterns = Hashtbl.create 0; bindings = []}
 
-  (* A natural as a numeral's digits *)
-  let digits value =
+  (* A natural as a machine integer *)
+  let natural value =
     let rec count n = function
       | Nat m -> Some (n + m)
       | Roll (Variant ("zero", [])) -> Some n
       | Roll (Variant ("succ", [_, value])) -> count (n + 1) value
       | _ -> None
     in
-    Option.map string_of_int (count 0 value)
+    count 0 value
 
-  (* A numeral, given as its sign and magnitude, as it's written *)
+  (* A natural as a numeral's digits *)
+  let digits value = Option.map string_of_int (natural value)
+
+  (* A literal, as a notation gives it, as it's written *)
   let written = function
     | Variant ("plus", [_, m]) -> digits m
     | Variant ("minus", [_, m]) -> Option.map (( ^ ) "-") (digits m)
+    | Variant ("char", [_, c]) -> Option.map write_char (Option.bind (natural c) (fun c -> if is_char c then Some c else None))
     | _ -> None
 
   (* Each part is shown in the most preferred of its type's notations that
      it can be written in, or else plainly. A notation that a variable holds
-     shows it by its .show, with [numerals]' bindings. *)
-  let show ?(numerals = unread ()) ty value =
+     shows it by its .show, with [literals]' bindings. *)
+  let show ?(literals = unread ()) ty value =
     let buf = Buffer.create 32 in
     let add = Buffer.add_string buf in
     (* A type, through abstract types to their underlying ones, which the
@@ -2481,7 +2569,7 @@ end = struct
           match (note : Type.note) with
           | Decimal -> Done (digits value)
           | Read {binding; fields} ->
-            match List.assq_opt binding numerals.bindings with
+            match List.assq_opt binding literals.bindings with
             | Some notation ->
               after (notation ()) (fun notation ->
                   let show = field (List.fold_left field notation fields) "show" in
@@ -2511,6 +2599,7 @@ end = struct
             | Closure _ | Native _ -> add "<function>"; Done ()
             | Nat _ when (match ty.shape with Recurs _ -> true | _ -> false) -> aux ty (unfold value)
             | Nat n -> add (string_of_int n); Done () (* a numeral, of a type not known *)
+            | Byte _ -> aux ty (unfold value)
             | Roll value ->
               add "&";
               aux (match ty.shape with Recurs r -> r.body | _ -> Type.empty ()) value)
@@ -2536,7 +2625,8 @@ end = struct
          | Record xs, Record ys -> fields xs ys
          | Variant (s, xs), Variant (t, ys) -> String.equal s t && fields xs ys
          | Roll x, Roll y -> go x y
-         | Nat m, Nat n -> m = n
+         | Nat m, Nat n | Byte m, Byte n -> m = n
+         | Byte _, _ | _, Byte _ -> go (unfold a) (unfold b)
          | Hole, Hole -> true
          | _ -> false
     and fields xs ys =
@@ -2545,7 +2635,7 @@ end = struct
     in
     go a b
 
-  (* The environment with what [p] binds, if it matches. Numerals match as
+  (* The environment with what [p] binds, if it matches. Literals match as
      the patterns [patterns] has for them. *)
   let rec bind patterns env (p : _ Type.pat) value =
     match p.pat, value with
@@ -2555,11 +2645,11 @@ end = struct
     | Pat.Record {fields = ps; _}, Record values -> bind_fields patterns env ps values
     | Pat.Variant (tag, ps), Variant (tag', values) when String.equal tag tag' ->
       bind_fields patterns env ps values
-    | Pat.Roll _, Nat _ -> bind patterns env p (unfold value)
+    | Pat.Roll _, Nat _ | Pat.Record _, Byte _ -> bind patterns env p (unfold value)
     | Pat.Roll p, Roll value -> bind patterns env p value
     | Pat.The (_, p), _ -> bind patterns env p value
     | Pat.As (p, name), _ -> Option.map (fun env -> (name, value) :: env) (bind patterns env p value)
-    | Pat.Numeral _, _ ->
+    | Pat.Literal _, _ ->
       begin match Hashtbl.find_opt patterns p.loc with
         | Some q -> bind patterns env q value
         | None -> raise Indeterminate (* not read *)
@@ -2602,11 +2692,11 @@ end = struct
   (* Evaluates [node], passing its value to [k]. Where evaluation needs to
      know more about a hole than that it is one, the node's value is a hole
      too. *)
-  let rec eval numerals env (node : _ Type.expr) k =
-    if !fuel = 0 then pause (fun () -> eval numerals env node k)
+  let rec eval literals env (node : _ Type.expr) k =
+    if !fuel = 0 then pause (fun () -> eval literals env node k)
     else begin
       decr fuel;
-      if Type.is_error node.ty then return k Hole else step numerals (eval numerals) env node k
+      if Type.is_error node.ty then return k Hole else step literals (eval literals) env node k
     end
 
   (* Evaluates fields in order, each with [part] *)
@@ -2622,9 +2712,9 @@ end = struct
     | exception Indeterminate -> return k Hole
 
   (* Evaluates [node], its parts with [part], and the bodies of functions
-     and recurs with [eval]. Numerals have the values [numerals] has for
+     and recurs with [eval]. Literals have the values [literals] has for
      them. *)
-  and step numerals part env (node : _ Type.expr) k =
+  and step literals part env (node : _ Type.expr) k =
     match node.expr with
     | Expr.Record {fields = es; rest} ->
       fields part env es (fun values ->
@@ -2633,9 +2723,9 @@ end = struct
             part env e (fun rest ->
                 known (fun () ->
                     let more = List.filter (fun (name, _) -> not (List.mem_assoc name values)) (fields_of rest) in
-                    Record (values @ more))
+                    record (values @ more))
                   k)
-          | None -> return k (Record values))
+          | None -> return k (record values))
 
     | Expr.Field (e, name) -> part env e (fun r -> known (fun () -> List.assoc name (fields_of r)) k)
 
@@ -2644,7 +2734,7 @@ end = struct
     | Expr.Match (e, clauses) ->
       part env e (fun value ->
           match
-            List.find_map (fun (p, body) -> Option.map (fun env -> env, body) (bind numerals.patterns env p value))
+            List.find_map (fun (p, body) -> Option.map (fun env -> env, body) (bind literals.patterns env p value))
               clauses
           with
           | Some (env, body) -> part env body k
@@ -2653,10 +2743,10 @@ end = struct
     | Expr.Function {params; deps = pattern; body} ->
       return k (Closure (fun deps args k ->
           match
-            let inner = matched (bind_fields numerals.patterns ((deps_name, deps) :: env) params args) in
-            match pattern with Some p -> matched (bind numerals.patterns inner p deps) | None -> inner
+            let inner = matched (bind_fields literals.patterns ((deps_name, deps) :: env) params args) in
+            match pattern with Some p -> matched (bind literals.patterns inner p deps) | None -> inner
           with
-          | inner -> eval numerals inner body k
+          | inner -> eval literals inner body k
           | exception Indeterminate -> return k Hole))
 
     | Expr.Apply {f; args; deps} ->
@@ -2678,7 +2768,7 @@ end = struct
 
     | Expr.Let {pat; defn; body} ->
       part env defn (fun value ->
-          match bind numerals.patterns env pat value with
+          match bind literals.patterns env pat value with
           | Some env -> part env body k
           | None | exception Indeterminate -> return k Hole)
 
@@ -2693,10 +2783,10 @@ end = struct
       let rec loop args k =
         let env = (name, Native loop) :: env in
         match
-          let env = matched (bind numerals.patterns env root (List.assoc (label 0) args)) in
-          matched (bind_fields numerals.patterns env (List.map (fun (name, p, _) -> name, p) accs) args)
+          let env = matched (bind literals.patterns env root (List.assoc (label 0) args)) in
+          matched (bind_fields literals.patterns env (List.map (fun (name, p, _) -> name, p) accs) args)
         with
-        | env -> eval numerals env body k
+        | env -> eval literals env body k
         | exception Indeterminate -> return k Hole
       in
       part env input (fun input ->
@@ -2711,16 +2801,16 @@ end = struct
     | Expr.Bind {pat; defn; body} ->
       part env defn (fun value ->
           let rest = Native (fun args k ->
-              match bind numerals.patterns env pat (List.assoc (label 0) args) with
-              | Some env -> eval numerals env body k
+              match bind literals.patterns env pat (List.assoc (label 0) args) with
+              | Some env -> eval literals env body k
               | None | exception Indeterminate -> return k Hole)
           in
           use env "bind" [label 0, value; label 1, rest] k)
 
     | Expr.Pure e -> part env e (fun value -> use env "pure" [label 0, value] k)
 
-    | Expr.Numeral _ ->
-      return k (Option.value (Hashtbl.find_opt numerals.values node.loc) ~default:Hole)
+    | Expr.Literal _ ->
+      return k (Option.value (Hashtbl.find_opt literals.values node.loc) ~default:Hole)
 
     | Expr.Hole -> return k Hole
 
@@ -2733,21 +2823,21 @@ end = struct
         | _ -> return k Hole)
 
   (* Evaluates a node outside any function, through [cache] *)
-  let rec outside numerals cache env (node : _ Type.expr) =
+  let rec outside literals cache env (node : _ Type.expr) =
     cache node env (fun () ->
         if Type.is_error node.ty then Done Hole
         else
-          step numerals (fun env part k -> after (outside numerals cache env part) k) env node
+          step literals (fun env part k -> after (outside literals cache env part) k) env node
             (fun value -> Done value))
 
-  let eval ?cache ?(numerals = unread ()) env node =
+  let eval ?cache ?(literals = unread ()) env node =
     match cache with
-    | Some cache -> outside numerals cache env node
-    | None -> eval numerals env node (fun value -> Done value)
+    | Some cache -> outside literals cache env node
+    | None -> eval literals env node (fun value -> Done value)
 
-  let define ?cache ?(numerals = unread ()) env pat defn =
-    after (eval ?cache ~numerals env defn) (fun value ->
-        Done (try bind numerals.patterns env pat value with Indeterminate -> None))
+  let define ?cache ?(literals = unread ()) env pat defn =
+    after (eval ?cache ~literals env defn) (fun value ->
+        Done (try bind literals.patterns env pat value with Indeterminate -> None))
 
   exception Unmatchable
 
@@ -2765,7 +2855,7 @@ end = struct
       name, pattern_of loc (Option.value (List.assoc_opt name types) ~default:(Type.empty ())) value
     in
     match value with
-    | Nat _ -> pattern_of loc ty (unfold value)
+    | Nat _ | Byte _ -> pattern_of loc ty (unfold value)
     | Roll value -> node (Roll (pattern_of loc (match ty.shape with Recurs r -> r.body | _ -> Type.empty ()) value))
     | Record values -> node (Record {fields = List.map (part (fields_of `Record ty)) values; rest = false})
     | Variant (tag, values) ->
@@ -2777,12 +2867,12 @@ end = struct
   (* Reading is a pass of its own, before evaluation. It goes through the
      program in order, keeping track of the variables known before running,
      each with the rest of finding its value, which is only found if a
-     notation needs it, and once. Then the patterns with numerals read are
+     notation needs it, and once. Then the patterns with literals read are
      checked, as checking would have if they'd been known. *)
   let read ?cache vars env (program : _ Type.expr) =
     let known = List.map (fun (name, value) -> name, fun () -> Done value) env in
     let bindings = List.filter_map (fun (name, ty) -> Option.map (fun value -> ty, value) (List.assoc_opt name known)) vars in
-    let numerals = {values = Hashtbl.create 8; patterns = Hashtbl.create 8; bindings} and problems = ref [] in
+    let literals = {values = Hashtbl.create 8; patterns = Hashtbl.create 8; bindings} and problems = ref [] in
     let problem loc p = problems := (loc, p) :: !problems in
     let once find =
       let found = ref None in
@@ -2797,13 +2887,17 @@ end = struct
       | [] -> Done ()
       | x :: xs -> after (f x) (fun () -> each f xs)
     in
-    (* A numeral's notation's reading of it, from its sign and magnitude,
+    (* A literal's notation's reading of it, from what it says,
        which is given to [f] if it's #ok *)
     let reading known loc ty n f =
       match n.notation with
       | Some (name, fields) when not (Type.is_error ty) && List.mem_assoc name known ->
         after ((List.assoc name known) ()) (fun notation ->
-            let given = Variant ((if n.minus then "minus" else "plus"), [label 0, Nat n.magnitude]) in
+            let given =
+              match n.written with
+              | Number {minus; magnitude} -> Variant ((if minus then "minus" else "plus"), [label 0, Nat magnitude])
+              | Char c -> Variant ("char", [label 0, Nat c])
+            in
             after (call (field (List.fold_left field notation fields) "read") [label 0, given]) (function
                 | Variant ("ok", [_, value]) -> f value; Done ()
                 | Hole -> Done () (* which isn't known *)
@@ -2812,10 +2906,10 @@ end = struct
     in
     let rec pattern known (p : _ Type.pat) =
       match p.pat with
-      | Numeral n ->
+      | Literal n ->
         reading known p.loc p.ty n (fun value ->
             match pattern_of p.loc p.ty value with
-            | q -> Hashtbl.replace numerals.patterns p.loc q
+            | q -> Hashtbl.replace literals.patterns p.loc q
             | exception Unmatchable -> problem p.loc Type.Unmatchable
             | exception Indeterminate -> ())
       | Var _ | Wildcard -> Done ()
@@ -2825,7 +2919,7 @@ end = struct
     in
     let rec go known (e : _ Type.expr) =
       match e.expr with
-      | Numeral n -> reading known e.loc e.ty n (Hashtbl.replace numerals.values e.loc)
+      | Literal n -> reading known e.loc e.ty n (Hashtbl.replace literals.values e.loc)
       (* A let's names are known if everything its definition uses is,
          and their values are found from those *)
       | Let {pat; defn; body} ->
@@ -2837,7 +2931,7 @@ end = struct
                 let bound =
                   once (fun () ->
                       let rec env acc = function
-                        | [] -> define ?cache ~numerals acc pat defn
+                        | [] -> define ?cache ~literals acc pat defn
                         | name :: names ->
                           after ((List.assoc name known) ()) (fun value -> env ((name, value) :: acc) names)
                       in
@@ -2849,8 +2943,8 @@ end = struct
                         | None -> Done Hole))
                     names
                 in
-                numerals.bindings <-
-                  List.map (fun (name, ty) -> ty, List.assoc name values) (Type.bound pat) @ numerals.bindings;
+                literals.bindings <-
+                  List.map (fun (name, ty) -> ty, List.assoc name values) (Type.bound pat) @ literals.bindings;
                 values @ without names known
             in
             go known body))
@@ -2880,8 +2974,8 @@ end = struct
       | Var _ | Dep _ | Hole -> Done ()
     in
     after (go known program) (fun () ->
-        let unmatched = Type.exhaustive_read (Hashtbl.find_opt numerals.patterns) program in
-        Done (numerals, List.rev !problems @ unmatched))
+        let unmatched = Type.exhaustive_read (Hashtbl.find_opt literals.patterns) program in
+        Done (literals, List.rev !problems @ unmatched))
 end
 
 (* The names in scope in every program, with their types and values: the
@@ -2903,7 +2997,7 @@ let describe_errors code errors =
 
 (* Code outside any function is evaluated at most once in running a program,
    so each node's value there can be kept, by where it is, for reading the
-   numerals and running the program to share *)
+   literals and running the program to share *)
 let once () : Parsing.span Runtime.cache =
   let values = Hashtbl.create 64 in
   fun node _ find ->
@@ -2920,12 +3014,12 @@ let load_prelude source =
     let cache = once () in
     match Runtime.finish (Runtime.read ~cache [] [] expr), (Type.prune expr.ty).shape with
     | (_, (_ :: _ as errors)), _ -> Error ("in the prelude, " ^ describe_errors source errors)
-    | (numerals, []), Record {fields; _} ->
-      let value = Runtime.finish (Runtime.eval ~cache ~numerals [] expr) in
+    | (literals, []), Record {fields; _} ->
+      let value = Runtime.finish (Runtime.eval ~cache ~literals [] expr) in
       Ok {vars = fields; env = List.map (fun (name, _) -> name, Runtime.field value name) fields}
     | _ -> Error ("the prelude must be a record, but it's a " ^ Type.show expr.ty)
 
-(* Runs a program, once it's checked and its numerals are read *)
+(* Runs a program, once it's checked and its literals are read *)
 let run prelude code =
   match check ~vars:prelude.vars (Parsing.parse code) with
   | exception Parsing.Syntax_error {pos; msg; _} -> Error (Parsing.describe code pos msg)
@@ -2934,6 +3028,6 @@ let run prelude code =
     let cache = once () in
     match Runtime.finish (Runtime.read ~cache prelude.vars prelude.env e) with
     | _, (_ :: _ as errors) -> Error (describe_errors code errors)
-    | numerals, [] ->
-      let value = Runtime.finish (Runtime.eval ~cache ~numerals prelude.env e) in
-      Ok (Printf.sprintf "the %s %s" (Type.show e.ty) (Runtime.finish (Runtime.show ~numerals e.ty value)))
+    | literals, [] ->
+      let value = Runtime.finish (Runtime.eval ~cache ~literals prelude.env e) in
+      Ok (Printf.sprintf "the %s %s" (Type.show e.ty) (Runtime.finish (Runtime.show ~literals e.ty value)))

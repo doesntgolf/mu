@@ -1,0 +1,1 @@
+the {{rec 'a. [#succ('a), #zero]}, {rec 'b. [#succ('b), #zero]}, {rec 'c. [#succ('c), #zero]}, {rec 'd. [#succ('d), #zero]}, {rec 'e. [#succ('e), #zero]}, {rec 'f. [#succ('f), #zero]}, {rec 'g. [#succ('g), #zero]}, {rec 'h. [#succ('h), #zero]}, rec 'i. [#succ('i), #zero]} {\a, \é, \é, \tab, \(, \\, \u0007, \😀, 65}

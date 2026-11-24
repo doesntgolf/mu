@@ -399,11 +399,11 @@ SVG - structured documents, mathematical notation, and vector graphics.
 
 A numeral, like `42` or `-7`, is read by a notation, named after it with `using`, as in
 `-7 using int`. A notation is a record with `.read`, which takes the numeral as
-`[#plus(nat), #minus(nat)]`, its sign and magnitude, where `nat` is
+`#plus(n)` or `#minus(n)`, its sign and magnitude, where `n` is a `nat`,
 `rec 'n. [#succ('n), #zero]`, and gives back `#ok(x)`, or else another tag that says why
-it can't, and `.show`, which goes the other way, from a value to a numeral. So a notation
-for values of type `'a` has type
-`{.read : fun([#plus(nat), #minus(nat)]) -> [#ok('a), ..], .show : fun('a) -> [#plus(nat), #minus(nat)], ..}`,
+it can't, and `.show`, which goes the other way, from a value to a literal: a numeral, or a
+character, below. So a notation for values of type `'a` that reads numerals has type
+`{.read : fun([#plus(nat), #minus(nat), ..]) -> [#ok('a), ..], .show : fun('a) -> [#plus(nat), #minus(nat), #char(nat)], ..}`,
 and a numeral it reads has type `'a`.
 
 Without `using`, a numeral's notation is inferred, from the notations known where it's
@@ -440,3 +440,25 @@ notes, so values of the type are shown in it: by its `.show`, as a numeral. So w
 `int` above, `{-3 using int, 4 using int}` is shown as `{-3, 4}`, rather than as the tags it's
 made of. Notes only travel with types, though, so a function that builds a new value from
 scratch, like one that negates an integer by matching on it, gives a type without them.
+
+#### Characters
+
+A character is written after a backslash, as in Clojure: as itself, like `\a`, `\(` or `\é`,
+by name, as `\space`, `\newline`, `\tab`, `\return`, `\backspace` or `\formfeed`, or as `u`
+and its code point in four to six hex digits, like `\u00e9`. It's a literal like a numeral,
+which a notation's `.read` is given as `#char(c)`, its code point, as a `nat`. Everything
+above goes for characters too: without `using`, a character's notation is inferred, as the
+one that reads characters as what it's used as, and a character in a pattern matches as
+what it's read as. A notation can read both, and its `.show` can give either, for each
+value.
+
+#### Bytes
+
+The prelude's `byte` is a notation for bytes, which are eight bits, most significant first,
+of type `{Bit, Bit, Bit, Bit, Bit, Bit, Bit, Bit}`, where `Bit` is `[#0, #1]`. It reads
+numerals from 0 to 255, and ASCII characters, so `\a` and `97 using byte` are both
+`{#0, #1, #1, #0, #0, #0, #0, #1}`. It shows a byte as a character if it's printable, a
+space, a tab, or a newline, or else as a numeral. A byte is taken apart by matching on its
+bits, as in `b [{#0, ..} -> #ascii, _ -> #other]`, and `byte.of_nat` and `byte.to_nat`
+convert between bytes and naturals. Like naturals, bytes are kept as machine integers by
+the interpreter, and only made of their parts as they're taken apart.
