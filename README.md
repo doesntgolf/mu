@@ -462,3 +462,23 @@ space, a tab, or a newline, or else as a numeral. A byte is taken apart by match
 bits, as in `b [{#0, ..} -> #ascii, _ -> #other]`, and `byte.of_nat` and `byte.to_nat`
 convert between bytes and naturals. Like naturals, bytes are kept as machine integers by
 the interpreter, and only made of their parts as they're taken apart.
+
+#### Strings
+
+A string is written in double quotes, like `"hello"`, with escapes: `\"` and `\\`, `\n`,
+`\t`, `\r`, `\b` and `\f`, `\u` and a code point in four hex digits, which stands for its
+UTF-8 bytes, and `\x` and a byte in two, as in `"caf\xc3\xa9"`. It's a literal too, which a
+notation's `.read` is given as `#string(bytes)`, its bytes, as a list
+`rec 'l. [#cons(Byte, 'l), #nil]`. When a notation shows a value as a string, its characters
+are written as themselves if they're printable, or else escaped, and its bytes that aren't
+UTF-8 as `\x` escapes.
+
+The prelude's `bytes` reads a string as its bytes, and shows a list of bytes as a string. So
+`"héllo"` is a list of six bytes, and `"hi" [&#cons(\h, _) -> #h, _ -> #other]` is `#h`.
+
+The prelude's `utf8` is a notation for text, an abstract type whose values are bytes that are
+UTF-8: each character in one to four bytes, in as few as it can be, at most U+10FFFF, and not
+a surrogate. It reads strings that are UTF-8, so `"\xff" using utf8` is an error, and shows
+text as a string. `utf8.of_bytes` gives `#ok` and the text bytes are, or `#not_utf8`,
+`utf8.bytes` gives text's bytes back, and `utf8.append` joins two texts. As `bytes` and `utf8`
+both read strings, a string's notation is only inferred where it's used as one or the other.

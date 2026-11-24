@@ -7,6 +7,7 @@ type Int = [#neg(Positive), #zero, #pos(Positive)] in
 ; Bytes, as their bits, most significant first
 type Bit = [#0, #1] in
 type Byte = {Bit, Bit, Bit, Bit, Bit, Bit, Bit, Bit} in
+type Bytes = rec 'l. [#cons(Byte, 'l), #nil] in
 
 let nat =
 	let add(the Nat a, the Nat b) =
@@ -50,6 +51,12 @@ let nat =
 	let show(the Nat m) = #plus(m) in
 	{.add = add, .mul = mul, .compare = compare, .read = read, .show = show}
 in
+
+; Strings of bytes, as themselves
+let bytes = {
+	.read(s) = s [#string(b) -> #ok(the Bytes b)],
+	.show(the Bytes b) = #string(b)
+} in
 
 let byte =
 	; n / 2, and what's left, as a bit
@@ -327,6 +334,54 @@ let rational =
 	}
 in
 
+; Text, as UTF-8 bytes
+let utf8 =
+	abstract Text in
+	; Whether bytes are UTF-8: each character in one to four of them, the first
+	; saying how many, and the rest each starting with #1, #0. The character
+	; must be in as few as it can be, and at most U+10FFFF, but not a surrogate,
+	; from U+D800 to U+DFFF.
+	let valid(the Bytes bytes) =
+		recur valid(&l <- bytes) do
+		l [
+			#nil -> #true,
+			#cons({#0, ..}, rest) -> valid(rest),
+			#cons({#1, #1, #0, #0, #0, #0, #0, _}, _) -> #false,
+			#cons({#1, #1, #0, ..}, &#cons({#1, #0, ..}, rest)) -> valid(rest),
+			#cons({#1, #1, #1, #0, #0, #0, #0, #0}, &#cons({#1, #0, #0, ..}, _)) -> #false,
+			#cons({#1, #1, #1, #0, #1, #1, #0, #1}, &#cons({#1, #0, #1, ..}, _)) -> #false,
+			#cons({#1, #1, #1, #0, ..}, &#cons({#1, #0, ..}, &#cons({#1, #0, ..}, rest))) -> valid(rest),
+			#cons({#1, #1, #1, #1, #0, #0, #0, #0}, &#cons({#1, #0, #0, #0, ..}, _)) -> #false,
+			#cons({#1, #1, #1, #1, #0, #1, #0, #0}, &#cons({#1, #0, #0, #1, ..} or {#1, #0, #1, ..}, _)) -> #false,
+			#cons(
+				{#1, #1, #1, #1, #0, #0, ..} or {#1, #1, #1, #1, #0, #1, #0, #0},
+				&#cons({#1, #0, ..}, &#cons({#1, #0, ..}, &#cons({#1, #0, ..}, rest)))
+			) -> valid(rest),
+			_ -> #false
+		]
+	in
+	let of_bytes(the Bytes b) =
+		valid(b) [
+			#true -> #ok(the Text b),
+			#false -> #not_utf8
+		]
+	in
+	let bytes(the Text t) = t in
+	let append(the Text a, the Text b) =
+		the Text (
+			recur append(&l <- a) do
+			l [
+				#nil -> b,
+				#cons(x, rest) -> &#cons(x, append(rest))
+			]
+		)
+	in
+	; Strings that are UTF-8, as themselves
+	let read(s) = s [#string(b) -> of_bytes(b)] in
+	let show(the Text t) = #string(t) in
+	{.of_bytes = of_bytes, .bytes = bytes, .append = append, .read = read, .show = show}
+in
+
 ; Builders, for `with`: an optional value, and a value or the error
 ; that stopped it
 let option = {
@@ -339,7 +394,7 @@ let result = {
 } in
 
 {
-	.nat = nat, .byte = byte, .positive = positive, .int = int, .rational = rational,
+	.nat = nat, .byte = byte, .bytes = bytes, .utf8 = utf8, .positive = positive, .int = int, .rational = rational,
 	.option = option, .result = result
 }
 |}

@@ -28,6 +28,7 @@ end
 type written =
   | Number of {minus : bool; magnitude : int} (* a numeral, like 42 or -7 *)
   | Char of int (* a character, like \a, by its code point *)
+  | String of string (* a string, like "abc", as its bytes *)
 
 (* A literal as written, read by the notation a variable holds, or a field
    within it. Without one, it's inferred, and filled in in the typed tree. *)
@@ -50,11 +51,42 @@ let write_char c =
     Buffer.add_utf_8_uchar buf (Uchar.of_int c);
     "\\" ^ Buffer.contents buf
 
+(* A string as it's written: its characters as themselves if they're
+   printable, or else escaped, and bytes that aren't UTF-8 as \x and their
+   value in hex *)
+let write_string s =
+  let buf = Buffer.create (String.length s + 2) in
+  let rec go i =
+    if i < String.length s then begin
+      let d = String.get_utf_8_uchar s i in
+      let length = Uchar.utf_decode_length d in
+      if not (Uchar.utf_decode_is_valid d) then Printf.bprintf buf "\\x%02x" (Char.code s.[i])
+      else begin match Uchar.to_int (Uchar.utf_decode_uchar d) with
+        | 0x22 -> Buffer.add_string buf "\\\""
+        | 0x5C -> Buffer.add_string buf "\\\\"
+        | 0x0A -> Buffer.add_string buf "\\n"
+        | 0x09 -> Buffer.add_string buf "\\t"
+        | 0x0D -> Buffer.add_string buf "\\r"
+        | 0x08 -> Buffer.add_string buf "\\b"
+        | 0x0C -> Buffer.add_string buf "\\f"
+        | c when c < 0x20 || c = 0x7F -> Printf.bprintf buf "\\x%02x" c
+        | c when c < 0xA0 && c >= 0x80 -> Printf.bprintf buf "\\u%04x" c
+        | _ -> Buffer.add_string buf (String.sub s i length)
+      end;
+      go (i + if Uchar.utf_decode_is_valid d then length else 1)
+    end
+  in
+  Buffer.add_char buf '"';
+  go 0;
+  Buffer.add_char buf '"';
+  Buffer.contents buf
+
 (* A literal, written as it's read *)
 let write_literal n =
   (match n.written with
    | Number {minus; magnitude} -> (if minus then "-" else "") ^ string_of_int magnitude
-   | Char c -> write_char c)
+   | Char c -> write_char c
+   | String s -> write_string s)
   ^ match n.notation with
   | Some (name, fields) -> " using " ^ String.concat "." (name :: fields)
   | None -> ""
@@ -597,7 +629,7 @@ module Type = struct
   let is_error ty = match ty.shape with Error _ -> true | _ -> false
 
   (* What literals like [written] are called *)
-  let kind = function Number _ -> "numerals" | Char _ -> "characters"
+  let kind = function Number _ -> "numerals" | Char _ -> "characters" | String _ -> "strings"
 
   let describe = function
     | Mismatch {why; _} -> why
@@ -1193,13 +1225,21 @@ module Type = struct
   let natural () =
     recursive ~notations:[Decimal] (empty ()) (fun nat -> variant ["succ", record [label 0, nat]; "zero", empty ()])
 
+  (* Bytes, as their bits, most significant first *)
+  let byte () =
+    let bit () = variant ["0", empty (); "1", empty ()] in
+    record (List.init 8 (fun i -> label i, bit ()))
+
   (* A literal as a notation is given it, and gives it back: a numeral's
-     sign and magnitude, or a character's code point *)
+     sign and magnitude, a character's code point, or a string's bytes *)
   let numeral () =
     let magnitude () = record [label 0, natural ()] in
     ["plus", magnitude (); "minus", magnitude ()]
   let character () = ["char", record [label 0, natural ()]]
-  let given = function Number _ -> numeral () | Char _ -> character ()
+  let string () =
+    let bytes = recursive (empty ()) (fun l -> variant ["cons", record [label 0, byte (); label 1, l]; "nil", empty ()]) in
+    ["string", record [label 0, bytes]]
+  let given = function Number _ -> numeral () | Char _ -> character () | String _ -> string ()
 
   (* A notation for values of type [ty]: how it reads literals like
      [written], as [ty] or something else that says why not, and how it
@@ -1209,7 +1249,7 @@ module Type = struct
       func (record [label 0, variant (given written) ~rest:(fresh ())]) (empty ())
         (variant ["ok", record [label 0, ty]] ~rest:(fresh ()))
     in
-    let show = func (record [label 0, ty]) (empty ()) (variant (numeral () @ character ())) in
+    let show = func (record [label 0, ty]) (empty ()) (variant (numeral () @ character () @ string ())) in
     record ["read", read; "show", show] ~rest:(fresh ())
 
   (* The type of literals like [written] in the notation [binding] holds, or
@@ -1960,6 +2000,44 @@ module Parsing = struct
         else fail pos "expected a character"
     in
 
+    (* A string from its opening quote, with its escapes: a backslash
+       before a quote or a backslash, \n, \t, \r, \b and \f, \u and a code
+       point in four hex digits, and \x and a byte in two *)
+    let string start =
+      let buf = Buffer.create 16 in
+      let hex pos digits =
+        let text = if pos + digits <= String.length input then String.sub input pos digits else "" in
+        if String.length text = digits
+        && String.for_all (function '0'..'9' | 'a'..'f' | 'A'..'F' -> true | _ -> false) text
+        then int_of_string ("0x" ^ text)
+        else fail pos (Printf.sprintf "expected %d hex digits" digits)
+      in
+      let rec go pos =
+        match char pos with
+        | '"' -> Literal (String (Buffer.contents buf)), pos + 1
+        | '\000' when pos >= String.length input -> fail start "unterminated string"
+        | '\\' ->
+          let escaped c = Buffer.add_char buf c; go (pos + 2) in
+          begin match char (pos+1) with
+            | '"' | '\\' as c -> escaped c
+            | 'n' -> escaped '\n'
+            | 't' -> escaped '\t'
+            | 'r' -> escaped '\r'
+            | 'b' -> escaped '\b'
+            | 'f' -> escaped '\012'
+            | 'x' -> Buffer.add_char buf (Char.chr (hex (pos+2) 2)); go (pos + 4)
+            | 'u' ->
+              let c = hex (pos+2) 4 in
+              if not (is_char c) then fail (pos+2) "not a character";
+              Buffer.add_utf_8_uchar buf (Uchar.of_int c);
+              go (pos + 6)
+            | _ -> fail (pos+1) "unknown escape"
+          end
+        | c -> Buffer.add_char buf c; go (pos + 1)
+      in
+      go (start + 1)
+    in
+
     let prefixed token =
       match symbol (pos+1) with
       | _, next when Int.equal next (pos+1) -> fail pos "expected a name"
@@ -1996,6 +2074,7 @@ module Parsing = struct
     | '0'..'9' -> number false pos
     | '-' when '0' <= char (pos+1) && char (pos+1) <= '9' -> number true (pos+1)
     | '\\' -> character (pos+1)
+    | '"' -> string pos
 
     | '.' when char (pos+1) = '.' -> DotDot, pos+2
     | '.' when is_symbol_char (char (pos+1)) -> prefixed (fun sym -> Field sym)
@@ -2534,6 +2613,18 @@ end = struct
     | Variant ("plus", [_, m]) -> digits m
     | Variant ("minus", [_, m]) -> Option.map (( ^ ) "-") (digits m)
     | Variant ("char", [_, c]) -> Option.map write_char (Option.bind (natural c) (fun c -> if is_char c then Some c else None))
+    | Variant ("string", [_, bytes]) ->
+      let buf = Buffer.create 16 in
+      let rec go = function
+        | Roll (Variant ("nil", [])) -> Some (write_string (Buffer.contents buf))
+        | Roll (Variant ("cons", [_, byte; _, rest])) ->
+          begin match record (fields_of byte) with
+            | Byte n -> Buffer.add_char buf (Char.chr n); go rest
+            | _ -> None
+          end
+        | _ -> None
+      in
+      (try go bytes with Indeterminate -> None)
     | _ -> None
 
   (* Each part is shown in the most preferred of its type's notations that
@@ -2897,6 +2988,9 @@ end = struct
               match n.written with
               | Number {minus; magnitude} -> Variant ((if minus then "minus" else "plus"), [label 0, Nat magnitude])
               | Char c -> Variant ("char", [label 0, Nat c])
+              | String s ->
+                let cons byte rest = Roll (Variant ("cons", [label 0, Byte (Char.code byte); label 1, rest])) in
+                Variant ("string", [label 0, String.fold_right cons s (Roll (Variant ("nil", [])))])
             in
             after (call (field (List.fold_left field notation fields) "read") [label 0, given]) (function
                 | Variant ("ok", [_, value]) -> f value; Done ()

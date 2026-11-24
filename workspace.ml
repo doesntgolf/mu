@@ -467,7 +467,7 @@ let tokens text =
 
 (* Whether typing more could make it a different token *)
 let extendable : Parsing.token -> bool = function
-  | Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Literal _ | Dot | Underscore
+  | Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Literal (Number _ | Char _) | Dot | Underscore
   | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or | As -> true
   | _ -> false
 
