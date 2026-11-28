@@ -324,6 +324,7 @@ module Type = struct
     | Escapes_recursion of string (* an abstract type, from one iteration to the next *)
     | Escapes_bind of string (* an abstract type, out of the rest of a bind *)
     | Index_escapes (* a `recur`'s index, out of it *)
+    | Index_passed_in (* a `recur`'s index, in an accumulator or a parameter of its result *)
     | Not_unrolled (* a `recur`'s pattern, which doesn't unroll its input *)
     | No_builder of string (* a bind or pure, outside any `with`, by the builder's field it uses *)
     | Unknown_type of string
@@ -645,6 +646,7 @@ module Type = struct
     | Escapes_bind name ->
       "abstract type " ^ name ^ " escapes the rest of the bind, which the builder may run more than once"
     | Index_escapes -> "recursion index escapes"
+    | Index_passed_in -> "recursion index can't be passed back in, through an accumulator or a parameter of the result"
     | Not_unrolled -> "a `recur`'s pattern must unroll its input, as in `&p`"
     | No_builder field ->
       (if String.equal field "bind" then "`let p <- e`" else "`pure`") ^ " must be within a `with`, which gives its builder"
@@ -757,6 +759,25 @@ module Type = struct
   let existentials ty = List.filter (fun abs -> abs.fun_level > !fun_level) (abstracts ty)
 
   let mentions abss ty = contains (function Rigid {abs; _} -> List.memq abs abss | _ -> false) ty
+
+  (* Whether the abstract type [abs] occurs negatively in a type: within
+     an odd number of functions' parameters. Within another abstract type,
+     where its parameters' variance isn't known, every occurrence counts. *)
+  let negative abs ty =
+    let seen = ref [] in
+    let rec go positive ty =
+      match (prune ty).shape with
+      | Rigid r when r.abs == abs -> not positive
+      | Rigid r -> mentions [abs] r.view
+      | Record r | Variant r ->
+        List.exists (fun (_, ty) -> go positive ty) r.fields || Option.fold ~none:false ~some:(go positive) r.rest
+      | Function fn -> go (not positive) fn.inputs || go (not positive) fn.deps || go positive fn.output
+      | Recurs r when not (List.exists (fun (r', p) -> r' == r && p = positive) !seen) ->
+        seen := (r, positive) :: !seen;
+        go positive r.index || go positive r.body
+      | _ -> false
+    in
+    go true ty
 
   (* At application, each existential gets a fresh abstract type, keeping the
      original underlying type to find its parameters *)
@@ -1679,14 +1700,26 @@ module Type = struct
     (* `recur name(p <- e, acc = init, ...) do body`. Within body, [name]
        continues with a subterm of e and new accumulators. p matches e, and
        its `&` unrolls e's top layer, whose subterms get a fresh index, so
-       only they can be continued with. The index can't escape into the
-       accumulators or anything outside, which is checked like an
-       existential's level. On the way out it becomes e's own index, since
-       the subterms are still e's subterms. What p binds with `as`, outside
-       its `&`, is e itself, at e's own type.
+       only they can be continued with. The index is one of the abstract
+       types each iteration introduces, which can't leave it, except that
+       the result may give out subterms: on the way out the index becomes
+       e's own, since they're still e's subterms. What p binds with `as`,
+       outside its `&`, is e itself, at e's own type.
 
-       p is checked a function level deeper, so the variables in its layer
-       can't be unified with anything outside. For the same reason, e is only
+       The accumulators are parameters of the result, as if body were
+       `fun(acc, ...) -> body`, so the index can't be passed back in,
+       through them or any other parameter of the result: the next
+       iteration, or whoever applies the result, would take what it's given
+       as its own subterms. That's checked by the index's polarity in the
+       result's type, and its escaping anywhere else like an existential's
+       level.
+
+       p and the accumulators are checked a function level deeper, so the
+       variables in them can't be unified with anything outside, and the
+       index can be in an accumulator's type where it's taken in, like a
+       continuation's parameter. The inits are checked there too, before
+       body, so their types (and existential types) are known in it; they
+       can't call [name], so being given subterms is harmless. e is only
        checked against the layer p matches once body is. *)
     | Recur {name; root; input; accs; body} ->
       let input_ty = fresh () in
@@ -1706,6 +1739,7 @@ module Type = struct
       let root = pmark scope root (if unrolled then exhaustive [root] else Some Not_unrolled) in
       decr fun_level;
       let input = check scope input_ty input in
+      fun_level := level;
       let accs = List.map (fun (p, init) ->
           let ty = fresh () in
           let p = pattern scope binds ty p in
@@ -1714,21 +1748,19 @@ module Type = struct
           accs
       in
       let acc_tys = List.map fst accs and accs = List.map snd accs in
-      fun_level := level;
       let index = abstract "recur" (empty ()) in
       let layer = recursive (make (Rigid {abs = index; view = empty ()})) (fun _ -> root_ty) in
       let output = fresh () in
       let continue_ty = func (record (List.mapi (fun i ty -> label i, ty) (layer :: acc_tys))) (empty ()) output in
       let counter = !counter in (* abstract types made after this are made within *)
-      let scope = within scope ~const:false (!binds @ [name, continue_ty]) in
-      let body = check scope output body in
+      let body = check (within scope ~const:false (!binds @ [name, continue_ty])) output body in
       decr fun_level;
-      (* Each iteration introduces its own abstract types, so they can't be
-         passed between iterations, through the result or the accumulators *)
+      let result = func (record (List.mapi (fun i ty -> label i, ty) acc_tys)) (empty ()) output in
       let problem =
         if index.fun_level < level then Some Index_escapes
+        else if negative index result then Some Index_passed_in
         else
-          List.find_opt (fun abs -> abs.id > counter) (List.concat_map abstracts (output :: acc_tys))
+          List.find_opt (fun abs -> abs.id > counter) (abstracts result)
           |> Option.map (fun abs -> Escapes_recursion abs.name)
       in
       let outer = fresh () in

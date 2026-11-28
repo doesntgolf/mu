@@ -144,19 +144,32 @@ a subterm of `e` as its first argument, and new accumulator values as its follow
 It's an ordinary value - it can be stored, passed around, or renamed. A nested `recur` has
 its own name, so the inner one can continue the outer one by its name.
 
+Accumulators are a convenience: `recur f(p <- e, a = x) do body` means
+`(recur f(p <- e) do fun(a) -> body)(x)`, where `f(t, y)` within `body` means `f(t)(y)`.
+So an iteration's accumulators are parameters of its result, and the rules below for the
+result cover them too. The initial values are checked before `body`, so their types are
+known within it, and as being given this recursion's subterms, rather than `e`'s.
+
 The subterms of `e` get the fresh index, and `f` only accepts that index. The layer `p`
 unrolls has subterms with the index, but rolling always gives an absent index, so the only
 values `f` can be applied to are subterms of `e` - their subterms, found by unrolling
-deeper, are fine too. A few more rules keep that true:
+deeper, are fine too. The index is one of the abstract types each iteration introduces
+(below), which can't leave it, except that the result may give subterms out:
 
- - The index is shared by every iteration, so it may not occur in the accumulators' types.
-   Otherwise an accumulator could carry a subterm into the next iteration, where it would
-   be the current node rather than a subterm.
- - It may not escape into anything defined outside of the `recur`, including through the
-   underlying type of an abstract type.
  - On the way out of the `recur`, the index in the result's type becomes `e`'s own index.
    Subterms of `e` returned by the `recur` are still subterms of `e`, so if `e` is itself
    a subterm in an enclosing `recur`, that one can continue with them.
+ - The result can't take subterms in, though, so the index may only occur positively in
+   its type - not in a function's parameters, an odd number of times over, and so not in
+   the accumulators. Otherwise whatever applies the result could hand it something that
+   isn't below the current node. An accumulator could carry a subterm into the next
+   iteration, where it would be the current node rather than a subterm, and
+   `(recur go(&l <- xs) do fun(a) -> go(a)(a))(xs)` would apply `go` to `xs` forever.
+   What takes subterms in can still go in an accumulator, like a continuation: in
+   `skip(t, fun(t2) -> skip(t2, k))`, the next iteration hands the continuation a subterm
+   of its own, which is below this node too.
+ - It may not escape into anything defined outside of the `recur`, including through the
+   underlying type of an abstract type.
 
 A subterm only takes on the index when it's passed to `f`, which is also how the recursive
 type of `e` is inferred: passing a child to `f` gives it the type of `e` itself. Functions
@@ -165,8 +178,8 @@ so they also work on subterms.
 
 Like a function application, each iteration of a `recur` introduces its own abstract
 types - both those created by `abstract`, and those opened by calling a function with
-existential types. So abstract types introduced in the body may not occur in the result
-or the accumulators, which would carry them between iterations. Otherwise, an iteration
+existential types. So abstract types introduced in the body may not occur in the result,
+including the accumulators, which would carry them between iterations. Otherwise, an iteration
 could apply its own operations to another iteration's values, which may have a different
 underlying type. To pass such a value along, wrap it in a function that creates it, like
 `f(t, fun() -> k())`, or introduce the abstract type outside of the `recur`.
