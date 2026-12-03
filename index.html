@@ -65,7 +65,7 @@
     .indent { padding-left: 2ch; }
     .problem.indent { margin-left: 2ch; padding-left: 8px; }
     .problem.warning { border-left-color: var(--warning); background: var(--warning-bg); color: var(--warning); }
-    /* The text being edited, which grows as it's typed */
+    /* The text typed in place of a node, which grows as it's typed */
     .cell { display: inline-block; min-width: 1ch; vertical-align: top; white-space: pre;
             outline: none; border-radius: 3px; background: var(--hover);
             box-shadow: inset 0 -1px var(--dim); }
@@ -95,16 +95,16 @@
     <pre id="output"></pre>
     <p class="help">
       ←↓↑→ or hjkl: previous sibling, first child, parent, next sibling &middot;
-      Enter or i: edit &middot; I: type before, wrapping it &middot; A: type after &middot;
+      Enter or r: replace &middot;
       d: replace with a hole, or delete a row or a hole in a list &middot;
       K/J: move a row up/down &middot; o/O: insert a row after/before &middot;
       n: choose a literal's notation &middot; u: undo
     </p>
     <p class="help">
-      Editing: finished tokens become structure, with holes and closing brackets filled in,
-      and typing a token that's already next steps over it &middot; Backspace at the start
-      takes apart what's before &middot; Enter: next hole, or done &middot; Tab/Shift+Tab, or
-      ←/→ at the ends: next/previous hole &middot; Esc: done
+      Replacing: type what goes in place of it, where <code>?</code> stands for what's
+      replaced, as in <code>f(?)</code> or <code>?.x</code>, and in a list, several items, as in
+      <code>?, y</code> &middot; Enter: done, then on to its first hole &middot; nothing typed: delete
+      &middot; Esc: leave it as it was
     </p>
     <details><summary>Source</summary><pre id="source"></pre></details>
   </main>

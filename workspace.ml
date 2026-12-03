@@ -1,12 +1,10 @@
 (* The workspace: a structure editor for Mu programs, in the browser.
 
-   The program is a tree, which is checked and drawn from its shape. In
-   normal mode, a cursor moves between nodes. In editing mode, a cell of raw
-   text sits in place of a node, or before or after it, and as each token
-   typed in it is finished, the cell's text is read there, framed by what
-   the place needs, with whatever it's missing filled in, like the holes and
-   closing tokens of a construct, and the cell moves on into the next hole.
-   A cell before a node wraps it in what's typed. *)
+   The program is a tree, which is checked and drawn from its shape. A
+   cursor moves between nodes. A node is deleted, leaving a hole, or
+   replaced: text is typed in place of it, and once it's done, it's read
+   there, framed by what the place needs, with `?` in it standing for the
+   node it replaces. *)
 open Js_of_ocaml
 open Bootstrap
 
@@ -465,22 +463,6 @@ let tokens text =
   in
   go 0 []
 
-(* Whether typing more could make it a different token *)
-let extendable : Parsing.token -> bool = function
-  | Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Literal (Number _ | Char _) | Dot | Underscore
-  | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or | As -> true
-  | _ -> false
-
-(* Whether some text is only holes and the tokens around them, which reading
-   would put back *)
-let refillable text =
-  List.for_all (fun (token, _, _) ->
-      match (token : Parsing.token) with
-      | Underscore | RightParen | RightCurly | RightSquare | Comma | Equal | Arrow | LeftArrow
-      | In | Do -> true
-      | _ -> false)
-    (tokens text)
-
 (* How text is read in a place in the program: [prefix] and [suffix] frame
    it, so that [parse] reads it as what it stands for there, which is
    [items] of what's read: the children of the node at a path, from child
@@ -600,31 +582,25 @@ let slot root path =
     end
   | None -> alone (), None
 
-(* Reads [src] in a frame, with whatever it's missing filled in at its end,
-   and given [inner], at that offset too. What's filled in at the end must
-   finish with the frame's suffix, rather than the suffix being taken into
-   what's read. Returns the text with what was filled in, and what's read. *)
-let read frame ?inner src =
+(* Reads [src] in a frame, with whatever it's missing filled in at its end.
+   What's filled in must finish with the frame's suffix, rather than the
+   suffix being taken into what's read. Returns the text with what was
+   filled in, and what's read. *)
+let read frame src =
   let token_list text = List.map (fun (token, _, _) -> token) (tokens text) in
   let suffix = token_list frame.suffix in
-  let rec go src inner added n =
+  let rec go src added n =
     match frame.parse src with
     | read ->
       let added = token_list added in
       let extra = List.length added - List.length suffix in
       if extra >= 0 && List.drop extra added = suffix then Some (src, read) else None
-    | exception Parsing.Syntax_error {pos; expected = Some token; _} when n < 100 ->
+    | exception Parsing.Syntax_error {pos; expected = Some token; _} when n < 100 && pos >= String.length src ->
       let token = " " ^ token in
-      if pos >= String.length src then go (src ^ token) inner (added ^ token) (n + 1)
-      else begin match inner with
-        | Some i when Parsing.skip src i = pos ->
-          let src = String.sub src 0 i ^ token ^ String.sub src i (String.length src - i) in
-          go src (Some (i + String.length token)) added (n + 1)
-        | _ -> None
-      end
+      go (src ^ token) (added ^ token) (n + 1)
     | exception Parsing.Syntax_error _ -> None
   in
-  go src inner "" 0
+  go src "" 0
 
 (* The program with [items] in place of the node at a path *)
 let replace root path list items =
@@ -636,294 +612,15 @@ let replace root path list items =
   | None, [item] -> update root path (fun _ -> item)
   | None, _ -> invalid_arg "replace"
 
-(* The expressions and patterns of what's read, by path, with their spans *)
-let rec located path (node : fragment) =
-  let here = match node with E e -> [path, e.loc] | P p -> [path, p.loc] | _ -> [] in
-  here @ List.concat (List.mapi (fun i child -> located (path @ [i]) child) (children untyped node))
+(* Replacing *)
 
-(* Where the cell is: in place of the node at a path, or after or before it *)
-type position = Into of path | After of path | Before of path
-
-let path_of = function Into path | After path | Before path -> path
-
-(* Where the cell goes into a hole. An entry of a hole is the hole, so what's
-   typed there can name it. *)
-let into root path =
-  match split path with
-  | Some (parent, _) when (match get untyped root parent with Entry (None, _) -> true | _ -> false) -> parent
-  | _ -> path
-
-(* Reads [text] at a position, in place of the node at a path, or after or
-   before it, where the node stands for itself. Returns the new program,
-   where the cell goes next, and the tokens filled in before it, which typing
-   steps over. The cell goes into the next hole if only what was filled in
-   comes before it, or for text before a node, stays before it, or else goes
-   after the node the text ends. *)
-let place root at text =
-  let path = path_of at in
-  let frame, list = slot root path in
-  let original = get untyped root path in
-  let standin = match original with E _ | P _ -> "_" | _ -> frame.standin in
-  let start = String.length frame.prefix in
-  (* `using` after a literal names its notation, so it's read with the
-     literal, rather than what stands for it *)
-  let names_notation =
-    match at, original, tokens text with
-    | After _, (E {expr = Literal {notation = None; _}; _} | P {pat = Literal {notation = None; _}; _}),
-      (Parsing.Using, _, _) :: _ -> true
-    | _ -> false
-  in
-  let src, inner, standin_at, caret =
-    match at with
-    | Into _ -> frame.prefix ^ text, None, None, start + String.length text
-    | After _ when names_notation ->
-      let src = frame.prefix ^ print untyped original ^ " " ^ text in
-      src, None, None, String.length src
-    | After _ ->
-      frame.prefix ^ standin ^ " " ^ text, None, Some start,
-      start + String.length standin + 1 + String.length text
-    | Before _ ->
-      let caret = start + String.length text in
-      frame.prefix ^ text ^ " " ^ standin, Some caret, Some (caret + 1), caret
-  in
-  let* () = if standin_at = None || standin <> "" then Some () else None in
-  let* src, read = read frame ?inner src in
-  let* first, items = frame.items read in
-  let count = List.length items in
-  let* () = if list <> None || count = 1 then Some () else None in
-  let nodes = located [] read in
-  (* Which item a path in what's read is in, and the path within it *)
-  let locate fpath =
-    match first with
-    | None -> Some (0, fpath)
-    | Some (at, first) ->
-      let n = List.length at in
-      match List.drop n fpath with
-      | c :: rest when List.take n fpath = at && c >= first && c - first < count -> Some (c - first, rest)
-      | _ -> None
-  in
-  let hole_at pos =
-    List.find_map (fun (fpath, (start, _)) ->
-        if start = pos && hole (get untyped read fpath) then locate fpath else None)
-      nodes
-  in
-  let items = Array.of_list (List.map strip_node items) in
-  (* The original, in place of the stand-in *)
-  let* standin_loc =
-    match standin_at with
-    | None -> Some None
-    | Some pos ->
-      let* k, rest = hole_at pos in
-      begin match original, get untyped items.(k) rest with
-        | (E _, E _ | P _, P _) ->
-          items.(k) <- update items.(k) rest (fun _ -> original);
-          Some (Some (k, rest))
-        | (E _ | P _), _ -> None
-        | _ when print untyped items.(k) = standin ->
-          items.(k) <- original;
-          Some (Some (k, []))
-        | _ -> None
-      end
-  in
-  let root = replace root path list (Array.to_list items) in
-  let in_program (k, rest) =
-    match list with
-    | Some (parent, i) -> parent @ [i + k] @ rest
-    | None -> path @ rest
-  in
-  let next_hole =
-    let rec next pos filled =
-      match Parsing.tokenize src pos with
-      | Parsing.Underscore, stop ->
-        let* loc = hole_at (stop - 1) in
-        if Some (stop - 1) = standin_at then
-          Option.map (fun loc -> Before (in_program loc), List.rev filled) standin_loc
-        else Some (Into (into root (in_program loc)), List.rev filled)
-      | Parsing.EOF, _ -> None
-      | token, stop -> next stop (( = ) token :: filled)
-      | exception Parsing.Syntax_error _ -> None
-    in
-    next caret []
-  in
-  let ending =
-    List.filter_map (fun (fpath, (_, stop)) -> if stop = caret then locate fpath else None) nodes
-    |> List.fold_left (fun found (k, rest) ->
-        match found with
-        | Some (_, longest) when List.length longest >= List.length rest -> found
-        | _ -> Some (k, rest))
-      None
-    |> Option.map (fun loc -> After (in_program loc), [])
-  in
-  let last =
-    match list with
-    | Some (parent, i) when count > 0 -> parent @ [i + count - 1]
-    | Some (parent, _) -> parent
-    | None -> path
-  in
-  let at, filled = Option.value (if next_hole <> None then next_hole else ending) ~default:(After last, []) in
-  Some (root, at, filled)
-
-(* Text after or before a node that doesn't fit with it might with what the
-   node is the last or first part of *)
-let rec around root at text =
-  (* `as` names the whole of the patterns that end where it's typed, as
-     it does when read: `&l as x` names the `&l`, and `p or q as x` either *)
-  let rec named path =
-    match split path with
-    | Some (parent, i) ->
-      begin match get untyped root parent with
-        | P {pat = Roll _; _} -> named parent
-        | P {pat = Or _; _} when i = 1 -> named parent
-        | _ -> path
-      end
-    | None -> path
-  in
-  let outer =
-    match at, tokens text with
-    | After path, (Parsing.As, _, _) :: _ when named path <> path -> place root (After (named path)) text
-    | _ -> None
-  in
-  match if outer <> None then outer else place root at text with
-  | Some placed -> Some placed
-  | None ->
-    let* parent, i = split (path_of at) in
-    let parent_node = get untyped root parent in
-    let parts = parts_at root parent in
-    let count = List.length (children untyped parent_node) in
-    let starts = match parts with Part _ :: _ -> true | _ -> false in
-    let ends = match List.rev parts with Part _ :: _ -> true | _ -> false in
-    match at with
-    | After _ when ends && i = count - 1 -> around root (After parent) text
-    | Before _ when starts && i = 0 -> around root (Before parent) text
-    | _ -> None
-
-(* Typing a token that's next steps over it, to the node after it, or past
-   the construct it ends. An empty item the cell was in goes if the token
-   ends its list, like the `)` of `fun()`. The rest of the tokens between
-   them are returned, for typing to step over. *)
-let step_over root at token =
-  let* path, empty =
-    match at with
-    | Into path when hole (get untyped root path) -> Some (path, true)
-    | After path -> Some (path, false)
-    | Into _ | Before _ -> None
-  in
-  let rec next path =
-    let* parent, i = split path in
-    let rec after k = function
-      | Part _ :: rest when k = i -> Some rest
-      | Part _ :: rest -> after (k + 1) rest
-      | Text _ :: rest -> after k rest
-      | [] -> None
-    in
-    let* rest = after 0 (parts_at root parent) in
-    let rec texts acc = function
-      | Text t :: rest -> texts (acc ^ t) rest
-      | rest -> acc, rest <> []
-    in
-    (* A function written `(x) = e` was typed `(x) -> e` if it's in a record *)
-    let is token (t : Parsing.token) =
-      t = token
-      || t = Equal && token = Arrow && sugared root parent
-    in
-    let rec rest_after = function
-      | t :: rest -> if is token t then Some (List.map (fun t typed -> is typed t) rest) else rest_after rest
-      | [] -> None
-    in
-    match texts "" rest with
-    | "", false -> next parent
-    | text, more ->
-      let* filled = rest_after (List.map (fun (t, _, _) -> t) (tokens text)) in
-      Some (parent, i, (if more then Some (i + 1) else None), filled)
-  in
-  let* parent, i, after, filled = next path in
-  let item = path = parent @ [i] && snd (slot root path) <> None in
-  let to_item = match after with Some j -> snd (slot root (parent @ [j])) <> None | None -> false in
-  let root, removed =
-    if empty && item && not to_item then (try remove root parent i, true with Invalid_argument _ -> root, false)
-    else root, false
-  in
-  match after with
-  | Some j ->
-    let target = parent @ [if removed then j - 1 else j] in
-    Some (root, (if hole (get untyped root target) then Into (into root target) else Before target), filled)
-  | None -> Some (root, After parent, filled)
-
-(* Tokens that change what's before them: `(` after a let's name makes it a
-   function's, `let f(_) = e`, with e its body, and right after an entry's
-   name, `{.f(_) = _}`, and after a tag, gives it a payload, `,` after
-   the input of a recur starts its accumulators, and `<-` after a let's
-   pattern, before its `=`, makes it a bind *)
-let special root at ~named (token : Parsing.token) =
-  let bind binding =
-    let* let_path, j = split binding in
-    match get untyped root let_path, get untyped root binding with
-    | E ({expr = Let {pat; defn; body}; _} as e), (Binding _ as binding) when j = 0 && not (sugar untyped binding) ->
-      let root = update root let_path (fun _ -> E {e with expr = Bind {pat; defn; body}}) in
-      let defn_path = let_path @ [1] in
-      Some (root, (if hole (E defn) then Into defn_path else Before defn_path), [])
-    | _ -> None
-  in
-  match at, token with
-  | After path, LeftArrow ->
-    let* binding, i = split path in
-    if i = 0 then bind binding else None
-  | Into path, LeftArrow when named ->
-    let* binding, i = split path in
-    if i = 1 then bind binding else None
-  (* After the input, or after the last of what ends it, like a payload's *)
-  | After path, Comma ->
-    let rec input path =
-      let* parent, i = split path in
-      let node = get untyped root parent in
-      match node, List.rev (parts_at root parent) with
-      | E {expr = Recur ({accs = []; _} as r); _}, _ when i = 1 ->
-        let acc = wildcard, hole_expr in
-        Some (update root parent (fun _ -> match node with
-            | E e -> E {e with expr = Recur {r with accs = [acc]}}
-            | _ -> node),
-              Into (parent @ [2; 0]), [])
-      | _, Part _ :: _ when i = List.length (children untyped node) - 1 -> input parent
-      | _ -> None
-    in
-    input path
-  | After path, LeftParen ->
-    begin match get untyped root path, split path with
-      | E ({expr = Variant (tag, []); _} as e), _ ->
-        Some (update root path (fun _ -> E {e with expr = Variant (tag, [label 0, hole_expr])}), Into (path @ [0]), [])
-      | P ({pat = Variant (tag, []); _} as p), _ ->
-        Some (update root path (fun _ -> P {p with pat = Variant (tag, [label 0, wildcard])}), Into (path @ [0]), [])
-      | _, Some (parent, 0) ->
-        begin match get untyped root parent with
-          | Binding (({pat = Var _; _} as name), defn) as binding when not (sugar untyped binding) ->
-            let defn = {defn with expr = Function {params = [label 0, wildcard]; deps = None; body = defn}} in
-            Some (update root parent (fun _ -> Binding (name, defn)), Into (parent @ [1; 0]), [])
-          | _ -> None
-        end
-      | _ -> None
-    end
-  (* Right after an entry's name, before its `=`, it's a function's *)
-  | Into path, LeftParen when named ->
-    let* parent, _ = split path in
-    begin match get untyped root parent with
-      | Entry (Some name, E ({expr = Hole; _} as value)) ->
-        let value = {value with expr = Function {params = [label 0, wildcard]; deps = None; body = hole_expr}} in
-        Some (update root parent (fun _ -> Entry (Some name, E value)), Into (parent @ [0; 0]), [])
-      | _ -> None
-    end
-  | _ -> None
-
-(* Editing *)
-
-(* The cell being edited, raw text at a position in the program *)
-type cell = {
-  mutable at : position;
+(* A node being replaced, with the text typed in place of it *)
+type replacing = {
+  path : path; (* where the text goes *)
+  origin : path; (* the node replacing began at *)
   mutable text : string;
   mutable anchor : int; (* the selection in the text, from anchor to caret *)
   mutable caret : int;
-  mutable filled : (Parsing.token -> bool) list; (* filled in after the cell, which typing steps over *)
-  origin : path; (* the node editing began at, which what's typed before wraps *)
-  before : expr; (* the program when editing began, for undo *)
 }
 
 (* The notations a literal can be chosen to be in, as a menu under it, with
@@ -937,10 +634,10 @@ type menu = {
 type state = {
   mutable doc : expr;
   mutable cursor : path; (* the selected node *)
-  mutable editing : cell option;
+  mutable replacing : replacing option;
   mutable message : string;
   mutable undo : expr list;
-  area : Dom_html.element Js.t; (* the cell's element, kept across redraws *)
+  area : Dom_html.element Js.t; (* where the text is typed, kept across redraws *)
   mutable menu : menu option;
 }
 
@@ -983,223 +680,87 @@ let save st =
         s##setItem storage_key (Js.string (print untyped (root st))))
   with _ -> ()
 
+(* What's typed in place of an entry's value is put in place of the entry,
+   so it can name it *)
+let into root path =
+  match split path with
+  | Some (parent, _) when (match get untyped root parent with Entry (None, _) -> true | _ -> false) -> parent
+  | _ -> path
+
+(* [text], with each `?` in it, outside literals and comments, as the
+   variable [name] *)
+let splice text name =
+  let buf = Buffer.create (String.length text) in
+  let rec go pos =
+    let rest () = Buffer.add_string buf (String.sub text pos (String.length text - pos)) in
+    match Parsing.tokenize text pos with
+    | Parsing.EOF, _ -> rest ()
+    | _, next -> Buffer.add_string buf (String.sub text pos (next - pos)); go next
+    | exception Parsing.Syntax_error _ ->
+      let at = Parsing.skip text pos in
+      if at < String.length text && text.[at] = '?' then begin
+        Buffer.add_string buf (String.sub text pos (at - pos) ^ " " ^ name ^ " ");
+        go (at + 1)
+      end
+      else rest ()
+  in
+  go 0;
+  Buffer.contents buf
+
+(* A variable that isn't in [text] *)
+let unused text =
+  let rec contains name i =
+    i + String.length name <= String.length text
+    && (String.sub text i (String.length name) = name || contains name (i + 1))
+  in
+  let rec go n =
+    let name = "replaced" ^ if n = 0 then "" else string_of_int n in
+    if contains name 0 then go (n + 1) else name
+  in
+  go 0
+
+(* [node], with [old] in place of the variable [name] where it fits *)
+let rec substitute name old (node : tree) =
+  match node, old with
+  | E {expr = Var v; _}, E _ | P {pat = Var v; _}, P _ when v = name -> old
+  | _ -> rebuild node (List.map (substitute name old) (children untyped node))
+
+let rec mentions name (node : tree) =
+  match node with
+  | E {expr = Var v; _} | P {pat = Var v; _} when v = name -> true
+  | _ -> List.exists (mentions name) (children untyped node)
+
+(* The program with [text] in place of the node at a path, if it reads as
+   one there, or in a list, as items of it. Each `?` stands for the node, or
+   an entry's value. Returns the paths of what's put there too. *)
+let fill root path text =
+  let name = unused text in
+  let old = match get untyped root path with Entry (_, value) | Item (_, value) -> value | node -> node in
+  let frame, list = slot root path in
+  let read = try frame.items (frame.parse (frame.prefix ^ splice text name ^ frame.suffix)) with Parsing.Syntax_error _ -> None in
+  match read with
+  | Some (_, items) when items <> [] && (list <> None || List.length items = 1) ->
+    let items = List.map (fun item -> substitute name old (strip_node item)) items in
+    if List.exists (mentions name) items then Error "`?` can't stand for this there"
+    else
+      let paths =
+        match list with
+        | Some (parent, i) -> List.mapi (fun k _ -> parent @ [i + k]) items
+        | None -> [path]
+      in
+      Ok (replace root path list items, paths)
+  | _ -> Error "this doesn't fit here"
+
 let attempt f = try f () with Invalid_argument _ | Failure _ | Not_found -> None
 
-(* Puts [text] in place of the node at a path, if it reads as one node there *)
-let fill st path text =
-  let placed =
-    attempt (fun () ->
-        let frame, list = slot (root st) path in
-        let* read =
-          try Some (frame.parse (frame.prefix ^ text ^ frame.suffix))
-          with Parsing.Syntax_error _ -> None
-        in
-        let* _, items = frame.items read in
-        match items with
-        | [item] -> Some (replace (root st) path list [strip_node item])
-        | _ -> None)
-  in
-  Option.iter (set st) placed;
-  placed <> None
+(* Changes to the program in normal mode *)
 
-(* Puts what stands for nothing in place of the node at a path: a hole, or
-   an item of holes *)
-let clear st path =
-  Option.iter (fun (root, _, _) -> set st root) (attempt (fun () -> place (root st) (Into path) ""))
-
-(* Puts the cell's text in place of its node if it reads as one, or else
-   clears it. Returns whether nothing is left that doesn't fit. Text before
-   or after a node isn't put there until it's finished. *)
-let settle st cell =
-  let text = String.trim cell.text in
-  match cell.at with
-  | Into path -> (text <> "" && fill st path text) || (clear st path; text = "")
-  | After _ | Before _ -> text = ""
-
-(* Puts finished text at the cell, which moves on. A token that's already
-   next is stepped over instead. *)
-let step st cell ?token text =
-  let root = root st in
-  let stepped =
-    match token, cell.filled with
-    | Some token, next :: filled when next token -> Some (root, cell.at, filled)
-    | Some token, _ ->
-      attempt (fun () ->
-          match step_over root cell.at token with
-          | None ->
-            let named = match cell.filled with next :: _ -> next Parsing.Equal | [] -> false in
-            special root cell.at ~named token
-          | stepped -> stepped)
-    | None, _ -> None
-  in
-  let placed () =
-    attempt (fun () ->
-        match cell.at with
-        | Into _ -> place root cell.at text
-        | After _ | Before _ -> around root cell.at text)
-  in
-  match if stepped <> None then stepped else placed () with
-  | Some (root, at, filled) ->
-    set st root;
-    cell.at <- at;
-    cell.filled <- filled;
-    true
-  | None -> false
-
-(* Turns the finished tokens before the cell's caret into structure, one at a
-   time, leaving the rest as its text. With [all], the whole text is
-   finished. A token that doesn't fit by itself is tried along with the ones
-   after it, for `abstract t in` and annotations, which only fit whole.
-   Returns whether nothing is left that doesn't fit. *)
-let commit_tokens st cell ~all =
-  let upto = if all then String.length cell.text else cell.caret in
-  let prefix = String.sub cell.text 0 upto in
-  let finished =
-    match List.rev (tokens prefix) with
-    | (token, _, stop) :: rest when not all && stop = upto && extendable token -> List.rev rest
-    | found -> List.rev found
-  in
-  (* Space at the start means nothing *)
-  let blank = min (Parsing.skip cell.text 0) cell.caret in
-  if blank > 0 && finished = [] then begin
-    cell.text <- String.sub cell.text blank (String.length cell.text - blank);
-    cell.caret <- cell.caret - blank;
-    cell.anchor <- cell.caret
-  end;
-  if finished <> [] then begin
-    (match cell.at with Into path -> clear st path | After _ | Before _ -> ());
-    let last = List.fold_left (fun _ (_, _, stop) -> stop) 0 finished in
-    (* Each token by itself, or else, if it can be [joined], along with
-       those after it *)
-    let rec go ~joined = function
-      | [] -> last
-      | (token, start, stop) :: rest ->
-        if step st cell ~token (String.sub prefix start (stop - start)) then go ~joined rest
-        else if not joined then start
-        else
-          (* Along with all the tokens after it, so what only fits whole,
-             like an annotation, is read whole. Or else along with fewer,
-             if those left, like the bracket after `5 using nat`, then go
-             on each by itself. *)
-          let rec ends = function
-            | [] -> []
-            | (_, _, stop) :: rest -> (stop, rest) :: ends rest
-          in
-          let rec join = function
-            | [] -> start
-            | (stop, rest) :: shorter ->
-              let doc = st.doc and at = cell.at and filled = cell.filled in
-              let undo () = st.doc <- doc; cell.at <- at; cell.filled <- filled in
-              if not (step st cell (String.sub prefix start (stop - start))) then join shorter
-              else if go ~joined:false rest = last then last
-              else (undo (); join shorter)
-          in
-          join (List.rev (ends rest))
-    in
-    let consumed = go ~joined:true finished in
-    let rest = String.sub cell.text consumed (String.length cell.text - consumed) in
-    let trimmed = Parsing.skip rest 0 in
-    cell.text <- String.sub rest trimmed (String.length rest - trimmed);
-    cell.caret <- max 0 (cell.caret - consumed - trimmed);
-    cell.anchor <- cell.caret
-  end;
-  settle st cell
-
-(* Like [commit_tokens], but with [all], text that reads whole in place of
-   the node is put there as it is, and the cell goes after it *)
-let commit st cell ~all =
-  let whole = String.trim cell.text in
-  match cell.at with
-  | Into path when all && whole <> "" && fill st path whole ->
-    cell.at <- After path;
-    cell.text <- "";
-    cell.anchor <- 0;
-    cell.caret <- 0;
-    cell.filled <- [];
-    true
-  | _ -> commit_tokens st cell ~all
-
-(* Backspace at the start of the cell takes apart what's before it. An empty
-   item goes with the comma before it, into the end of the item before that.
-   Otherwise the smallest node with text before the cell, from the end of
-   which the last character goes, becomes the cell's text, around what's in
-   the cell. *)
-let melt st cell =
-  let root = root st in
-  let joined =
-    match cell.at with
-    | Into path when cell.text = "" ->
-      begin match slot root path with
-        | _, Some (parent, i) ->
-          let first = match list_of (get untyped root parent) with Some (_, first, _) -> first | None -> 0 in
-          i > first && refillable (print_at root path)
-          && begin match remove root parent i with
-            | root ->
-              let earlier = parent @ [i - 1] in
-              set st root;
-              cell.at <- Into earlier;
-              cell.filled <- [];
-              cell.text <- print_at root earlier;
-              cell.caret <- String.length cell.text;
-              true
-            | exception Invalid_argument _ -> false
-          end
-        | _, None -> false
-      end
-    | _ -> false
-  in
-  if not joined then begin
-    let path = path_of cell.at in
-    let rec around node_path =
-      let text, spans = print_spans_at root node_path in
-      let start, stop = List.assoc (List.drop (List.length node_path) path) spans in
-      let before, after =
-        match cell.at with
-        | Into _ -> start, stop
-        | Before _ -> start, start
-        | After _ -> stop, stop
-      in
-      let prefix = String.trim (String.sub text 0 before) in
-      if prefix <> "" then Some (node_path, text, before, after)
-      else Option.bind (split node_path) (fun (parent, _) -> around parent)
-    in
-    let outer = match cell.at with After _ -> Some path | Into _ | Before _ -> Option.map fst (split path) in
-    match Option.bind outer around with
-    | None -> ()
-    | Some (node_path, text, before, after) ->
-      let rec trim_end n = if n > 0 && text.[n - 1] = ' ' then trim_end (n - 1) else n in
-      let prefix = String.sub text 0 (trim_end before - 1) in
-      let suffix = String.sub text after (String.length text - after) in
-      cell.text <- prefix ^ cell.text ^ (if refillable suffix then "" else suffix);
-      cell.caret <- String.length prefix;
-      cell.at <- Into node_path;
-      cell.filled <- []
-  end;
-  cell.anchor <- cell.caret;
-  ignore (settle st cell)
-
-(* Edits the selected node as text, all selected, so typing replaces it. A
-   hole is edited empty. *)
-let edit st =
-  let path = into (root st) st.cursor in
-  let node = get untyped (root st) path in
-  let text = if hole node then "" else print_at (root st) path in
-  st.editing <- Some {at = Into path; text; anchor = 0; caret = String.length text; filled = [];
-                      origin = path; before = st.doc};
-  st.message <- ""
-
-(* Edits at the start or end of the selected node. What's typed at the start
-   wraps it, and at the end, extends it, like with a field or arguments. *)
-let insert st ~before =
-  let node = get untyped (root st) st.cursor in
-  if before && hole node then edit st
-  else begin
-    (* Around an entry's value *)
-    let path = match node with Entry (None, _) -> st.cursor @ [0] | _ -> st.cursor in
-    let at = if before then Before path else After path in
-    st.editing <- Some {at; text = ""; anchor = 0; caret = 0; filled = []; origin = st.cursor; before = st.doc};
-    st.message <- ""
-  end
+let change st root cursor =
+  st.undo <- st.doc :: st.undo;
+  set st root;
+  st.cursor <- valid root cursor;
+  st.message <- "";
+  save st
 
 (* The holes, in order *)
 let holes root =
@@ -1215,71 +776,13 @@ let rec is_prefix p q =
   | a :: p, b :: q -> a = b && is_prefix p q
   | _ -> false
 
-(* Moves the cell to the next or previous hole, if there is one *)
-let to_hole st cell forward =
-  let holes = holes (root st) in
-  let last p = List.fold_left (fun found h -> if p h then Some h else found) None holes in
-  let target =
-    match cell.at, forward with
-    | Before p, true -> List.find_opt (fun h -> compare h p >= 0) holes
-    | (Into p | After p), true -> List.find_opt (fun h -> compare h p > 0 && not (is_prefix p h)) holes
-    | (Into p | Before p), false -> last (fun h -> compare h p < 0)
-    | After p, false -> last (fun h -> compare h p < 0 || is_prefix p h)
-  in
-  Option.iter (fun h ->
-      cell.at <- Into h;
-      cell.filled <- [];
-      cell.text <- "";
-      cell.anchor <- 0;
-      cell.caret <- 0)
-    target
-
-(* Stops editing, selecting the node that was edited, or that the cell was
-   after, or what the node it was before was wrapped in. Text that doesn't fit
-   is dropped. *)
-let leave st cell =
-  if not (commit st cell ~all:true) then begin
-    cell.text <- "";
-    ignore (settle st cell)
-  end;
-  st.editing <- None;
-  if st.doc <> cell.before then begin
-    st.undo <- cell.before :: st.undo;
-    save st
-  end;
-  let path = match cell.at with Into p | After p -> p | Before _ -> cell.origin in
-  st.cursor <- valid (root st) path
-
-(* Keys while editing, other than typing. Returns whether the key was used. *)
-let editing_key st cell key shift =
-  let at_start = cell.anchor = 0 && cell.caret = 0 in
-  let at_end = cell.anchor = cell.caret && cell.caret = String.length cell.text in
-  let finished () =
-    commit st cell ~all:true || (st.message <- "this doesn't fit here"; false)
-  in
-  match key with
-  | "Enter" ->
-    if finished () then begin
-      let before = cell.at in
-      to_hole st cell true;
-      if cell.at = before then leave st cell
-    end;
-    true
-  | "Tab" -> if finished () then to_hole st cell (not shift); true
-  | "ArrowRight" when at_end -> if finished () then to_hole st cell true; true
-  | "ArrowLeft" when at_start -> if finished () then to_hole st cell false; true
-  | "Backspace" when at_start -> melt st cell; true
-  | "Escape" -> leave st cell; true
-  | _ -> false
-
-(* Changes to the program in normal mode *)
-
-let change st root cursor =
-  st.undo <- st.doc :: st.undo;
-  set st root;
-  st.cursor <- valid root cursor;
-  st.message <- "";
-  save st
+(* Starts replacing the selected node, with its text all selected, so typing
+   replaces it. A hole's is empty. *)
+let start_replace st =
+  let path = into (root st) st.cursor in
+  let text = if hole (get untyped (root st) path) then "" else print_at (root st) path in
+  st.replacing <- Some {path; origin = st.cursor; text; anchor = 0; caret = String.length text};
+  st.message <- ""
 
 (* Choosing a literal's notation *)
 
@@ -1456,7 +959,7 @@ let insert_row st after =
       change st root row;
       Option.iter (fun h -> st.cursor <- h)
         (List.find_opt (is_prefix row) (holes (E st.doc)));
-      edit st
+      start_replace st
 
 (* Replaces the selected node with a hole, or removes it from its list if
    it's a row, a named item, or already a hole *)
@@ -1484,6 +987,43 @@ let delete st =
       | exception Invalid_argument _ -> st.message <- "can't delete this"
     end
   | _ -> st.message <- "can't delete this"
+
+(* Puts what's typed in place of the node being replaced, and selects the
+   first hole in it, if it has one. Nothing typed deletes the node. Returns
+   whether it fit. *)
+let finish st r =
+  st.replacing <- None;
+  st.cursor <- r.origin;
+  if String.trim r.text = "" then (delete st; true)
+  else
+    match attempt (fun () -> Some (fill (root st) r.path r.text)) with
+    | Some (Ok (root, paths)) ->
+      let hole = List.find_opt (fun h -> List.exists (fun p -> is_prefix p h) paths) (holes root) in
+      change st root (Option.value hole ~default:(List.hd paths));
+      true
+    | Some (Error message) -> st.replacing <- Some r; st.message <- message; false
+    | None -> st.replacing <- Some r; st.message <- "this doesn't fit here"; false
+
+(* Stops replacing, leaving the node as it was *)
+let cancel st r =
+  st.replacing <- None;
+  st.cursor <- r.origin;
+  st.message <- ""
+
+(* Stops replacing to go elsewhere. What's typed is put in place if it fits,
+   or else dropped. *)
+let leave st r =
+  if not (finish st r) then begin
+    st.replacing <- None;
+    st.message <- "what was typed didn't fit, so it was dropped"
+  end
+
+(* Keys while replacing, other than typing. Returns whether the key was used. *)
+let replacing_key st r key =
+  match key with
+  | "Enter" -> ignore (finish st r); true
+  | "Escape" -> cancel st r; true
+  | _ -> false
 
 (* Drawing *)
 
@@ -1523,7 +1063,7 @@ let closing_break node =
 let text s = (doc##createTextNode (Js.string s) :> Dom.node Js.t)
 
 (* Text as it's shown, with arrows drawn as arrows rather than as they're
-   typed. Text in the cell is as typed. *)
+   typed. Text being typed is as typed. *)
 let arrows s =
   let buf = Buffer.create (String.length s) in
   let n = String.length s in
@@ -1975,7 +1515,7 @@ let argument_input st key =
         if key = "Enter" || key = "Escape" then input##blur;
         Js._true);
     input##.onfocus := Dom_html.handler (fun _ ->
-        Option.iter (fun cell -> leave st cell; !redraw ()) st.editing;
+        Option.iter (fun r -> leave st r; !redraw ()) st.replacing;
         Js._true);
     input##.oninput := Dom_html.handler (fun _ ->
         fit ();
@@ -2011,13 +1551,6 @@ let slot st ev path =
   slot_elements := (path, (el, shown)) :: !slot_elements;
   (el :> Dom.node Js.t)
 
-(* Puts the cell in [parent], apart from the node it's before or after, as
-   what's typed there is read *)
-let append_cell st parent at =
-  (match at with After _ -> Dom.appendChild parent (text " ") | _ -> ());
-  Dom.appendChild parent st.area;
-  (match at with Before _ -> Dom.appendChild parent (text " ") | _ -> ())
-
 (* A problem's message, and whether it's only a warning *)
 type notice = {message : string; warning : bool}
 
@@ -2035,7 +1568,7 @@ let problem_block indent notice =
 let is_warning = function Type.No_notation _ | Type.Ambiguous_notation _ -> true | _ -> false
 
 (* The values, type errors, and warnings to show by path, and whether the
-   cell has been put in yet *)
+   text typed in place of a node has been put in yet *)
 type context = {
   evaluation : evaluation;
   problems : (path * string) list;
@@ -2047,8 +1580,8 @@ type context = {
    within it, for the line they're on. A block shows those on each of its own
    lines under it. *)
 let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
-  match st.editing with
-  | Some {at = Into p; _} when p = path ->
+  match st.replacing with
+  | Some r when r.path = path ->
     ctx.placed <- true;
     (st.area :> Dom.node Js.t)
   | _ ->
@@ -2056,7 +1589,7 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
     (* Inline, even for blocks, whose lines are divs within *)
     let el = Dom_html.createSpan doc in
     let classes = ["node"; "form-" ^ form typed node] in
-    let classes = if path = st.cursor && st.editing = None then "selected" :: classes else classes in
+    let classes = if path = st.cursor && st.replacing = None then "selected" :: classes else classes in
     let here = List.filter_map (fun (p, msg) -> if p = path then Some msg else None) in
     let problems = here ctx.problems and warnings = here ctx.warnings in
     let classes =
@@ -2066,16 +1599,16 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
     in
     el##.className := Js.string (String.concat " " classes);
     List.iter (fun message -> report {message; warning = false}) problems;
-    if path = st.cursor && st.editing = None then
+    if path = st.cursor && st.replacing = None then
       List.iter (fun message -> report {message; warning = true}) warnings;
     let select ev =
       Dom_html.stopPropagation ev;
-      Option.iter (leave st) st.editing;
+      Option.iter (leave st) st.replacing;
       st.cursor <- path;
       st.message <- ""
     in
     el##.onclick := Dom_html.handler (fun ev -> select ev; !redraw (); Js._false);
-    el##.ondblclick := Dom_html.handler (fun ev -> select ev; edit st; !redraw (); Js._false);
+    el##.ondblclick := Dom_html.handler (fun ev -> select ev; start_replace st; !redraw (); Js._false);
     let line = ref (el :> Dom.node Js.t) and indented = ref false in
     let pending = ref [] in
     let flush () =
@@ -2104,13 +1637,6 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
         Dom.appendChild !line (code (String.trim gap ^ " "))
       | None -> if gap <> "" then Dom.appendChild !line (code gap)
     in
-    let cell at =
-      match st.editing with
-      | Some cell when cell.at = at ->
-        ctx.placed <- true;
-        append_cell st !line at
-      | _ -> ()
-    in
     let breaks =
       List.mapi (fun i child -> if block then line_break node i child else None) (children typed node)
     in
@@ -2126,10 +1652,8 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
           let g = if i = 0 && bracketed && String.trim g <> "" then String.trim g ^ " " else g in
           put g (List.nth breaks i);
           let p = path @ [i] in
-          cell (Before p);
           if List.mem_assoc p ctx.evaluation.slots then Dom.appendChild !line (slot st ctx.evaluation p);
           Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) p child);
-          cell (After p);
           after_block := is_block child;
           i + 1)
         0 (match inferred st path node with
@@ -2139,7 +1663,7 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
     if bracketed then put (String.trim g) (closing_break node) else put g None;
     (* An inferred notation is shown only while it's selected, and apart from
        what's written *)
-    if path = st.cursor && st.editing = None then
+    if path = st.cursor && st.replacing = None then
       Option.iter (fun (name, fields) ->
           let span = Dom_html.createSpan doc in
           span##.className := Js.string "inferred";
@@ -2149,8 +1673,9 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
     flush ();
     (el :> Dom.node Js.t)
 
-(* The cell's text and selection, as the browser has them *)
-let read_cell st cell =
+(* The text typed in place of the node being replaced, and its selection,
+   as the browser has them *)
+let read_text st (r : replacing) =
   let text = Js.Opt.case st.area##.textContent (fun () -> "") Js.to_string in
   let length = String.length text in
   let offset node offset =
@@ -2163,20 +1688,20 @@ let read_cell st cell =
   let selection = Dom_html.window##getSelection in
   begin match offset selection##.anchorNode selection##.anchorOffset,
               offset selection##.focusNode selection##.focusOffset with
-    | anchor, caret -> cell.anchor <- anchor; cell.caret <- caret
-    | exception _ -> cell.anchor <- length; cell.caret <- length
+    | anchor, caret -> r.anchor <- anchor; r.caret <- caret
+    | exception _ -> r.anchor <- length; r.caret <- length
   end;
-  cell.text <- text
+  r.text <- text
 
-(* Puts the cell's text and selection in the browser, and focuses it *)
-let show_cell st cell =
+(* Puts the text and selection in the browser, and focuses it *)
+let show_text st (r : replacing) =
   let current = Js.Opt.case st.area##.textContent (fun () -> "") Js.to_string in
-  if current <> cell.text then st.area##.textContent := Js.some (Js.string cell.text);
+  if current <> r.text then st.area##.textContent := Js.some (Js.string r.text);
   st.area##focus;
   let range = doc##createRange in
-  let length = String.length cell.text in
+  let length = String.length r.text in
   let clamp n = max 0 (min length n) in
-  let start = clamp (min cell.anchor cell.caret) and stop = clamp (max cell.anchor cell.caret) in
+  let start = clamp (min r.anchor r.caret) and stop = clamp (max r.anchor r.caret) in
   begin match Js.Opt.to_option st.area##.firstChild with
     | Some child -> range##setStart child start; range##setEnd child stop
     | None ->
@@ -2248,7 +1773,7 @@ let analyse st =
 (* The menu of notations, under the literal it's for *)
 let draw_menu st (editor : Dom_html.element Js.t) =
   match st.menu with
-  | Some m when m.where = st.cursor && st.editing = None && literal_at st m.where <> None ->
+  | Some m when m.where = st.cursor && st.replacing = None && literal_at st m.where <> None ->
     Js.Opt.iter (editor##querySelector (Js.string ".node.selected")) (fun node ->
         let box = node##getBoundingClientRect and outer = editor##getBoundingClientRect in
         let el = Dom_html.createDiv doc in
@@ -2291,19 +1816,10 @@ let draw st =
   editor##.innerHTML := Js.string "";
   slot_elements := [];
   let ctx = {evaluation; problems = problems @ values.problems; warnings; placed = false} in
-  let cell at =
-    match st.editing with
-    | Some cell when cell.at = at ->
-      ctx.placed <- true;
-      append_cell st editor at
-    | _ -> ()
-  in
   if List.mem_assoc [] evaluation.slots then Dom.appendChild editor (slot st evaluation []);
-  cell (Before []);
   let pending = ref [] in
   Dom.appendChild editor (render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root);
-  cell (After []);
-  if st.editing <> None && not ctx.placed then Dom.appendChild editor st.area;
+  if st.replacing <> None && not ctx.placed then Dom.appendChild editor st.area;
   List.iter (fun notice -> Dom.appendChild editor (problem_block false notice)) (List.rev !pending);
   (* What a call returns is shown in its slot if its body's last expression
      is on the same line *)
@@ -2335,7 +1851,7 @@ let draw st =
   (* Why the prelude didn't load, and what's happened in the editor *)
   set "output" (String.concat "\n" (List.filter (( <> ) "") [prelude_error; st.message]));
   set "source" (print untyped (E st.doc));
-  Option.iter (show_cell st) st.editing;
+  Option.iter (show_text st) st.replacing;
   draw_menu st editor;
   Option.iter (fun (input, start, stop) ->
       input##focus;
@@ -2358,9 +1874,7 @@ let normal_key st key =
     if last >= 0 then st.cursor <- List.filteri (fun i _ -> i < last) st.cursor;
     true
   | "ArrowDown" | "j" -> move st (st.cursor @ [0]); true
-  | "Enter" | "i" -> edit st; true
-  | "I" -> insert st ~before:true; true
-  | "A" -> insert st ~before:false; true
+  | "Enter" | "r" -> start_replace st; true
   | "d" | "Delete" | "Backspace" -> delete st; true
   | "K" -> move_row st true; true
   | "J" -> move_row st false; true
@@ -2388,29 +1902,15 @@ let () =
   area##.className := Js.string "cell";
   area##setAttribute (Js.string "contenteditable") (Js.string "plaintext-only");
   area##setAttribute (Js.string "spellcheck") (Js.string "false");
-  let st = {doc = program; cursor = []; editing = None; message = ""; undo = []; area; menu = None} in
+  let st = {doc = program; cursor = []; replacing = None; message = ""; undo = []; area; menu = None} in
   redraw := (fun () -> draw st);
   arguments_changed := (fun () -> analysis := None; draw st);
   let composing ev = Js.to_bool (Js.Unsafe.coerce ev)##.isComposing in
-  (* Typing finishes tokens, but deleting doesn't, so they can be changed *)
-  let changed ~typed =
-    Option.iter (fun cell ->
-        read_cell st cell;
-        ignore (if typed then commit st cell ~all:false else settle st cell);
-        st.message <- "";
-        draw st)
-      st.editing
-  in
+  (* What's typed is kept as it changes, so redrawing doesn't lose it *)
   let listen event f =
     ignore (Dom_html.addEventListener area (Dom_html.Event.make event) (Dom_html.handler f) Js._false)
   in
-  listen "input" (fun ev ->
-      if not (composing ev) then begin
-        let kind = Js.Optdef.case (Js.Unsafe.coerce ev)##.inputType (fun () -> "") Js.to_string in
-        changed ~typed:(String.starts_with ~prefix:"insert" kind)
-      end;
-      Js._true);
-  listen "compositionend" (fun _ -> changed ~typed:true; Js._true);
+  listen "input" (fun _ -> Option.iter (read_text st) st.replacing; Js._true);
   (* Values or types beside the program. A button clicked isn't kept
      focused, so keys go on to the editor. *)
   let buttons = doc##querySelectorAll (Js.string "#beside button") in
@@ -2437,11 +1937,11 @@ let () =
       let key = Js.Optdef.case ev##.key (fun () -> "") Js.to_string in
       let modified = Js.to_bool ev##.ctrlKey || Js.to_bool ev##.metaKey || Js.to_bool ev##.altKey in
       let handled =
-        match st.editing with
-        | Some cell ->
+        match st.replacing with
+        | Some r ->
           not (composing ev) && begin
-            read_cell st cell;
-            editing_key st cell key (Js.to_bool ev##.shiftKey)
+            read_text st r;
+            replacing_key st r key
           end
         | None when modified -> false
         | None ->
