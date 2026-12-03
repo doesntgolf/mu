@@ -54,6 +54,8 @@
     .node.selected, .node.selected .line { background: var(--select); }
     /* Where rows are inserted, before and after the selected one */
     .row-mark { position: absolute; background: var(--mark); border-radius: 1px; pointer-events: none; }
+    /* A comment, on a line before what it's on */
+    .comment { color: var(--dim); font-style: italic; }
     .error { text-decoration: underline wavy var(--error); text-underline-offset: 3px; }
     /* Told only while selected */
     .node.warning { text-decoration: underline wavy var(--warning); text-underline-offset: 3px; }
@@ -97,7 +99,7 @@
     <pre id="output"></pre>
     <p class="help">
       ←↓↑→ or hjkl: previous sibling, first child, parent, next sibling &middot;
-      Enter or r: replace &middot;
+      Enter or r: replace &middot; c: comment, where Shift+Enter starts a new line, and nothing removes it &middot;
       d: replace with a hole, or delete the selected rows or a hole in a list &middot;
       Alt+h/Alt+l: extend the selection to the previous/next row &middot;
       H/L or Shift+←/→: move the selected rows to the previous/next position &middot;

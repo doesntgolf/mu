@@ -42,11 +42,20 @@ type ('e, 'p) node =
   | Declaration of string * Annot.t option (* an abstract type's name, or an alias's `t = ty` *)
   | Acc of 'p * 'e (* a recur's accumulator, `p = init` *)
 
-(* How to see the shapes of a tree's nodes, checked or not *)
-type ('e, 'p) shapes = {of_expr : 'e -> ('e, 'p) Expr.t; of_pat : 'p -> 'p Pat.t}
+(* How to see the shapes of a tree's nodes, checked or not, and the
+   comments on its expressions *)
+type ('e, 'p) shapes = {of_expr : 'e -> ('e, 'p) Expr.t; of_pat : 'p -> 'p Pat.t; comment_of : 'e -> string option}
 
-let untyped = {of_expr = (fun (e : _ Expr.untyped) -> e.expr); of_pat = (fun (p : _ Pat.untyped) -> p.pat)}
-let typed = {of_expr = (fun (e : _ Type.expr) -> e.expr); of_pat = (fun (p : _ Type.pat) -> p.pat)}
+let untyped = {
+  of_expr = (fun (e : _ Expr.untyped) -> e.expr);
+  of_pat = (fun (p : _ Pat.untyped) -> p.pat);
+  comment_of = (fun (e : _ Expr.untyped) -> e.comment);
+}
+let typed = {
+  of_expr = (fun (e : _ Type.expr) -> e.expr);
+  of_pat = (fun (p : _ Type.pat) -> p.pat);
+  comment_of = (fun (e : _ Type.expr) -> e.comment);
+}
 
 (* The program, which has no locations *)
 type expr = unit Expr.untyped
@@ -59,10 +68,10 @@ type checked = (path Type.expr, path Type.pat) node
 (* What's read from text, located in it *)
 type fragment = (Parsing.span Expr.untyped, Parsing.span Pat.untyped) node
 
-let hole_expr : expr = {expr = Hole; loc = ()}
+let hole_expr : expr = {expr = Hole; loc = (); comment = None}
 let wildcard : pat = {pat = Wildcard; loc = ()}
 
-let rec strip (e : _ Expr.untyped) : expr = {expr = Expr.map strip strip_pat e.expr; loc = ()}
+let rec strip (e : _ Expr.untyped) : expr = {expr = Expr.map strip strip_pat e.expr; loc = (); comment = e.comment}
 and strip_pat (p : _ Pat.untyped) : pat = {pat = Pat.map strip_pat p.pat; loc = ()}
 
 let rec strip_node : fragment -> tree = function
@@ -147,10 +156,11 @@ and annotation_items ({fields; rest} : Annot.row) =
 and annotation_row row = String.concat ", " (annotation_items row)
 
 (* A node's concrete syntax: its text, and the nodes within it. A function
-   can be [sugared], written `(x) = e`. *)
+   can be [sugared], written `(x) = e`. An expression's comment is a line
+   before it for each of its lines, unless [comments] is false. *)
 type ('e, 'p) part = Text of string | Part of ('e, 'p) node
 
-let parts ?(sugared = false) s node =
+let parts ?(sugared = false) ?(comments = true) s node =
   let sep_by sep groups =
     List.concat (List.mapi (fun i group -> if i = 0 then group else Text sep :: group) groups)
   in
@@ -178,6 +188,8 @@ let parts ?(sugared = false) s node =
     | _ -> false
   in
   let prefixed x = match s.of_expr x with The _ | Roll _ | Pure _ -> true | _ -> false in
+  (* A comment before what a postfix follows would be on the postfix *)
+  let commented x = comments && s.comment_of x <> None in
   let rec has_match x =
     match s.of_expr x with
     | Match _ -> true
@@ -193,7 +205,12 @@ let parts ?(sugared = false) s node =
   in
   match node with
   | E x ->
-    begin match s.of_expr x with
+    let comment =
+      match s.comment_of x with
+      | Some c when comments -> List.map (fun line -> Text ("; " ^ line ^ "\n")) (String.split_on_char '\n' c)
+      | _ -> []
+    in
+    comment @ begin match s.of_expr x with
       | Var name -> [Text name]
       | Hole -> [Text "_"]
       | Literal n -> [Text (write_literal n)]
@@ -202,17 +219,17 @@ let parts ?(sugared = false) s node =
         let entries = List.map (fun (name, x) -> [Part (Entry (name, E x))]) (named fields) in
         let rest = match rest with Some r -> [[Part (Rest (Some (E r)))]] | None -> [] in
         Text "{" :: sep_by ", " (entries @ rest) @ [Text "}"]
-      | Field (l, name) -> parens (open_ended l || prefixed l) (E l) @ [Text ("." ^ name)]
+      | Field (l, name) -> parens (open_ended l || prefixed l || commented l) (E l) @ [Text ("." ^ name)]
       | Variant (tag, []) -> [Text ("#" ^ tag)]
       | Variant (tag, fields) -> Text ("#" ^ tag ^ "(") :: sep_by ", " (items e fields) @ [Text ")"]
       | Match (l, clauses) ->
-        parens (open_ended l) (E l)
+        parens (open_ended l || commented l) (E l)
         @ Text " [" :: sep_by ", " (List.map (fun (q, b) -> [Part (Clause (q, b))]) clauses) @ [Text "]"]
       | Function _ when sugared -> function_parts "=" x
       | Function _ -> Text "fun" :: function_parts "->" x
       | Apply {f; args; deps} ->
         let bare = match s.of_expr f with Variant (_, []) -> true | _ -> false in
-        parens (open_ended f || prefixed f || bare) (E f)
+        parens (open_ended f || prefixed f || bare || commented f) (E f)
         @ Text "(" :: sep_by ", " (items e args @ using e deps) @ [Text ")"]
       | Let {pat; defn; body} -> [Text "let "; Part (Binding (pat, defn)); Text " in "; Part (E body)]
       | Roll r -> Text "&" :: parens (has_match r) (E r)
@@ -323,14 +340,14 @@ let valid root path =
   go root [] path
 
 (* Text, and where each node within it is, by path *)
-let print_spans ?sugared s node =
+let print_spans ?sugared ?comments s node =
   let buf = Buffer.create 64 and spans = ref [] in
   let rec go ?sugared path node =
     let start = Buffer.length buf in
     ignore (List.fold_left (fun i -> function
         | Text t -> Buffer.add_string buf t; i
         | Part child -> go ~sugared:(shows_sugar s node i) (path @ [i]) child; i + 1)
-        0 (parts ?sugared s node));
+        0 (parts ?sugared ?comments s node));
     spans := (path, (start, Buffer.length buf)) :: !spans
   in
   go ?sugared [] node;
@@ -345,9 +362,8 @@ let sugared root path =
   | Some (parent, i) -> shows_sugar untyped (get untyped root parent) i
   | None -> false
 
-let parts_at root path = parts ~sugared:(sugared root path) untyped (get untyped root path)
-let print_spans_at root path = print_spans ~sugared:(sugared root path) untyped (get untyped root path)
-let print_at root path = fst (print_spans_at root path)
+let print_spans_at ?comments root path = print_spans ~sugared:(sugared root path) ?comments untyped (get untyped root path)
+let print_at ?comments root path = fst (print_spans_at ?comments root path)
 
 (* A node with new children, which must be the kinds of node it can hold, and
 the location [loc], if it has one *)
@@ -412,7 +428,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
       | Hole, [] -> Hole
       | _ -> bad ()
     in
-    E {expr = shape; loc}
+    E {expr = shape; loc; comment = x.comment}
   | P x, cs ->
     let shape : l Pat.untyped Pat.t =
       match x.pat, cs with
@@ -624,10 +640,12 @@ let replace root path list items =
 
 (* Replacing *)
 
-(* A node being replaced, with the text typed in place of it *)
+(* A node being replaced, with the text typed in place of it, or the comment
+   on an expression being written *)
 type replacing = {
   path : path; (* where the text goes *)
   origin : path; (* the node replacing began at *)
+  comment : bool; (* whether it's a comment *)
   mutable text : string;
   mutable anchor : int; (* the selection in the text, from anchor to caret *)
   mutable caret : int;
@@ -742,6 +760,21 @@ let rec mentions name (node : tree) =
   | E {expr = Var v; _} | P {pat = Var v; _} when v = name -> true
   | _ -> List.exists (mentions name) (children untyped node)
 
+(* The comment on an expression, or on an entry's or item's value *)
+let rec comment_on : tree -> string option = function
+  | E e -> e.comment
+  | Entry (_, x) | Item (_, x) -> comment_on x
+  | _ -> None
+
+let rec set_comment comment : tree -> tree = function
+  | E e -> E {e with comment}
+  | Entry (name, x) -> Entry (name, set_comment comment x)
+  | Item (name, x) -> Item (name, set_comment comment x)
+  | node -> node
+
+(* [node], with [comment] on it if it has none of its own *)
+let keep_comment comment node = if comment_on node = None then set_comment comment node else node
+
 (* The program with [text] in place of a chain's line at a path, if it reads
    as lines like it, which go before what followed it. Returns the paths of
    the lines too. *)
@@ -761,23 +794,28 @@ let fill_lines root path text =
   let read = try Some (strip_node (parse_expr (text ^ " in _"))) with Parsing.Syntax_error _ -> None in
   match Option.bind read lines with
   | Some (chain, count) when count > 0 ->
+    (* The comment on the line stays on the first in its place *)
+    let chain = keep_comment (comment_on (get untyped root parent)) chain in
     Ok (update root parent (fun _ -> chain), List.init count (fun k -> parent @ List.init k (fun _ -> 1) @ [0]))
   | _ -> Error "this doesn't fit here"
 
 (* The program with [text] in place of the node at a path, if it reads as
    one there, or in a list, as items of it. Each `?` stands for the node, or
-   an entry's value. Returns the paths of what's put there too. *)
+   an entry's value. Its comment stays in its place, on the first item.
+   Returns the paths of what's put there too. *)
 let fill root path text =
   match get untyped root path with
   | Binding _ | Bound _ | Declaration _ -> fill_lines root path text
   | node ->
     let name = unused text in
     let old = match node with Entry (_, value) | Item (_, value) -> value | node -> node in
+    let comment = comment_on node and old = set_comment None old in
     let frame, list = slot root path in
     let read = try frame.items (frame.parse (frame.prefix ^ splice text name ^ frame.suffix)) with Parsing.Syntax_error _ -> None in
     match read with
     | Some (_, items) when items <> [] && (list <> None || List.length items = 1) ->
       let items = List.map (fun item -> substitute name old (strip_node item)) items in
+      let items = match items with first :: rest -> keep_comment comment first :: rest | [] -> [] in
       if List.exists (mentions name) items then Error "`?` can't stand for this there"
       else
         let paths =
@@ -826,11 +864,31 @@ let start_replace st =
       | Binding _ | Bound _ | Declaration _ ->
         (* A chain's line, as it's written, from its keyword *)
         let parent, _ = Option.get (split path) in
-        let text, spans = print_spans_at (root st) parent in
+        let text, spans = print_spans_at ~comments:false (root st) parent in
         String.sub text 0 (snd (List.assoc [0] spans))
-      | node -> if hole node then "" else print_at (root st) path
+      | node -> if hole node then "" else print_at ~comments:false (root st) path
     in
-    st.replacing <- Some {path; origin = st.cursor; text; anchor = 0; caret = String.length text};
+    st.replacing <- Some {path; origin = st.cursor; comment = false; text; anchor = 0; caret = String.length text};
+    st.message <- ""
+
+(* The expression the comment on the node at a path is on: an expression's
+   own, an entry's, item's or clause's value, or a chain's line's construct *)
+let comment_target root path =
+  match get untyped root path with
+  | E _ -> Some path
+  | Entry (_, E _) | Item (_, E _) -> Some (path @ [0])
+  | Clause _ | Acc _ -> Some (path @ [1])
+  | Binding _ | Bound _ | Declaration _ -> Option.map fst (split path)
+  | _ -> None
+
+(* Starts writing the comment on the selected node *)
+let start_comment st =
+  match st.extended, comment_target (root st) st.cursor with
+  | Some (path, n), _ when path = st.cursor && n <> 0 -> st.message <- "only one row can be commented at a time"
+  | _, None -> st.message <- "only expressions have comments"
+  | _, Some path ->
+    let text = Option.value (comment_on (get untyped (root st) path)) ~default:"" in
+    st.replacing <- Some {path; origin = st.cursor; comment = true; text; anchor = 0; caret = String.length text};
     st.message <- ""
 
 (* Choosing a literal's notation *)
@@ -1076,7 +1134,7 @@ let insert_row st after =
     else
       let root = root st in
       let parent, i = Option.get (split path) in
-      let fresh body = E {Expr.expr = Let {pat = wildcard; defn = hole_expr; body = expr_of body}; loc = ()} in
+      let fresh body = E {Expr.expr = Let {pat = wildcard; defn = hole_expr; body = expr_of body}; loc = (); comment = None} in
       let inserted =
         attempt (fun () ->
             match get untyped root path with
@@ -1137,7 +1195,12 @@ let delete st =
 let finish st r =
   st.replacing <- None;
   st.cursor <- r.origin;
-  if String.trim r.text = "" then (delete st; true)
+  if r.comment then begin
+    let comment = if String.trim r.text = "" then None else Some r.text in
+    change st (update (root st) r.path (set_comment comment)) r.origin;
+    true
+  end
+  else if String.trim r.text = "" then (delete st; true)
   else
     match attempt (fun () -> Some (fill (root st) r.path r.text)) with
     | Some (Ok (root, paths)) ->
@@ -1161,20 +1224,25 @@ let leave st r =
     st.message <- "what was typed didn't fit, so it was dropped"
   end
 
-(* Keys while replacing, other than typing. Returns whether the key was used. *)
-let replacing_key st r key =
+(* Keys while replacing, other than typing. Returns whether the key was used.
+   A comment can have several lines: Shift+Enter is left to the browser,
+   which starts one. *)
+let replacing_key st r key ~shift =
   match key with
+  | "Enter" when shift && r.comment -> false
   | "Enter" -> ignore (finish st r); true
   | "Escape" -> cancel st r; true
   | _ -> false
 
 (* Drawing *)
 
-(* Layout. Blocks span several lines; everything else is inline. *)
+(* Layout. Blocks span several lines, as do expressions with comments, which
+   are a line before them; everything else is inline. *)
 let rec is_block node =
-  match form typed node with
-  | "let" | "bind" | "abstract" | "alias" | "recur" -> true
-  | "match" -> List.length (children typed node) > 2 || List.exists is_block (children typed node)
+  match node, form typed node with
+  | E (e : _ Type.expr), _ when e.comment <> None -> true
+  | _, ("let" | "bind" | "abstract" | "alias" | "recur") -> true
+  | _, "match" -> List.length (children typed node) > 2 || List.exists is_block (children typed node)
   | _ -> List.exists is_block (children typed node)
 
 (* Where a block's lines break. Keywords like `in` and `->` end a line, and
@@ -1196,6 +1264,15 @@ let line_break node i child =
   | "apply" -> when_ (i > 1) (Starts_line false)
   (* Other blocks can start on the same line, and break within *)
   | _ -> when_ (last && List.mem (form typed child) ["let"; "bind"; "abstract"; "alias"]) (Ends_line true)
+
+(* Whether a node is drawn ending with a line of its own, so what's after it
+   starts a line: a block whose lines break, or that ends with one that does.
+   An expression with a comment may not. *)
+let rec ends_block node =
+  let cs = children typed node in
+  is_block node
+  && (List.exists Option.is_some (List.mapi (line_break node) cs)
+      || match List.rev cs with last :: _ -> ends_block last | [] -> false)
 
 let closing_break node =
   match form typed node with
@@ -1525,7 +1602,7 @@ let evaluation doc (program : path Type.expr) errors =
         | Ok args, E {expr = Function {params; deps; body}; _} ->
           let body_path = value_path @ [body_index params deps] in
           let probe : expr =
-            {expr = Let {pat = {pat = Record {fields = params; rest = false}; loc = ()}; defn = args; body}; loc = ()}
+            {expr = Let {pat = {pat = Record {fields = params; rest = false}; loc = ()}; defn = args; body}; loc = (); comment = None}
           in
           let real p = if within (whole @ [1]) p then moved (whole @ [1]) body_path p else sc.real p in
           Runtime.after (made sc whole probe real) (fun (sc, node, problem) ->
@@ -1537,7 +1614,9 @@ let evaluation doc (program : path Type.expr) errors =
                     | None -> Done ())
               | _ -> invalid_arg "call")
         | Ok args, E f ->
-          let applied : expr = {expr = Apply {f; args = (match args.expr with Record r -> r.fields | _ -> []); deps = None}; loc = ()} in
+          let applied : expr =
+            {expr = Apply {f; args = (match args.expr with Record r -> r.fields | _ -> []); deps = None}; loc = (); comment = None}
+          in
           let real p = if within (whole @ [0]) p then moved (whole @ [0]) value_path p else sc.real p in
           Runtime.after (made sc whole applied real) (fun (sc, node, problem) ->
               Runtime.after (Runtime.eval ~cache:sc.cache ~literals:sc.literals env node) (fun returned ->
@@ -1719,9 +1798,30 @@ type context = {
 (* Draws a node, giving [report] its errors and those of the inline nodes
    within it, for the line they're on. A block shows those on each of its own
    lines under it. *)
-let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) path (node : checked) : Dom.node Js.t =
+(* The comment on the expression at [path], on a line of its own before it,
+   or in its place, the text typed for it while it's being written *)
+let comment_part st ctx path (node : checked) =
+  let writing = match st.replacing with Some r -> r.comment && r.path = path | None -> false in
+  match node with
+  | E e when writing || e.comment <> None ->
+    let el = Dom_html.createDiv doc in
+    el##.className := Js.string "comment";
+    if writing then begin
+      ctx.placed <- true;
+      Dom.appendChild el (text "; ");
+      Dom.appendChild el st.area
+    end
+    else begin
+      let lines = String.split_on_char '\n' (Option.value e.comment ~default:"") in
+      Dom.appendChild el (text (String.concat "\n" (List.map (( ^ ) "; ") lines)))
+    end;
+    Some (el :> Dom.node Js.t)
+  | _ -> None
+
+let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment_drawn = false) path
+    (node : checked) : Dom.node Js.t =
   match st.replacing with
-  | Some r when r.path = path ->
+  | Some r when r.path = path && not r.comment ->
     ctx.placed <- true;
     (st.area :> Dom.node Js.t)
   | _ ->
@@ -1776,15 +1876,20 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) path (nod
     (* The text before a break, which is put on one side of it. After a block,
        it's on a line of its own. *)
     let after_block = ref false in
-    let put gap = function
+    (* [lead], like a comment, goes at the start of what's after the text *)
+    let put ?lead gap break =
+      let lead () = Option.iter (Dom.appendChild !line) lead in
+      match break with
       | Some (Ends_line indent) ->
         let gap = if !after_block then String.trim gap else trim_end gap in
         if gap <> "" then Dom.appendChild !line (code gap);
-        new_line indent
+        new_line indent;
+        lead ()
       | Some (Starts_line indent) ->
         new_line indent;
+        lead ();
         Dom.appendChild !line (code (String.trim gap ^ " "))
-      | None -> if gap <> "" then Dom.appendChild !line (code gap)
+      | None -> if gap <> "" then Dom.appendChild !line (code gap); lead ()
     in
     let breaks =
       List.mapi (fun i child -> if block then line_break node i child else None) (children typed node)
@@ -1799,17 +1904,26 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) path (nod
           let g = take () in
           (* Space after an opening bracket, to line up with the separators *)
           let g = if i = 0 && bracketed && String.trim g <> "" then String.trim g ^ " " else g in
-          put g (List.nth breaks i);
           let p = path @ [i] in
-          if List.mem_assoc p ctx.evaluation.slots then Dom.appendChild !line (slot st ctx.evaluation p);
+          (* A comment goes before the separator of a line it starts, and
+             before the value shown beside the line it's on. An entry's or
+             item's value's comment goes before it, and the name with it. *)
+          let lead, comment_drawn =
+            match child with
+            | Entry (_, x) | Item (_, x) -> comment_part st ctx (p @ [0]) x, true
+            | _ when comment_drawn && i = 0 -> None, false
+            | _ -> comment_part st ctx p child, false
+          in
+          put ?lead g (List.nth breaks i);
           let down = match child with Binding _ | Bound _ | Declaration _ -> true | Acc _ -> false | _ -> block in
           let last = i = 1 && chained typed node && not (chained typed child) in
-          Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) ~down ~last p child);
-          after_block := is_block child;
+          if List.mem_assoc p ctx.evaluation.slots then Dom.appendChild !line (slot st ctx.evaluation p);
+          Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) ~down ~last ~comment_drawn p child);
+          after_block := ends_block child;
           i + 1)
         0 (match inferred st path node with
             | Some _ -> List.map (fun n -> Text (write_literal n)) (Option.to_list (literal_at st path))
-            | None -> parts ?sugared typed node));
+            | None -> parts ?sugared ~comments:false typed node));
     let g = take () in
     if bracketed then put (String.trim g) (closing_break node) else put g None;
     (* An inferred notation is shown only while it's selected, and apart from
@@ -1948,17 +2062,37 @@ let draw_menu st (editor : Dom_html.element Js.t) =
 
 (* Lines where `o` and `O` insert rows, before and after the selected rows:
    on either side of them if rows go across, or above and below them if they
-   go down. Nothing goes after a chain's last expression. *)
+   go down. Nothing goes after a chain's last expression. A chain's row
+   starts at the comment on its line, which goes with it. *)
 let draw_row_marks (editor : Dom_html.element Js.t) =
   let rows = editor##querySelectorAll (Js.string ".node.selected.row-down, .node.selected.row-across") in
   if rows##.length > 0 then begin
     let outer = editor##getBoundingClientRect in
     let row k = Js.Opt.get (rows##item k) (fun () -> raise Not_found) in
+    let has (el : Dom_html.element Js.t) name = Js.to_bool (el##.classList##contains (Js.string name)) in
+    (* The comment before a chain's line, or its last expression, past the
+       value shown beside it *)
+    let comment (el : Dom_html.element Js.t) =
+      let line : Dom_html.element Js.t option =
+        if has el "row-last" then Some el
+        else if has el "form-binding" || has el "form-bound" || has el "form-declaration" then
+          Js.Opt.to_option (Js.Unsafe.meth_call el "closest" [|Js.Unsafe.inject (Js.string ".form-let, .form-bind, .form-abstract, .form-alias")|])
+        else None
+      in
+      let rec before (el : Dom_html.element Js.t) =
+        match Js.Opt.to_option (Js.Unsafe.get el "previousElementSibling" : Dom_html.element Js.t Js.opt) with
+        | Some prev when has prev "value" -> before prev
+        | Some prev when has prev "comment" -> Some prev
+        | _ -> None
+      in
+      Option.bind line before
+    in
     let boxes =
       List.init rows##.length (fun k ->
           let box = (row k)##getBoundingClientRect in
+          let top = match comment (row k) with Some c -> (c##getBoundingClientRect)##.top | None -> box##.top in
           Js.to_float box##.left -. Js.to_float outer##.left, Js.to_float box##.right -. Js.to_float outer##.left,
-          Js.to_float box##.top -. Js.to_float outer##.top, Js.to_float box##.bottom -. Js.to_float outer##.top)
+          Js.to_float top -. Js.to_float outer##.top, Js.to_float box##.bottom -. Js.to_float outer##.top)
     in
     let fold f pick = List.fold_left (fun acc box -> f acc (pick box)) (pick (List.hd boxes)) boxes in
     let left = fold Float.min (fun (l, _, _, _) -> l) and right = fold Float.max (fun (_, r, _, _) -> r)
@@ -1973,10 +2107,9 @@ let draw_row_marks (editor : Dom_html.element Js.t) =
       el##.style##.height := px height;
       Dom.appendChild editor el
     in
-    let has k name = Js.to_bool ((row k)##.classList##contains (Js.string name)) in
-    if has 0 "row-down" then begin
+    if has (row 0) "row-down" then begin
       mark left (top -. 1.) (right -. left) 2.;
-      if not (has (rows##.length - 1) "row-last") then mark left (bottom -. 1.) (right -. left) 2.
+      if not (has (row (rows##.length - 1)) "row-last") then mark left (bottom -. 1.) (right -. left) 2.
     end
     else begin
       mark (left -. 2.) top 2. (bottom -. top);
@@ -2006,6 +2139,7 @@ let draw st =
   slot_elements := [];
   let selected = if st.replacing = None then selection st else [] in
   let ctx = {evaluation; problems = problems @ values.problems; warnings; selected; placed = false} in
+  Option.iter (Dom.appendChild editor) (comment_part st ctx [] root);
   if List.mem_assoc [] evaluation.slots then Dom.appendChild editor (slot st evaluation []);
   let pending = ref [] in
   Dom.appendChild editor (render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root);
@@ -2076,6 +2210,7 @@ let normal_key st key ~shift =
     true
   | "ArrowDown" | "j" -> move st (st.cursor @ [0]); true
   | "Enter" | "r" -> start_replace st; true
+  | "c" -> start_comment st; true
   | "d" | "Delete" | "Backspace" -> delete st; true
   | "H" -> move_rows st true; true
   | "L" -> move_rows st false; true
@@ -2143,7 +2278,7 @@ let () =
         | Some r ->
           not (composing ev) && begin
             read_text st r;
-            replacing_key st r key
+            replacing_key st r key ~shift:(Js.to_bool ev##.shiftKey)
           end
         (* Alt with h or l, wherever they are, whatever character it makes *)
         | None when Js.to_bool ev##.altKey && not (Js.to_bool ev##.ctrlKey || Js.to_bool ev##.metaKey) ->

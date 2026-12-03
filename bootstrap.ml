@@ -194,8 +194,9 @@ module Expr = struct
     | Literal of literal
     | Hole (* `_` *)
 
-  (* Expressions as read, at a location ['loc] of the front end's choosing *)
-  type 'loc untyped = {expr : ('loc untyped, 'loc Pat.untyped) t; loc : 'loc}
+  (* Expressions as read, at a location ['loc] of the front end's choosing,
+     each with the comment on it, if any *)
+  type 'loc untyped = {expr : ('loc untyped, 'loc Pat.untyped) t; loc : 'loc; comment : string option}
 
   (* The shape with [e] applied to each subexpression and [p] to each
      pattern *)
@@ -1007,7 +1008,8 @@ module Type = struct
   type 'loc expr = {
     expr : ('loc expr, 'loc pat) Expr.t;
     ty : t;
-    loc : 'loc
+    loc : 'loc;
+    comment : string option;
   }
 
   and 'loc pat = {
@@ -1503,7 +1505,7 @@ module Type = struct
       node (Or (q, r)) expected (first problem (fun () -> List.nth_opt bound 0))
 
   let rec check scope expected (e : _ Expr.untyped) : _ expr =
-    let node expr ty problem = mark scope {expr; ty; loc = e.loc} problem in
+    let node expr ty problem = mark scope {expr; ty; loc = e.loc; comment = e.comment} problem in
     match e.expr with
     | Var name ->
       begin match List.assoc_opt name scope.vars with
@@ -1904,6 +1906,7 @@ module Parsing = struct
     | TypeVar of string
     | Dep of string
     | Literal of written
+    | Comment (* `;` to the end of the line, which goes right before an expression *)
     | EOF
 
   let string_of_token = function
@@ -1942,6 +1945,7 @@ module Parsing = struct
     | TypeVar sym -> "'" ^ sym
     | Dep sym -> "@" ^ sym
     | Literal written -> write_literal {written; notation = None}
+    | Comment -> "a comment"
     | EOF -> "end of input"
 
   let line_and_col_of_pos input target =
@@ -1970,11 +1974,6 @@ module Parsing = struct
     | ' ' | '\b' | '\012'
     | '\t' | '\011'
     | '\n' | '\r' -> skip input (pos+1)
-    | ';' ->
-      begin match String.index_from_opt input pos '\n' with
-        | Some pos -> skip input pos
-        | None -> String.length input
-      end
     | _ -> pos
     | exception (Invalid_argument _) -> pos
 
@@ -2130,6 +2129,7 @@ module Parsing = struct
     | ']' -> RightSquare, pos+1
 
     | '\000' when pos >= String.length input -> EOF, pos
+    | ';' -> Comment, Option.value (String.index_from_opt input pos '\n') ~default:(String.length input)
     | c -> fail pos (Printf.sprintf "unexpected character '%c'" c)
 
   (* The grammar, reading [input]: an expression, a pattern, and a type, each
@@ -2139,8 +2139,9 @@ module Parsing = struct
     let fail ?expected pos = fail ?expected (skip input pos) in
 
     let unexpected ?expected pos =
-      let token, _ = tokenize pos in
-      fail ?expected pos (Printf.sprintf "unexpected %s" (string_of_token token))
+      match tokenize pos with
+      | Comment, _ -> fail ?expected pos "a comment goes right before an expression"
+      | token, _ -> fail ?expected pos (Printf.sprintf "unexpected %s" (string_of_token token))
     in
 
     let expect token pos =
@@ -2149,7 +2150,30 @@ module Parsing = struct
       | _ -> unexpected ~expected:(string_of_token token) pos
     in
 
-    let enode expr start stop = {Expr.expr; loc = (start, stop)}, stop in
+    let enode expr start stop = {Expr.expr; loc = (start, stop); comment = None}, stop in
+
+    (* The comment of the lines starting with `;` from [pos], each after
+       the `;` and a space, and where they end *)
+    let comment pos =
+      let rec lines pos found =
+        let pos = skip input pos in
+        if pos < String.length input && input.[pos] = ';' then
+          let stop = Option.value (String.index_from_opt input pos '\n') ~default:(String.length input) in
+          let line = String.sub input (pos + 1) (stop - pos - 1) in
+          let line = if String.starts_with ~prefix:" " line then String.sub line 1 (String.length line - 1) else line in
+          lines stop (line :: found)
+        else (if found = [] then None else Some (String.concat "\n" (List.rev found))), pos
+      in
+      lines pos []
+    in
+
+    (* [e] with [comment] on it, before any it has already *)
+    let commented comment ((e : _ Expr.untyped), pos) =
+      match comment, e.comment with
+      | None, _ -> e, pos
+      | Some c, None -> {e with comment = Some c}, pos
+      | Some c, Some inner -> {e with comment = Some (c ^ "\n" ^ inner)}, pos
+    in
     let pnode pat start stop = {Pat.pat; loc = (start, stop)}, stop in
 
     (* A literal, and `using v.f...`, naming its notation *)
@@ -2327,17 +2351,20 @@ module Parsing = struct
       | _ -> unexpected ~expected:"_" pos
     in
 
+    (* An expression, after the comment on it, if any *)
     let rec expr pos =
+      let comment, pos = comment pos in
       let start = skip input pos in
       let e, pos = atomic_expr pos in
-      compound_expr start e pos
+      commented comment (compound_expr start e pos)
 
     (* The operand of `&`, `the T` and `pure` takes field accesses and
        applications, but not a match, so `&e [clauses]` matches on `&e` *)
     and operand pos =
+      let comment, pos = comment pos in
       let start = skip input pos in
       let e, pos = atomic_expr pos in
-      compound_expr ~matches:false start e pos
+      commented comment (compound_expr ~matches:false start e pos)
 
     (* Field accesses, applications and matches on [left], which begins at
        [start] *)

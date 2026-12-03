@@ -380,6 +380,25 @@ The canonical format for storing and communicating code is not the text format u
 bootstrap system, but a simple binary format (yet to be designed) so that content hashing
 is unaffected by code formatting concerns.
 
+### Comments
+
+A comment is a string attached to an expression, so it's part of the program rather than
+text around it, and it moves, is copied and is deleted along with what it's on. In the text
+format, it's written as lines starting with `;` right before the expression, one for each
+of its lines:
+
+```
+; The naturals, from zero
+type Nat = rec 'n. [#succ('n), #zero] in
+{; nothing yet
+_, #ok}
+```
+
+Here the first comment is on the whole `type` expression, which is its line in the editor,
+and the second is on the hole. A comment anywhere else, like before a pattern or a named
+entry, is an error. Checking and running a program pass over comments. Later, types and
+patterns may have comments too.
+
 ### Holes and errors
 
 Programs being edited are usually incomplete or wrong somewhere, so the environment keeps
