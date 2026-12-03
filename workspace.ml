@@ -1898,17 +1898,40 @@ let draw st =
 
 let move st path = if find untyped (root st) path <> None then st.cursor <- path
 
+(* A chain of lets, each the body of the one before, is drawn as rows: the
+   bindings, and then the body of the last. If the node at a path is in one,
+   the path of the outermost let, and of each row. *)
+let chain root path =
+  let is_let path = form untyped (get untyped root path) = "let" in
+  let rec top path =
+    match split path with
+    | Some (parent, 1) when is_let parent -> top parent
+    | _ -> path
+  in
+  let rec rows path = if is_let path then (path @ [0]) :: rows (path @ [1]) else [path] in
+  match split path with
+  | Some (parent, _) when is_let parent -> let top = top parent in Some (top, rows top)
+  | _ -> None
+
 let normal_key st key =
   let last = List.length st.cursor - 1 in
   let sibling d =
-    if last >= 0 && List.nth st.cursor last + d >= 0 then
-      move st (List.mapi (fun i x -> if i = last then x + d else x) st.cursor)
+    match chain (root st) st.cursor with
+    | Some (_, rows) when List.mem st.cursor rows ->
+      let i = Option.get (List.find_index (( = ) st.cursor) rows) + d in
+      if 0 <= i && i < List.length rows then st.cursor <- List.nth rows i
+    | _ ->
+      if last >= 0 && List.nth st.cursor last + d >= 0 then
+        move st (List.mapi (fun i x -> if i = last then x + d else x) st.cursor)
   in
   match key with
   | "ArrowLeft" | "h" -> sibling (-1); true
   | "ArrowRight" | "l" -> sibling 1; true
   | "ArrowUp" | "k" ->
-    if last >= 0 then st.cursor <- List.filteri (fun i _ -> i < last) st.cursor;
+    begin match chain (root st) st.cursor with
+      | Some (top, _) -> st.cursor <- top
+      | None -> if last >= 0 then st.cursor <- List.filteri (fun i _ -> i < last) st.cursor
+    end;
     true
   | "ArrowDown" | "j" -> move st (st.cursor @ [0]); true
   | "Enter" | "r" -> start_replace st; true
