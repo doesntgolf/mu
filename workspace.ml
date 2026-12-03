@@ -634,6 +634,8 @@ type menu = {
 type state = {
   mutable doc : expr;
   mutable cursor : path; (* the selected node *)
+  mutable extended : (path * int) option; (* rows selected along with the cursor's, while it's
+                                             there: how many after it, or before if negative *)
   mutable replacing : replacing option;
   mutable message : string;
   mutable undo : expr list;
@@ -759,6 +761,7 @@ let change st root cursor =
   st.undo <- st.doc :: st.undo;
   set st root;
   st.cursor <- valid root cursor;
+  st.extended <- None;
   st.message <- "";
   save st
 
@@ -779,10 +782,13 @@ let rec is_prefix p q =
 (* Starts replacing the selected node, with its text all selected, so typing
    replaces it. A hole's is empty. *)
 let start_replace st =
-  let path = into (root st) st.cursor in
-  let text = if hole (get untyped (root st) path) then "" else print_at (root st) path in
-  st.replacing <- Some {path; origin = st.cursor; text; anchor = 0; caret = String.length text};
-  st.message <- ""
+  match st.extended with
+  | Some (path, n) when path = st.cursor && n <> 0 -> st.message <- "only one row can be replaced at a time"
+  | _ ->
+    let path = into (root st) st.cursor in
+    let text = if hole (get untyped (root st) path) then "" else print_at (root st) path in
+    st.replacing <- Some {path; origin = st.cursor; text; anchor = 0; caret = String.length text};
+    st.message <- ""
 
 (* Choosing a literal's notation *)
 
@@ -863,63 +869,118 @@ let enclosing_row st =
   in
   go st.cursor
 
-(* The paths of the rows before and after one. A binding's are the bindings
-   of the lets around and within its own. *)
-let neighbours root path =
-  let node = get untyped root path in
-  let parent_path, i = Option.get (split path) in
-  match node with
-  | Binding _ ->
-    let is_let path = form untyped (get untyped root path) = "let" in
-    let before =
-      match split parent_path with
-      | Some (outer, 1) when is_let outer -> Some (outer @ [0])
-      | _ -> None
-    in
-    let after = if is_let (parent_path @ [1]) then Some (parent_path @ [1; 0]) else None in
-    before, after
-  | _ ->
-    let rows =
-      List.concat (List.mapi (fun j child -> if form untyped child = form untyped node then [j] else [])
-                     (children untyped (get untyped root parent_path)))
-    in
-    let before = List.fold_left (fun acc j -> if j < i then Some j else acc) None rows in
-    let after = List.find_opt (fun j -> j > i) rows in
-    Option.map (fun j -> parent_path @ [j]) before, Option.map (fun j -> parent_path @ [j]) after
+(* A chain of lets, each the body of the one before, is drawn as rows: the
+   bindings, and then the body of the last. If the node at a path is in one,
+   the path of the outermost let, and of each row. *)
+let chain root path =
+  let is_let path = form untyped (get untyped root path) = "let" in
+  let rec top path =
+    match split path with
+    | Some (parent, 1) when is_let parent -> top parent
+    | _ -> path
+  in
+  let rec rows path = if is_let path then (path @ [0]) :: rows (path @ [1]) else [path] in
+  match split path with
+  | Some (parent, _) when is_let parent -> let top = top parent in Some (top, rows top)
+  | _ -> None
 
-(* Swaps the row around the cursor with the one before or after it *)
-let move_row st up =
+(* The rows a row is one of, in order: the items of its list of its form, or
+   the bindings of the chain of lets it's in *)
+let rows_of root path =
+  let node = get untyped root path in
+  let parent, _ = Option.get (split path) in
+  match node, chain root path with
+  | Binding _, Some (_, rows) -> all_but_last rows
+  | _ ->
+    List.concat (List.mapi (fun j child -> if form untyped child = form untyped node then [parent @ [j]] else [])
+                   (children untyped (get untyped root parent)))
+
+(* The selected rows: the cursor's, and those it's extended to, in order *)
+let selection st =
+  match st.extended with
+  | Some (path, n) when path = st.cursor && n <> 0 ->
+    let rows = rows_of (root st) path in
+    let i = Option.get (List.find_index (( = ) path) rows) in
+    List.filteri (fun j _ -> min i (i + n) <= j && j <= max i (i + n)) rows
+  | _ -> [st.cursor]
+
+(* The rows that changes to rows are made to: those selected, if there are
+   several, or else the row around the cursor *)
+let selected_rows st =
+  match selection st with
+  | [_] -> Option.to_list (enclosing_row st)
+  | rows -> rows
+
+(* Extends the selection by a row after it, or before it if [d] is
+   negative, or takes one off it, from the row around the cursor *)
+let extend st d =
   match enclosing_row st with
   | None -> st.message <- "not in a row"
   | Some path ->
-    let root = root st in
-    let before, after = neighbours root path in
-    match if up then before else after with
-    | None -> ()
-    | Some other ->
-      let a = get untyped root path and b = get untyped root other in
-      match update (update root path (fun _ -> b)) other (fun _ -> a) with
-      | root -> change st root other
+    let n = match st.extended with Some (p, n) when p = path && p = st.cursor -> n | _ -> 0 in
+    let i = Option.get (List.find_index (( = ) path) (rows_of (root st) path)) in
+    let n = if 0 <= i + n + d && i + n + d < List.length (rows_of (root st) path) then n + d else n in
+    st.cursor <- path;
+    st.extended <- Some (path, n)
+
+(* Moves the rows changes are made to past the row before or after them *)
+let move_rows st earlier =
+  match selected_rows st with
+  | [] -> st.message <- "not in a row"
+  | selected ->
+    let rows = rows_of (root st) (List.hd selected) in
+    let index path = Option.get (List.find_index (( = ) path) rows) in
+    let lo = index (List.hd selected) and hi = index (List.nth selected (List.length selected - 1)) in
+    let d = if earlier then -1 else 1 in
+    if 0 <= lo + d && hi + d < List.length rows then begin
+      (* The row next to them swaps places with each in turn, to the other side *)
+      let order = List.init (hi - lo + 1) (fun k -> if earlier then lo + k else hi - k) in
+      let swap root j =
+        let a = List.nth rows j and b = List.nth rows (j + d) in
+        let x = get untyped root a and y = get untyped root b in
+        update (update root a (fun _ -> y)) b (fun _ -> x)
+      in
+      match List.fold_left swap (root st) order with
+      | root ->
+        (* The cursor goes with its row, and so does the selection *)
+        let moved path =
+          match List.find_opt (fun row -> is_prefix row path) selected with
+          | Some row -> List.nth rows (index row + d) @ List.drop (List.length row) path
+          | None -> path
+        in
+        let extended = Option.map (fun (p, n) -> moved p, n) st.extended in
+        change st root (moved st.cursor);
+        st.extended <- extended
       | exception Invalid_argument _ -> st.message <- "can't move this here"
+    end
 
 let expr_of = function E e -> e | _ -> invalid_arg "expr_of"
 
-(* Deletes a row. A binding goes with the rest of its let, leaving the let's
-   body. *)
-let delete_row st path =
-  let root = root st in
+(* The program without a row. A binding goes with the rest of its let,
+   leaving the let's body. *)
+let without_row root path =
   let parent, i = Option.get (split path) in
-  let node = get untyped root path in
-  match node with
-  | Binding _ -> change st (update root parent (fun _ -> get untyped root (parent @ [1]))) parent
-  | _ ->
-    match remove root parent i with
-    | exception Invalid_argument _ -> st.message <- "can't delete this"
-    | after ->
-      (* The next row, which takes its place, or else the one before *)
-      let is_row path = Option.map (form untyped) (find untyped after path) = Some (form untyped node) in
-      let cursor = List.find_opt is_row (path :: if i > 0 then [parent @ [i - 1]] else []) in
-      change st after (Option.value cursor ~default:parent)
+  match get untyped root path with
+  | Binding _ -> update root parent (fun _ -> get untyped root (parent @ [1]))
+  | _ -> remove root parent i
+
+(* Deletes rows, in order, from the last, so the paths of those before stay
+   the same *)
+let delete_rows st paths =
+  let first = List.hd paths in
+  let parent, i = Option.get (split first) in
+  let node = get untyped (root st) first in
+  match List.fold_left without_row (root st) (List.rev paths) with
+  | exception Invalid_argument _ -> st.message <- "can't delete this"
+  | after ->
+    (* The next row, which takes their place, or else the one before *)
+    let is_row path = Option.map (form untyped) (find untyped after path) = Some (form untyped node) in
+    let cursor =
+      match node with
+      | Binding _ -> Some parent
+      | _ -> List.find_opt is_row (first :: if i > 0 then [parent @ [i - 1]] else [])
+    in
+    change st after (Option.value cursor ~default:parent)
 
 (* An item of holes, for a list read in a frame *)
 let template frame =
@@ -927,12 +988,13 @@ let template frame =
   let* _, items = frame.items read in
   match items with [item] -> Some (strip_node item) | _ -> None
 
-(* Inserts a row of holes before or after the one around the cursor, and
-   edits its first hole *)
+(* Inserts a row of holes before or after the rows changes are made to, and
+   replaces its first hole *)
 let insert_row st after =
-  match enclosing_row st with
-  | None -> st.message <- "not in a row"
-  | Some path ->
+  match selected_rows st with
+  | [] -> st.message <- "not in a row"
+  | rows ->
+    let path = if after then List.nth rows (List.length rows - 1) else List.hd rows in
     let root = root st in
     let parent, i = Option.get (split path) in
     let fresh body = E {Expr.expr = Let {pat = wildcard; defn = hole_expr; body = expr_of body}; loc = ()} in
@@ -967,7 +1029,8 @@ let delete st =
   let root = root st in
   let path = st.cursor in
   match get untyped root path with
-  | node when is_row node -> delete_row st path
+  | _ when List.length (selection st) > 1 -> delete_rows st (selection st)
+  | node when is_row node -> delete_rows st [path]
   | node when hole node && snd (slot root path) <> None ->
     let parent, i = Option.get (split path) in
     begin match remove root parent i with
@@ -1573,6 +1636,7 @@ type context = {
   evaluation : evaluation;
   problems : (path * string) list;
   warnings : (path * string) list;
+  selected : path list;
   mutable placed : bool;
 }
 
@@ -1589,7 +1653,7 @@ let rec render st ctx ~report ?sugared ?(down = false) path (node : checked) : D
     (* Inline, even for blocks, whose lines are divs within *)
     let el = Dom_html.createSpan doc in
     let classes = ["node"; "form-" ^ form typed node] in
-    let classes = if path = st.cursor && st.replacing = None then "selected" :: classes else classes in
+    let classes = if List.mem path ctx.selected then "selected" :: classes else classes in
     (* A row is laid out down, on a line of its own, or across *)
     let classes =
       match node with
@@ -1802,34 +1866,42 @@ let draw_menu st (editor : Dom_html.element Js.t) =
         Dom.appendChild editor el)
   | _ -> st.menu <- None
 
-(* Lines where `o` and `O` insert rows, before and after the selected row: on
-   either side of it if rows go across, or above and below it if they go
-   down *)
+(* Lines where `o` and `O` insert rows, before and after the selected rows:
+   on either side of them if rows go across, or above and below them if they
+   go down *)
 let draw_row_marks (editor : Dom_html.element Js.t) =
-  Js.Opt.iter (editor##querySelector (Js.string ".node.selected.row-down, .node.selected.row-across")) (fun row ->
-      let box = row##getBoundingClientRect and outer = editor##getBoundingClientRect in
-      let left = Js.to_float box##.left -. Js.to_float outer##.left
-      and right = Js.to_float box##.right -. Js.to_float outer##.left
-      and top = Js.to_float box##.top -. Js.to_float outer##.top
-      and bottom = Js.to_float box##.bottom -. Js.to_float outer##.top in
-      let mark left top width height =
-        let el = Dom_html.createDiv doc in
-        el##.className := Js.string "row-mark";
-        let px n = Js.string (Printf.sprintf "%gpx" n) in
-        el##.style##.left := px left;
-        el##.style##.top := px top;
-        el##.style##.width := px width;
-        el##.style##.height := px height;
-        Dom.appendChild editor el
-      in
-      if Js.to_bool (row##.classList##contains (Js.string "row-down")) then begin
-        mark left (top -. 1.) (right -. left) 2.;
-        mark left (bottom -. 1.) (right -. left) 2.
-      end
-      else begin
-        mark (left -. 2.) top 2. (bottom -. top);
-        mark right top 2. (bottom -. top)
-      end)
+  let rows = editor##querySelectorAll (Js.string ".node.selected.row-down, .node.selected.row-across") in
+  if rows##.length > 0 then begin
+    let outer = editor##getBoundingClientRect in
+    let row k = Js.Opt.get (rows##item k) (fun () -> raise Not_found) in
+    let boxes =
+      List.init rows##.length (fun k ->
+          let box = (row k)##getBoundingClientRect in
+          Js.to_float box##.left -. Js.to_float outer##.left, Js.to_float box##.right -. Js.to_float outer##.left,
+          Js.to_float box##.top -. Js.to_float outer##.top, Js.to_float box##.bottom -. Js.to_float outer##.top)
+    in
+    let fold f pick = List.fold_left (fun acc box -> f acc (pick box)) (pick (List.hd boxes)) boxes in
+    let left = fold Float.min (fun (l, _, _, _) -> l) and right = fold Float.max (fun (_, r, _, _) -> r)
+    and top = fold Float.min (fun (_, _, t, _) -> t) and bottom = fold Float.max (fun (_, _, _, b) -> b) in
+    let mark left top width height =
+      let el = Dom_html.createDiv doc in
+      el##.className := Js.string "row-mark";
+      let px n = Js.string (Printf.sprintf "%gpx" n) in
+      el##.style##.left := px left;
+      el##.style##.top := px top;
+      el##.style##.width := px width;
+      el##.style##.height := px height;
+      Dom.appendChild editor el
+    in
+    if Js.to_bool ((row 0)##.classList##contains (Js.string "row-down")) then begin
+      mark left (top -. 1.) (right -. left) 2.;
+      mark left (bottom -. 1.) (right -. left) 2.
+    end
+    else begin
+      mark (left -. 2.) top 2. (bottom -. top);
+      mark right top 2. (bottom -. top)
+    end
+  end
 
 let draw st =
   let {program; problems; warnings; evaluation = values; _} = analyse st in
@@ -1851,7 +1923,8 @@ let draw st =
   in
   editor##.innerHTML := Js.string "";
   slot_elements := [];
-  let ctx = {evaluation; problems = problems @ values.problems; warnings; placed = false} in
+  let selected = if st.replacing = None then selection st else [] in
+  let ctx = {evaluation; problems = problems @ values.problems; warnings; selected; placed = false} in
   if List.mem_assoc [] evaluation.slots then Dom.appendChild editor (slot st evaluation []);
   let pending = ref [] in
   Dom.appendChild editor (render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root);
@@ -1898,22 +1971,7 @@ let draw st =
 
 let move st path = if find untyped (root st) path <> None then st.cursor <- path
 
-(* A chain of lets, each the body of the one before, is drawn as rows: the
-   bindings, and then the body of the last. If the node at a path is in one,
-   the path of the outermost let, and of each row. *)
-let chain root path =
-  let is_let path = form untyped (get untyped root path) = "let" in
-  let rec top path =
-    match split path with
-    | Some (parent, 1) when is_let parent -> top parent
-    | _ -> path
-  in
-  let rec rows path = if is_let path then (path @ [0]) :: rows (path @ [1]) else [path] in
-  match split path with
-  | Some (parent, _) when is_let parent -> let top = top parent in Some (top, rows top)
-  | _ -> None
-
-let normal_key st key =
+let normal_key st key ~shift =
   let last = List.length st.cursor - 1 in
   let sibling d =
     match chain (root st) st.cursor with
@@ -1925,6 +1983,8 @@ let normal_key st key =
         move st (List.mapi (fun i x -> if i = last then x + d else x) st.cursor)
   in
   match key with
+  | "ArrowLeft" when shift -> move_rows st true; true
+  | "ArrowRight" when shift -> move_rows st false; true
   | "ArrowLeft" | "h" -> sibling (-1); true
   | "ArrowRight" | "l" -> sibling 1; true
   | "ArrowUp" | "k" ->
@@ -1936,8 +1996,8 @@ let normal_key st key =
   | "ArrowDown" | "j" -> move st (st.cursor @ [0]); true
   | "Enter" | "r" -> start_replace st; true
   | "d" | "Delete" | "Backspace" -> delete st; true
-  | "K" -> move_row st true; true
-  | "J" -> move_row st false; true
+  | "H" -> move_rows st true; true
+  | "L" -> move_rows st false; true
   | "o" -> insert_row st true; true
   | "O" -> insert_row st false; true
   | "n" -> open_menu st; true
@@ -1947,6 +2007,7 @@ let normal_key st key =
         st.doc <- previous;
         st.undo <- rest;
         st.cursor <- valid (root st) st.cursor;
+        st.extended <- None;
         save st
       | [] -> st.message <- "nothing to undo"
     end;
@@ -1962,7 +2023,7 @@ let () =
   area##.className := Js.string "cell";
   area##setAttribute (Js.string "contenteditable") (Js.string "plaintext-only");
   area##setAttribute (Js.string "spellcheck") (Js.string "false");
-  let st = {doc = program; cursor = []; replacing = None; message = ""; undo = []; area; menu = None} in
+  let st = {doc = program; cursor = []; extended = None; replacing = None; message = ""; undo = []; area; menu = None} in
   redraw := (fun () -> draw st);
   arguments_changed := (fun () -> analysis := None; draw st);
   let composing ev = Js.to_bool (Js.Unsafe.coerce ev)##.isComposing in
@@ -2003,11 +2064,18 @@ let () =
             read_text st r;
             replacing_key st r key
           end
+        (* Alt with h or l, wherever they are, whatever character it makes *)
+        | None when Js.to_bool ev##.altKey && not (Js.to_bool ev##.ctrlKey || Js.to_bool ev##.metaKey) ->
+          begin match Js.Optdef.case ev##.code (fun () -> "") Js.to_string with
+            | "KeyH" -> extend st (-1); true
+            | "KeyL" -> extend st 1; true
+            | _ -> false
+          end
         | None when modified -> false
         | None ->
           match st.menu with
           | Some m when menu_key st m key -> true
-          | _ -> normal_key st key
+          | _ -> normal_key st key ~shift:(Js.to_bool ev##.shiftKey)
       in
       if handled then begin
         draw st;
