@@ -663,6 +663,7 @@ type state = {
   mutable doc : expr;
   mutable cursor : path; (* the selected node, the end of the selected rows that moves *)
   mutable anchor : path option; (* the end of the selected rows that stays put, if there are several *)
+  mutable active : bool; (* whether anything is selected, which nothing is after clicking away *)
   mutable replacing : replacing option;
   mutable message : string;
   mutable undo : expr list;
@@ -671,6 +672,20 @@ type state = {
 }
 
 let root st = E st.doc
+
+(* The part of what's shown beside the program that's selected, if one is,
+   in place of a node in it: the slot it's in, and its path there *)
+let picked : (path * int list) option ref = ref None
+
+(* The paths of the parts shown in each slot, as last drawn *)
+let slot_parts : (path * int list list) list ref = ref []
+
+(* Set below, to stop replacing and selecting rows when a part is picked *)
+let before_pick = ref (fun () -> ())
+
+(* Whether the cursor is shown in the program, which it isn't with nothing
+   selected, a node being replaced, or a part picked beside it *)
+let shows_cursor st = st.active && st.replacing = None && !picked = None
 
 let set st = function
   | E e -> st.doc <- e
@@ -1227,6 +1242,14 @@ let leave st r =
     st.message <- "what was typed didn't fit, so it was dropped"
   end
 
+(* Leaves nothing selected, until a key or a click selects something again *)
+let deselect st =
+  Option.iter (leave st) st.replacing;
+  picked := None;
+  st.active <- false;
+  st.anchor <- None;
+  st.menu <- None
+
 (* Keys while replacing, other than typing. Returns whether the key was used.
    A comment can have several lines: Shift+Enter is left to the browser,
    which starts one. *)
@@ -1321,10 +1344,38 @@ type slot = Value | Call of {key : string list; returns : path option}
    its binding, or of the final body, and within the functions called. It
    runs a slice of time at a time, so the browser can take input in
    between. *)
+(* Text shown beside the program, with the spans of its parts, by path: the
+   values or types within it, within each other, numbered in order *)
+type shown = {text : string; parts : (int list * (int * int)) list}
+
+let plain text = {text; parts = []}
+
+(* [s] after [prefix] *)
+let after_text prefix s =
+  let n = String.length prefix in
+  {text = prefix ^ s.text; parts = List.map (fun (p, (a, b)) -> p, (a + n, b + n)) s.parts}
+
+(* Several, after their names if they have them, each a part. One by itself
+   without a name is shown as itself. *)
+let listed ~sep = function
+  | [None, s] -> s
+  | items ->
+    let buf = Buffer.create 32 in
+    let parts =
+      List.mapi (fun k (name, s) ->
+          if k > 0 then Buffer.add_string buf ", ";
+          Option.iter (fun name -> Buffer.add_string buf (name ^ sep)) name;
+          let n = Buffer.length buf in
+          Buffer.add_string buf s.text;
+          List.map (fun (p, (a, b)) -> k :: p, (a + n, b + n)) s.parts)
+        items
+    in
+    {text = Buffer.contents buf; parts = List.concat parts}
+
 type evaluation = {
   slots : (path * (slot * int)) list; (* where values go, and how many calls in *)
-  mutable found : (path * (string * string)) list; (* each with a tooltip *)
-  mutable calls : (path * (string, string) result) list; (* what each call returns, or what's wrong *)
+  mutable found : (path * (shown * string)) list; (* each with a tooltip *)
+  mutable calls : (path * (shown, string) result) list; (* what each call returns, or what's wrong *)
   mutable problems : (path * string) list; (* literals their notations don't read *)
   mutable rest : (unit -> unit Runtime.result) option; (* what's left, unless it's done *)
 }
@@ -1407,17 +1458,14 @@ let types program =
   let show group =
     let tys = List.concat_map (fun (_, bound) -> List.filter_map (fun (_, ty) ->
         if Type.is_error (Type.prune ty) then None else Some ty) bound) group in
-    let shown = ref (Type.show_all tys) in
+    let shown = ref (Type.show_all_spans tys) in
     List.map (fun ((path, _), bound) ->
         let each (name, ty) =
-          let ty =
-            if Type.is_error (Type.prune ty) then ""
-            else match !shown with s :: rest -> shown := rest; s | [] -> ""
-          in
-          match name with Some name -> name ^ " : " ^ ty | None -> ty
+          if Type.is_error (Type.prune ty) then name, plain ""
+          else match !shown with (text, parts) :: rest -> shown := rest; name, {text; parts} | [] -> name, plain ""
         in
-        let text = String.concat ", " (List.map each bound) in
-        path, (text, text))
+        let shown = listed ~sep:" : " (List.map each bound) in
+        path, (shown, shown.text))
       group
   in
   let layout = type_layout 0 [] program in
@@ -1540,15 +1588,15 @@ let evaluation doc (program : path Type.expr) errors =
       | [] -> Runtime.Done []
       | (name, v) :: rest ->
         let ty = Option.value (List.assoc_opt name types) ~default:(Type.empty ()) in
-        Runtime.after (Runtime.show ~literals:sc.literals ty v) (fun shown ->
-            Runtime.after (go rest) (fun shown_rest -> Done ((name ^ " = " ^ shown) :: shown_rest)))
+        Runtime.after (Runtime.show_spans ~literals:sc.literals ty v) (fun (text, parts) ->
+            Runtime.after (go rest) (fun shown_rest -> Done ((Some name, {text; parts}) :: shown_rest)))
     in
-    Runtime.after (go (List.rev bound)) (fun shown -> Done (String.concat ", " shown))
+    Runtime.after (go (List.rev bound)) (fun shown -> Done (listed ~sep:" = " shown))
   in
   (* A chain's value, which has its type in its tooltip *)
   let result sc path ty value =
-    Runtime.after (Runtime.show ~literals:sc.literals ty value) (fun shown ->
-        found (sc.real path) shown (Printf.sprintf "the %s %s" (Type.show ty) shown);
+    Runtime.after (Runtime.show_spans ~literals:sc.literals ty value) (fun (text, parts) ->
+        found (sc.real path) {text; parts} (Printf.sprintf "the %s %s" (Type.show ty) text);
         Done ())
   in
   (* [sc] with [node] in place of the one at [path], checked and its
@@ -1579,7 +1627,7 @@ let evaluation doc (program : path Type.expr) errors =
       Runtime.after (Runtime.define ~cache:sc.cache ~literals:sc.literals env pat defn) (function
           | Some env' ->
             Runtime.after (show_bound sc pat env env') (fun shown ->
-                found (sc.real (path @ [0])) shown shown;
+                found (sc.real (path @ [0])) shown shown.text;
                 Runtime.after (call sc env path defn (path @ [0; 1]) (path @ [0])) (fun () ->
                     go sc env' (path @ [1]) body ~ty))
           | None -> result sc (final path e) ty Runtime.hole)
@@ -1623,8 +1671,8 @@ let evaluation doc (program : path Type.expr) errors =
           let real p = if within (whole @ [0]) p then moved (whole @ [0]) value_path p else sc.real p in
           Runtime.after (made sc whole applied real) (fun (sc, node, problem) ->
               Runtime.after (Runtime.eval ~cache:sc.cache ~literals:sc.literals env node) (fun returned ->
-                  Runtime.after (Runtime.show ~literals:sc.literals node.ty returned) (fun shown ->
-                      ev.calls <- (at, match problem with Some msg -> Error msg | None -> Ok shown) :: ev.calls;
+                  Runtime.after (Runtime.show_spans ~literals:sc.literals node.ty returned) (fun (text, parts) ->
+                      ev.calls <- (at, match problem with Some msg -> Error msg | None -> Ok {text; parts}) :: ev.calls;
                       Done ())))
         | Ok _, _ -> fail "not a function"
       end
@@ -1656,7 +1704,7 @@ let run ev =
       try go (rest ()) with e ->
         ev.rest <- None;
         let msg = "evaluation failed: " ^ Printexc.to_string e in
-        Option.iter (fun (path, _) -> ev.found <- (path, (msg, msg)) :: ev.found)
+        Option.iter (fun (path, _) -> ev.found <- (path, (plain msg, msg)) :: ev.found)
           (List.find_opt (fun (path, _) -> not (List.mem_assoc path ev.found)) ev.slots))
     ev.rest
 
@@ -1670,7 +1718,43 @@ let merged : path list ref = ref []
 
 (* Shows the value for a slot, or that it's still being found. A call shows
    what it returns, after its arguments. *)
-let fill_slot ev path ((_, el) : Dom_html.element Js.t * Dom_html.element Js.t) =
+(* Draws [s] in [el], the slot at [path], each part in a span of its own,
+   which is selected if it's picked, and which picks it when it's clicked *)
+let draw_shown path (el : Dom_html.element Js.t) s =
+  el##.innerHTML := Js.string "";
+  let pick part (el : Dom_html.element Js.t) =
+    if !picked = Some (path, part) then el##.classList##add (Js.string "selected");
+    el##.onclick := Dom_html.handler (fun ev ->
+        Dom_html.stopPropagation ev;
+        !before_pick ();
+        picked := Some (path, part);
+        !redraw ();
+        Js._false)
+  in
+  let add parent a b = if a < b then Dom.appendChild parent (text (arrows (String.sub s.text a (b - a)))) in
+  (* The parts from [pos] to [stop] in [parent], which are next in order of
+     where they start, the longest first. Returns those after them. *)
+  let rec build parent pos stop = function
+    | (part, (a, b)) :: rest when pos <= a && b <= stop ->
+      add parent pos a;
+      let span = Dom_html.createSpan doc in
+      span##.className := Js.string "part";
+      pick part span;
+      let rest = build span a b rest in
+      Dom.appendChild parent span;
+      build parent b stop rest
+    | parts -> add parent pos stop; parts
+  in
+  let parts =
+    List.filter (fun (part, (a, b)) -> part <> [] && a < b) s.parts
+    |> List.sort (fun (_, (a, b)) (_, (c, d)) -> compare (a, -b) (c, -d))
+  in
+  ignore (build el 0 (String.length s.text) parts);
+  el##.classList##add (Js.string "part");
+  pick [] el;
+  slot_parts := (path, [] :: List.map fst parts) :: List.remove_assoc path !slot_parts
+
+let fill_slot ev path ((outer, el) : Dom_html.element Js.t * Dom_html.element Js.t) =
   let pending = ev.rest <> None in
   let value path =
     match List.assoc_opt path ev.found with
@@ -1685,7 +1769,7 @@ let fill_slot ev path ((_, el) : Dom_html.element Js.t * Dom_html.element Js.t) 
       let returned =
         match List.assoc_opt path ev.calls, returns with
         | Some (Error msg), _ -> `Wrong msg
-        | Some (Ok shown), _ -> `Found (shown, shown)
+        | Some (Ok shown), _ -> `Found (shown, shown.text)
         | None, Some r when List.mem r !merged ->
           (* A function returned shows its own input, after this call's *)
           (match List.assoc_opt r ev.slots with Some (Call _, _) -> `Nothing | _ -> value r)
@@ -1693,21 +1777,24 @@ let fill_slot ev path ((_, el) : Dom_html.element Js.t * Dom_html.element Js.t) 
         | None, None -> if given key && pending then `Pending else `Nothing
       in
       begin match returned with
-        | `Found (shown, tooltip) -> " = " ^ shown, tooltip, "returned"
-        | `Pending -> " = ", "evaluating", "returned pending"
-        | `Nothing -> "", "", "returned"
-        | `Wrong msg -> "  " ^ msg, msg, "returned wrong"
+        | `Found (shown, tooltip) -> after_text " = " shown, tooltip, "returned"
+        | `Pending -> plain " = ", "evaluating", "returned pending"
+        | `Nothing -> plain "", "", "returned"
+        | `Wrong msg -> plain ("  " ^ msg), msg, "returned wrong"
       end
-    | _ when List.mem path !merged -> "", "", "value"
+    | _ when List.mem path !merged -> plain "", "", "value"
     | _ ->
       match value path with
       | `Found (shown, tooltip) -> shown, tooltip, "value"
-      | `Pending -> "", "evaluating", "value pending"
-      | `Nothing -> "", "", "value"
+      | `Pending -> plain "", "evaluating", "value pending"
+      | `Nothing -> plain "", "", "value"
   in
   el##.className := Js.string name;
   el##.title := Js.string (arrows tooltip);
-  el##.textContent := Js.some (Js.string (arrows shown))
+  draw_shown path el shown;
+  (* What's selected is shown whole, rather than cut off *)
+  let whole = match !picked with Some (p, _) -> p = path | None -> false in
+  if whole then outer##.classList##add (Js.string "picked") else outer##.classList##remove (Js.string "picked")
 
 (* Set below, to find the program's values again once arguments change *)
 let arguments_changed = ref (fun () -> ())
@@ -1856,13 +1943,15 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
     in
     el##.className := Js.string (String.concat " " classes);
     List.iter (fun message -> report {message; warning = false}) problems;
-    if path = st.cursor && st.replacing = None then
+    if path = st.cursor && shows_cursor st then
       List.iter (fun message -> report {message; warning = true}) warnings;
     let select ev =
       Dom_html.stopPropagation ev;
       Option.iter (leave st) st.replacing;
       st.cursor <- path;
       st.anchor <- None;
+      st.active <- true;
+      picked := None;
       st.message <- ""
     in
     el##.onclick := Dom_html.handler (fun ev -> select ev; !redraw (); Js._false);
@@ -1937,7 +2026,7 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
     if bracketed then put (String.trim g) (closing_break node) else put g None;
     (* An inferred notation is shown only while it's selected, and apart from
        what's written *)
-    if path = st.cursor && st.replacing = None then
+    if path = st.cursor && shows_cursor st then
       Option.iter (fun (name, fields) ->
           let span = Dom_html.createSpan doc in
           span##.className := Js.string "inferred";
@@ -2047,7 +2136,7 @@ let analyse st =
 (* The menu of notations, under the literal it's for *)
 let draw_menu st (editor : Dom_html.element Js.t) =
   match st.menu with
-  | Some m when m.where = st.cursor && st.replacing = None && literal_at st m.where <> None ->
+  | Some m when m.where = st.cursor && shows_cursor st && literal_at st m.where <> None ->
     Js.Opt.iter (editor##querySelector (Js.string ".node.selected")) (fun node ->
         let box = node##getBoundingClientRect and outer = editor##getBoundingClientRect in
         let el = Dom_html.createDiv doc in
@@ -2146,7 +2235,7 @@ let draw st =
   in
   editor##.innerHTML := Js.string "";
   slot_elements := [];
-  let selected = if st.replacing = None then selection st else [] in
+  let selected = if shows_cursor st then selection st else [] in
   let ctx = {evaluation; problems = problems @ values.problems; warnings; selected; placed = false} in
   Option.iter (Dom.appendChild editor) (comment_part st ctx [] root);
   if List.mem_assoc [] evaluation.slots then Dom.appendChild editor (slot st evaluation []);
@@ -2180,6 +2269,17 @@ let draw st =
       | _ -> ())
     !merged;
   List.iter (fun (path, els) -> fill_slot evaluation path els) !slot_elements;
+  (* A function's body's type, on the line its type is on, is the output of
+     that type, so it isn't shown again over it *)
+  if !showing_types then
+    ignore (List.fold_left (fun tops (_, ((el : Dom_html.element Js.t), _)) ->
+        let top = Js.to_float (el##getBoundingClientRect)##.top in
+        if List.exists (fun t -> Float.abs (t -. top) < 1.) tops then begin
+          el##.classList##add (Js.string "covered");
+          tops
+        end
+        else top :: tops)
+        [] (List.rev !slot_elements));
   let set id s = (Dom_html.getElementById id)##.textContent := Js.some (Js.string s) in
   (* Why the prelude didn't load, and what's happened in the editor *)
   set "output" (String.concat "\n" (List.filter (( <> ) "") [prelude_error; st.message]));
@@ -2194,6 +2294,59 @@ let draw st =
     focused
 
 let move st path = if find untyped (root st) path <> None then st.cursor <- path
+
+(* Keys while a part of what's shown beside the program is picked, which only
+   move between parts: into and out of them, and between them, or at the
+   top, between slots, in the order they're drawn in. Up from the top goes
+   to the node the slot's beside. *)
+let picked_key st key =
+  match !picked with
+  | None -> false
+  | Some (path, part) ->
+    let parts = Option.value (List.assoc_opt path !slot_parts) ~default:[] in
+    let go part = if List.mem part parts then picked := Some (path, part) in
+    let last = List.length part - 1 in
+    let sibling d =
+      if part = [] then begin
+        let shown (_, ((outer : Dom_html.element Js.t), (el : Dom_html.element Js.t))) =
+          not (Js.to_bool (outer##.classList##contains (Js.string "covered")))
+          && Js.Opt.case el##.textContent (fun () -> false) (fun t -> Js.to_string t <> "")
+        in
+        let slots = List.rev_map fst (List.filter shown !slot_elements) in
+        match List.find_index (( = ) path) slots with
+        | Some i when 0 <= i + d && i + d < List.length slots -> picked := Some (List.nth slots (i + d), [])
+        | _ -> ()
+      end
+      else
+        let i = List.nth part last + d in
+        if i >= 0 then go (List.take last part @ [i])
+    in
+    match key with
+    | "ArrowLeft" | "h" -> sibling (-1); true
+    | "ArrowRight" | "l" -> sibling 1; true
+    | "ArrowDown" | "j" -> go (part @ [0]); true
+    | "ArrowUp" | "k" ->
+      if part = [] then begin
+        picked := None;
+        st.cursor <- path;
+        st.anchor <- None;
+        st.active <- true
+      end
+      else go (List.take last part);
+      true
+    | "Escape" -> deselect st; true
+    | _ -> false
+
+(* Picks what's shown beside the selected node, or the nearest one around it *)
+let pick_beside (st : state) =
+  let rec up path =
+    if List.mem_assoc path !slot_parts then picked := Some (path, [])
+    else match split path with
+      | Some (parent, _) -> up parent
+      | None -> st.message <- "nothing's shown beside this"
+  in
+  up st.cursor;
+  if !picked <> None then st.anchor <- None
 
 let normal_key st key ~shift =
   let last = List.length st.cursor - 1 in
@@ -2222,6 +2375,8 @@ let normal_key st key ~shift =
     true
   | "ArrowDown" | "j" -> collapse (); move st (st.cursor @ [0]); true
   | "Enter" | "r" -> start_replace st; true
+  | "Escape" -> deselect st; true
+  | "v" -> pick_beside st; true
   | "c" -> start_comment st; true
   | "d" | "Delete" | "Backspace" -> delete st; true
   | "H" -> move_rows st true; true
@@ -2251,8 +2406,12 @@ let () =
   area##.className := Js.string "cell";
   area##setAttribute (Js.string "contenteditable") (Js.string "plaintext-only");
   area##setAttribute (Js.string "spellcheck") (Js.string "false");
-  let st = {doc = program; cursor = []; anchor = None; replacing = None; message = ""; undo = []; area; menu = None} in
+  let st = {doc = program; cursor = []; anchor = None; active = true; replacing = None; message = ""; undo = []; area; menu = None} in
   redraw := (fun () -> draw st);
+  before_pick := (fun () ->
+      Option.iter (leave st) st.replacing;
+      st.anchor <- None;
+      st.menu <- None);
   arguments_changed := (fun () -> analysis := None; draw st);
   let composing ev = Js.to_bool (Js.Unsafe.coerce ev)##.isComposing in
   (* What's typed is kept as it changes, so redrawing doesn't lose it *)
@@ -2272,8 +2431,12 @@ let () =
   in
   each (fun b ->
       b##.onmousedown := Dom_html.handler (fun _ -> Js._false);
-      b##.onclick := Dom_html.handler (fun _ ->
+      b##.onclick := Dom_html.handler (fun ev ->
+          (* Which isn't clicking away from the program *)
+          Dom_html.stopPropagation ev;
           show_types (for_types b);
+          (* A part of a value isn't one of its type, so the slot's picked whole *)
+          picked := Option.map (fun (path, _) -> path, []) !picked;
           pressed ();
           b##blur;
           draw st;
@@ -2282,6 +2445,14 @@ let () =
   let inside = Dom_html.handler (fun ev -> Dom_html.stopPropagation ev; Js._true) in
   area##.onclick := inside;
   area##.ondblclick := inside;
+  (* Clicking anywhere but the program's nodes, and what's typed, and the
+     inputs and buttons by it, which keep their clicks, selects nothing *)
+  doc##.onclick := Dom_html.handler (fun _ ->
+      if st.active || st.replacing <> None || !picked <> None then begin
+        deselect st;
+        draw st
+      end;
+      Js._true);
   doc##.onkeydown := Dom_html.handler (fun ev ->
       let key = Js.Optdef.case ev##.key (fun () -> "") Js.to_string in
       let modified = Js.to_bool ev##.ctrlKey || Js.to_bool ev##.metaKey || Js.to_bool ev##.altKey in
@@ -2293,6 +2464,14 @@ let () =
             replacing_key st r key ~shift:(Js.to_bool ev##.shiftKey)
           end
         (* Alt with h or l, wherever they are, whatever character it makes *)
+        | None when !picked <> None -> picked_key st key
+        (* With nothing selected, a key that moves the cursor only selects
+           where it was again, and undo still undoes *)
+        | None when not st.active ->
+          if key = "u" then normal_key st key ~shift:false
+          else if List.mem key ["ArrowLeft"; "ArrowRight"; "ArrowUp"; "ArrowDown"; "h"; "j"; "k"; "l"; "Enter"] then
+            (st.active <- true; true)
+          else false
         | None when Js.to_bool ev##.altKey && not (Js.to_bool ev##.ctrlKey || Js.to_bool ev##.metaKey) ->
           begin match Js.Optdef.case ev##.code (fun () -> "") Js.to_string with
             | "KeyH" -> extend st (-1); true

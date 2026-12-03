@@ -504,8 +504,8 @@ module Type = struct
      nothing after `..`, since its name would say nothing. So the variables
      are counted first, then shown. Types shown all together share their
      variables' names, and a variable appears once if it does in all of
-     them. *)
-  let show_all tys =
+     them. Each comes with the spans of its parts, by their paths. *)
+  let show_all_spans tys =
     let buf = Buffer.create 32 in
     let count = ref 0 and vars = ref [] and recs = ref [] in
     let uses = ref [] and counting = ref true in
@@ -515,7 +515,18 @@ module Type = struct
       if n < 26 then Printf.sprintf "'%c" (Char.chr (97 + n))
       else Printf.sprintf "'t%i" n
     in
+    (* Each type within one shown is a part of the one it's shown within,
+       numbered in order, with its span *)
+    let spans = ref [] and within = ref None in
     let rec go ty =
+      let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
+      let outer = !within and start = Buffer.length buf in
+      within := Some (path, ref 0);
+      shape ty;
+      within := outer;
+      if not !counting then spans := (path, (start, Buffer.length buf)) :: !spans
+
+    and shape ty =
       match (prune ty).shape with
       | Var {contents = Unbound {id; _}} when !counting ->
         let n = Option.value (List.assoc_opt id !uses) ~default:0 in
@@ -623,8 +634,9 @@ module Type = struct
     counting := false;
     count := 0;
     vars := [];
-    List.map (fun ty -> Buffer.clear buf; recs := []; go ty; Buffer.contents buf) tys
+    List.map (fun ty -> Buffer.clear buf; recs := []; spans := []; go ty; Buffer.contents buf, !spans) tys
 
+  let show_all tys = List.map fst (show_all_spans tys)
   let show ty = List.hd (show_all [ty])
 
   (* Whether a node's type is an error, so the node has one *)
@@ -2532,7 +2544,10 @@ module Runtime : sig
      evaluation is given, and the notations, for showing values *)
   type 'loc literals
   (* A value of a type, in its type's notations, which are found in
-     [literals] if they're ones variables hold *)
+     [literals] if they're ones variables hold, and the spans of its parts:
+     the values within it, by where they are within each other, numbered in
+     order *)
+  val show_spans : ?literals:'loc literals -> Type.t -> value -> (string * (int list * (int * int)) list) result
   val show : ?literals:'loc literals -> Type.t -> value -> string result
   (* Whether two values are the same, as far as can be told cheaply: those
      with no functions in them if they're equal within a budget of steps,
@@ -2689,9 +2704,10 @@ end = struct
   (* Each part is shown in the most preferred of its type's notations that
      it can be written in, or else plainly. A notation that a variable holds
      shows it by its .show, with [literals]' bindings. *)
-  let show ?(literals = unread ()) ty value =
+  let show_spans ?(literals = unread ()) ty value =
     let buf = Buffer.create 32 in
     let add = Buffer.add_string buf in
+    let spans = ref [] and within = ref None in
     (* A type, through abstract types to their underlying ones, which the
        values have, and the notations of each on the way *)
     let rec look ty =
@@ -2728,7 +2744,16 @@ end = struct
         in
         after text (function None -> notate value notes | text -> Done text)
     in
+    (* Each value is a part of the one it's within, numbered in order *)
     let rec aux ty value =
+      let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
+      let outer = !within and start = Buffer.length buf in
+      within := Some (path, ref 0);
+      after (shape ty value) (fun () ->
+          within := outer;
+          spans := (path, (start, Buffer.length buf)) :: !spans;
+          Done ())
+    and shape ty value =
       let abstract = match (Type.prune ty).shape with Rigid {abs; _} -> Some abs.name | _ -> None in
       let ty, notes = look ty in
       after (match value with Hole -> Done None | _ -> notate value notes) (function
@@ -2747,9 +2772,9 @@ end = struct
               add ("#" ^ tag ^ "(");
               after (parts (typed (fields_of `Record payload) values)) (fun () -> add ")"; Done ())
             | Closure _ | Native _ -> add "<function>"; Done ()
-            | Nat _ when (match ty.shape with Recurs _ -> true | _ -> false) -> aux ty (unfold value)
+            | Nat _ when (match ty.shape with Recurs _ -> true | _ -> false) -> shape ty (unfold value)
             | Nat n -> add (string_of_int n); Done () (* a numeral, of a type not known *)
-            | Byte _ -> aux ty (unfold value)
+            | Byte _ -> shape ty (unfold value)
             | Roll value ->
               add "&";
               aux (match ty.shape with Recurs r -> r.body | _ -> Type.empty ()) value)
@@ -2764,7 +2789,9 @@ end = struct
       in
       go 0 fields
     in
-    after (aux ty value) (fun () -> Done (Buffer.contents buf))
+    after (aux ty value) (fun () -> Done (Buffer.contents buf, !spans))
+
+  let show ?literals ty value = after (show_spans ?literals ty value) (fun (text, _) -> Done text)
 
   let same a b =
     let budget = ref 1000 in

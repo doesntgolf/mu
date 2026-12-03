@@ -33,6 +33,12 @@
                  border: none; border-bottom: 1px solid var(--dim); outline: none; }
     .arguments:focus { border-bottom-color: var(--fg); }
     .returned.wrong { color: var(--error); }
+    /* A value or type beside the program, or a part of one, picked to look at */
+    .part { cursor: default; }
+    .part.selected { background: var(--select); color: var(--fg); border-radius: 3px; }
+    .value.picked { max-width: none; z-index: 1; }
+    /* A type that another on its line already shows */
+    .value.covered { display: none; }
     /* A value still being found: dots, from one to three and round again */
     .pending::after { content: "..."; display: inline-block; vertical-align: bottom;
                       overflow: hidden; width: 3ch; animation: dots 1.2s steps(3, end) infinite; }
@@ -106,7 +112,9 @@
       Alt+h/Alt+l: extend the selection to the previous/next row &middot;
       H/L or Shift+←/→: move the selected rows to the previous/next position &middot;
       o/O: insert a row after/before &middot;
-      n: choose a literal's notation &middot; u: undo
+      n: choose a literal's notation &middot; u: undo &middot;
+      v, or clicking: select what's shown beside it, whose parts hjkl move between &middot;
+      Esc, or clicking away: select nothing, until an arrow, hjkl or Enter selects it again
     </p>
     <p class="help">
       Replacing: type what goes in place of it, where <code>?</code> stands for what's
