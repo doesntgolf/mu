@@ -6,13 +6,13 @@
   <title>Mu</title>
   <style>
     :root {
-      --bg: #fdfdfc; --fg: #222; --dim: #888; --select: #dbe8ff; --hover: #f0f0ee;
+      --bg: #fdfdfc; --fg: #222; --dim: #888; --select: #dbe8ff; --select-also: #d6f0e0; --hover: #f0f0ee;
       --error: #c62828; --error-bg: #fbeceb; --hole: #e6e6e3; --panel: #f4f4f2; --border: #e2e2de;
       --warning: #a15c00; --warning-bg: #fcf3e3; --mark: #3b74e0;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #1c1c1e; --fg: #e4e4e4; --dim: #8a8a8e; --select: #2d4470; --hover: #2a2a2c;
+        --bg: #1c1c1e; --fg: #e4e4e4; --dim: #8a8a8e; --select: #2d4470; --select-also: #234836; --hover: #2a2a2c;
         --error: #ff7b72; --error-bg: #3a2526; --hole: #3a3a3c; --panel: #252527; --border: #38383b;
         --warning: #e3b341; --warning-bg: #352d1d; --mark: #7aa5ff;
       }
@@ -52,6 +52,8 @@
     .node { border-radius: 3px; }
     .node:hover { background: var(--hover); }
     .node.selected, .node.selected .line { background: var(--select); }
+    /* Selected rows other than the cursor's, which the selection moves from */
+    .node.selected.with-cursor, .node.selected.with-cursor .line { background: var(--select-also); }
     /* Where rows are inserted, before and after the selected one */
     .row-mark { position: absolute; background: var(--mark); border-radius: 1px; pointer-events: none; }
     /* A comment, on a line before what it's on */

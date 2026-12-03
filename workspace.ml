@@ -661,9 +661,8 @@ type menu = {
 
 type state = {
   mutable doc : expr;
-  mutable cursor : path; (* the selected node *)
-  mutable extended : (path * int) option; (* rows selected along with the cursor's, while it's
-                                             there: how many after it, or before if negative *)
+  mutable cursor : path; (* the selected node, the end of the selected rows that moves *)
+  mutable anchor : path option; (* the end of the selected rows that stays put, if there are several *)
   mutable replacing : replacing option;
   mutable message : string;
   mutable undo : expr list;
@@ -834,7 +833,7 @@ let change st root cursor =
   st.undo <- st.doc :: st.undo;
   set st root;
   st.cursor <- valid root cursor;
-  st.extended <- None;
+  st.anchor <- None;
   st.message <- "";
   save st
 
@@ -855,8 +854,8 @@ let rec is_prefix p q =
 (* Starts replacing the selected node, with its text all selected, so typing
    replaces it. A hole's is empty. *)
 let start_replace st =
-  match st.extended with
-  | Some (path, n) when path = st.cursor && n <> 0 -> st.message <- "only one row can be replaced at a time"
+  match st.anchor with
+  | Some _ -> st.message <- "only one row can be replaced at a time"
   | _ ->
     let path = into (root st) st.cursor in
     let text =
@@ -883,8 +882,8 @@ let comment_target root path =
 
 (* Starts writing the comment on the selected node *)
 let start_comment st =
-  match st.extended, comment_target (root st) st.cursor with
-  | Some (path, n), _ when path = st.cursor && n <> 0 -> st.message <- "only one row can be commented at a time"
+  match st.anchor, comment_target (root st) st.cursor with
+  | Some _, _ -> st.message <- "only one row can be commented at a time"
   | _, None -> st.message <- "only expressions have comments"
   | _, Some path ->
     let text = Option.value (comment_on (get untyped (root st) path)) ~default:"" in
@@ -1004,14 +1003,16 @@ let rows_of root path =
     List.concat (List.mapi (fun j child -> if form untyped child = form untyped node then [parent @ [j]] else [])
                    (children untyped (get untyped root parent)))
 
-(* The selected rows: the cursor's, and those it's extended to, in order *)
+(* The selected rows, in order: those from the anchor to the cursor, or else
+   only the cursor's *)
 let selection st =
-  match st.extended with
-  | Some (path, n) when path = st.cursor && n <> 0 ->
-    let rows = rows_of (root st) path in
-    let i = Option.get (List.find_index (( = ) path) rows) in
-    List.filteri (fun j _ -> min i (i + n) <= j && j <= max i (i + n)) rows
-  | _ -> [st.cursor]
+  match st.anchor with
+  | Some anchor ->
+    let rows = rows_of (root st) st.cursor in
+    let index path = Option.get (List.find_index (( = ) path) rows) in
+    let i = index anchor and j = index st.cursor in
+    List.filteri (fun k _ -> min i j <= k && k <= max i j) rows
+  | None -> [st.cursor]
 
 (* The rows that changes to rows are made to: those selected, if there are
    several, or else the row around the cursor *)
@@ -1020,17 +1021,19 @@ let selected_rows st =
   | [_] -> Option.to_list (enclosing_row st)
   | rows -> rows
 
-(* Extends the selection by a row after it, or before it if [d] is
-   negative, or takes one off it, from the row around the cursor *)
+(* Moves the cursor to the row after it, or before it if [d] is negative,
+   keeping the anchor where it is, so the selection grows or shrinks at the
+   cursor's end. It starts from the row around the cursor. *)
 let extend st d =
   match enclosing_row st with
   | None -> st.message <- "not in a row"
   | Some path ->
-    let n = match st.extended with Some (p, n) when p = path && p = st.cursor -> n | _ -> 0 in
-    let i = Option.get (List.find_index (( = ) path) (rows_of (root st) path)) in
-    let n = if 0 <= i + n + d && i + n + d < List.length (rows_of (root st) path) then n + d else n in
-    st.cursor <- path;
-    st.extended <- Some (path, n)
+    let rows = rows_of (root st) path in
+    let anchor = Option.value st.anchor ~default:path in
+    let i = Option.get (List.find_index (( = ) path) rows) + d in
+    let cursor = if 0 <= i && i < List.length rows then List.nth rows i else path in
+    st.cursor <- cursor;
+    st.anchor <- if cursor = anchor then None else Some anchor
 
 (* Moves the rows changes are made to past the row before or after them *)
 let move_rows st earlier =
@@ -1081,9 +1084,9 @@ let move_rows st earlier =
           | Some row -> List.nth rows (index row + d) @ List.drop (List.length row) path
           | None -> path
         in
-        let extended = Option.map (fun (p, n) -> moved p, n) st.extended in
+        let anchor = Option.map moved st.anchor in
         change st root (moved st.cursor);
-        st.extended <- extended
+        st.anchor <- anchor
       | exception Invalid_argument _ -> st.message <- "can't move this here"
     end
 
@@ -1829,7 +1832,12 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
     (* Inline, even for blocks, whose lines are divs within *)
     let el = Dom_html.createSpan doc in
     let classes = ["node"; "form-" ^ form typed node] in
-    let classes = if List.mem path ctx.selected then "selected" :: classes else classes in
+    (* The cursor's row is the selection's moving end, and the rest lighter *)
+    let classes =
+      if not (List.mem path ctx.selected) then classes
+      else if path = st.cursor then "selected" :: classes
+      else "selected" :: "with-cursor" :: classes
+    in
     (* A row is laid out down, on a line of its own, or across. A chain's
        last expression is a row that stays last. *)
     let classes =
@@ -1854,6 +1862,7 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
       Dom_html.stopPropagation ev;
       Option.iter (leave st) st.replacing;
       st.cursor <- path;
+      st.anchor <- None;
       st.message <- ""
     in
     el##.onclick := Dom_html.handler (fun ev -> select ev; !redraw (); Js._false);
@@ -2197,18 +2206,21 @@ let normal_key st key ~shift =
       if last >= 0 && List.nth st.cursor last + d >= 0 then
         move st (List.mapi (fun i x -> if i = last then x + d else x) st.cursor)
   in
+  (* Moving the cursor by itself leaves only its row selected *)
+  let collapse () = st.anchor <- None in
   match key with
   | "ArrowLeft" when shift -> move_rows st true; true
   | "ArrowRight" when shift -> move_rows st false; true
-  | "ArrowLeft" | "h" -> sibling (-1); true
-  | "ArrowRight" | "l" -> sibling 1; true
+  | "ArrowLeft" | "h" -> collapse (); sibling (-1); true
+  | "ArrowRight" | "l" -> collapse (); sibling 1; true
   | "ArrowUp" | "k" ->
+    collapse ();
     begin match chain (root st) st.cursor with
       | Some (top, _) -> st.cursor <- top
       | None -> if last >= 0 then st.cursor <- List.filteri (fun i _ -> i < last) st.cursor
     end;
     true
-  | "ArrowDown" | "j" -> move st (st.cursor @ [0]); true
+  | "ArrowDown" | "j" -> collapse (); move st (st.cursor @ [0]); true
   | "Enter" | "r" -> start_replace st; true
   | "c" -> start_comment st; true
   | "d" | "Delete" | "Backspace" -> delete st; true
@@ -2223,7 +2235,7 @@ let normal_key st key ~shift =
         st.doc <- previous;
         st.undo <- rest;
         st.cursor <- valid (root st) st.cursor;
-        st.extended <- None;
+        st.anchor <- None;
         save st
       | [] -> st.message <- "nothing to undo"
     end;
@@ -2239,7 +2251,7 @@ let () =
   area##.className := Js.string "cell";
   area##setAttribute (Js.string "contenteditable") (Js.string "plaintext-only");
   area##setAttribute (Js.string "spellcheck") (Js.string "false");
-  let st = {doc = program; cursor = []; extended = None; replacing = None; message = ""; undo = []; area; menu = None} in
+  let st = {doc = program; cursor = []; anchor = None; replacing = None; message = ""; undo = []; area; menu = None} in
   redraw := (fun () -> draw st);
   arguments_changed := (fun () -> analysis := None; draw st);
   let composing ev = Js.to_bool (Js.Unsafe.coerce ev)##.isComposing in
