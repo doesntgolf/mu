@@ -1063,7 +1063,7 @@ let completions root path vars expected =
   | _ -> []
 
 (* Whether a character can be in the word being typed *)
-let word_char = function 'a'..'z' | 'A'..'Z' | '0'..'9' | '_' | '.' | '#' | '\'' | '?' -> true | _ -> false
+let word_char = function 'a'..'z' | 'A'..'Z' | '0'..'9' | '_' | '.' | '#' | '&' | '\'' | '?' -> true | _ -> false
 
 (* Where what's chosen goes in what's typed: in place of what's selected, or
    else of the word before the caret, and what to match it against, which is
@@ -2170,6 +2170,71 @@ let arguments_changed = ref (fun () -> ())
    what's being typed in one isn't lost *)
 let argument_inputs : (string list, Dom_html.inputElement Js.t) Hashtbl.t = Hashtbl.create 8
 
+(* The arguments being typed in for a call, while they have the focus, with
+   what can be chosen to type there *)
+let argument_prompt : (string list * replacing) option ref = ref None
+
+(* Whether the editor's being drawn, which takes inputs out and puts them
+   back, and focuses the one that was, which isn't typing moving to it *)
+let drawing = ref false
+
+(* Where each call whose arguments can be typed in is, by its key, as last
+   drawn *)
+let argument_paths : (string list, path) Hashtbl.t = Hashtbl.create 8
+
+(* Which of the arguments in [text] the caret's in: one named, or else the
+   one after how many come before it *)
+let argument_at text caret =
+  let depth = ref 0 and quoted = ref false and start = ref 0 and count = ref 0 in
+  String.iteri (fun i c ->
+      if i < caret then
+        if !quoted then (if c = '"' then quoted := false)
+        else match c with
+          | '"' -> quoted := true
+          | '(' | '[' | '{' -> incr depth
+          | ')' | ']' | '}' -> decr depth
+          | ',' when !depth = 0 -> incr count; start := i + 1
+          | _ -> ())
+    text;
+  let current = String.trim (String.sub text !start (max 0 (caret - !start))) in
+  let rec name i = if i < String.length current && word_char current.[i] && current.[i] <> '.' then name (i + 1) else i in
+  if String.length current > 1 && current.[0] = '.' then `Named (String.sub current 1 (name 1 - 1))
+  else `Positional !count
+
+(* What can be chosen to type for the argument the caret's in, ranked by
+   the type of the function's parameter for it *)
+let argument_completions (r : replacing) =
+  let params = match Option.map (fun ty -> (Type.prune ty).shape) r.own with Some (Function fn) -> fields_of fn.inputs | _ -> [] in
+  let expected =
+    match argument_at r.text r.caret with
+    | `Named name -> List.assoc_opt name params
+    | `Positional i -> List.assoc_opt (label i) params
+  in
+  let named = List.filter_map (fun (name, _) ->
+      if String.for_all (fun c -> '0' <= c && c <= '9') name then None
+      else Some (snippet "argument" ("." ^ name ^ " = _") ~select:"_"))
+      params
+  in
+  r.completions <- named @ completions (E r.before) r.path r.scope (Option.bind expected known_type)
+
+(* A prompt for the arguments for the call at [at]: the variables in scope
+   where the function's defined, which they're read in, and its type *)
+let argument_prompt_for st at text =
+  let root = E st.doc in
+  let fn, scope =
+    match get untyped root at with
+    | Binding _ -> at @ [1], fst (Option.get (split at))
+    | _ -> at, at
+  in
+  let vars = match at_hole root scope with Some (vars, _, _) -> vars | None -> [] in
+  let r = {
+    path = fn; origin = st.cursor; comment = false; before = st.doc; view = Whole; completions = [];
+    scope = vars; own = Option.map Type.instantiate (type_at st.doc fn); choice = 0;
+    text; anchor = String.length text; caret = String.length text;
+  } in
+  argument_completions r;
+  r
+
 let argument_input st key =
   match Hashtbl.find_opt argument_inputs key with
   | Some input -> input
@@ -2184,16 +2249,76 @@ let argument_input st key =
     let own = Dom_html.handler (fun ev -> Dom_html.stopPropagation ev; Js._true) in
     input##.onclick := own;
     input##.ondblclick := own;
+    (* What's typed, and where the caret is, for the prompt *)
+    let read (r : replacing) =
+      r.text <- Js.to_string input##.value;
+      r.anchor <- input##.selectionStart;
+      r.caret <- input##.selectionEnd;
+      argument_completions r
+    in
+    (* The prompt for these arguments, made when they're focused, or else
+       once they're typed in, if focusing them hasn't, and again once the
+       program's changed *)
+    let prompt () =
+      match !argument_prompt with
+      | Some (k, r) when k = key && r.before == st.doc -> Some r
+      | _ ->
+        Option.map (fun at ->
+            let r = argument_prompt_for st at (Js.to_string input##.value) in
+            argument_prompt := Some (key, r);
+            r)
+          (Hashtbl.find_opt argument_paths key)
+    in
     input##.onkeydown := Dom_html.handler (fun ev ->
         Dom_html.stopPropagation ev;
-        let key = Js.Optdef.case ev##.key (fun () -> "") Js.to_string in
-        if key = "Enter" || key = "Escape" then input##blur;
+        let name = Js.Optdef.case ev##.key (fun () -> "") Js.to_string in
+        let prompt = prompt () in
+        match prompt, name with
+        | Some r, ("ArrowDown" | "ArrowUp" | "Tab") when matching r <> [] ->
+          let options = matching r in
+          if name = "Tab" then begin
+            choose_completion r (List.nth options (min r.choice (List.length options - 1)));
+            input##.value := Js.string r.text;
+            input##setSelectionRange r.anchor r.caret;
+            fit ();
+            read r;
+            Hashtbl.replace inputs key r.text;
+            !arguments_changed ()
+          end
+          else begin
+            let count = min shown_completions (List.length options) in
+            r.choice <- (r.choice + (if name = "ArrowDown" then 1 else count - 1)) mod count;
+            !redraw ()
+          end;
+          Js._false
+        | _ ->
+          if name = "Enter" || name = "Escape" then input##blur;
+          Js._true);
+    (* Moving the caret changes which argument it's in *)
+    input##.onkeyup := Dom_html.handler (fun ev ->
+        let name = Js.Optdef.case ev##.key (fun () -> "") Js.to_string in
+        (match prompt () with
+         | Some r when List.mem name ["ArrowLeft"; "ArrowRight"; "Home"; "End"] ->
+           read r;
+           !redraw ()
+         | _ -> ());
         Js._true);
     input##.onfocus := Dom_html.handler (fun _ ->
-        Option.iter (fun r -> leave st r; !redraw ()) st.replacing;
+        if not !drawing then begin
+          Option.iter (fun r -> leave st r) st.replacing;
+          ignore (prompt ());
+          !redraw ()
+        end;
+        Js._true);
+    input##.onblur := Dom_html.handler (fun _ ->
+        if not !drawing then begin
+          argument_prompt := None;
+          !redraw ()
+        end;
         Js._true);
     input##.oninput := Dom_html.handler (fun _ ->
         fit ();
+        Option.iter (fun r -> read r; r.choice <- 0) (prompt ());
         Hashtbl.replace inputs key (Js.to_string input##.value);
         !arguments_changed ();
         Js._true);
@@ -2212,6 +2337,7 @@ let slot st ev path =
       if depth > 0 then el##.style##.marginLeft := Js.string (Printf.sprintf "%dch" (4 + 2 * depth));
       let name = if List.mem path !merged then "" else List.nth key (List.length key - 1) in
       Dom.appendChild el (text (name ^ "("));
+      Hashtbl.replace argument_paths key path;
       Dom.appendChild el (argument_input st key);
       Dom.appendChild el (text ")");
       let returned = Dom_html.createSpan doc in
@@ -2605,11 +2731,11 @@ let draw_row_marks (editor : Dom_html.element Js.t) =
 
 (* The completions matching what's typed in place of a node, as a menu under
    it, with the one picked out highlighted, and how many more there are *)
-let draw_completions st (editor : Dom_html.element Js.t) =
-  match st.replacing with
-  | Some r when not r.comment && matching r <> [] ->
-    let options = matching r in
-    let box = st.area##getBoundingClientRect in
+let draw_completions (editor : Dom_html.element Js.t) (r : replacing) (under : Dom_html.element Js.t) choose =
+  match matching r with
+  | [] -> ()
+  | options ->
+    let box = under##getBoundingClientRect in
     let el = Dom_html.createDiv doc in
     el##.className := Js.string "menu completions";
     el##.style##.top := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.bottom));
@@ -2626,10 +2752,7 @@ let draw_completions st (editor : Dom_html.element Js.t) =
         item##.onmousedown := Dom_html.handler (fun _ -> Js._false);
         item##.onclick := Dom_html.handler (fun ev ->
             Dom_html.stopPropagation ev;
-            read_text st r;
-            choose_completion r c;
-            relive st r;
-            !redraw ();
+            choose c;
             Js._false);
         Dom.appendChild el item)
       (List.take shown_completions options);
@@ -2641,9 +2764,14 @@ let draw_completions st (editor : Dom_html.element Js.t) =
       Dom.appendChild el item
     end;
     Dom.appendChild editor el
-  | _ -> ()
 
-let draw st =
+let rec draw st =
+  if !drawing then () else begin
+    drawing := true;
+    Fun.protect ~finally:(fun () -> drawing := false) (fun () -> draw_now st)
+  end
+
+and draw_now st =
   let {program; problems; warnings; evaluation = values; holes} = analyse st in
   (* What can be chosen to type where the input is, from what the program's
      checked finds at its hole *)
@@ -2732,7 +2860,26 @@ let draw st =
   Option.iter (show_text st) st.replacing;
   draw_row_marks editor;
   draw_menu st editor;
-  draw_completions st editor;
+  (* What can be chosen to type in place of a node, or for a call's arguments *)
+  begin match st.replacing, !argument_prompt with
+    | Some r, _ when not r.comment ->
+      draw_completions editor r st.area (fun c ->
+          read_text st r;
+          choose_completion r c;
+          relive st r;
+          !redraw ())
+    | _, Some (key, r) ->
+      Option.iter (fun (input : Dom_html.inputElement Js.t) ->
+          draw_completions editor r (input :> Dom_html.element Js.t) (fun c ->
+              choose_completion r c;
+              input##.value := Js.string r.text;
+              input##setSelectionRange r.anchor r.caret;
+              argument_completions r;
+              Hashtbl.replace inputs key r.text;
+              !arguments_changed ()))
+        (Hashtbl.find_opt argument_inputs key)
+    | _ -> ()
+  end;
   Option.iter (fun (input, start, stop) ->
       input##focus;
       input##.selectionStart := start;
