@@ -646,14 +646,23 @@ let replace root path list items =
    after it. *)
 type completion = {label : string; insert : string; select : string option; kind : string}
 
+(* Where what's being typed goes in the program as it's typed: all of the
+   text in place of the node it replaces, or else the word being typed, from
+   [start] to [stop] in the text, with the rest read around it, in place of a
+   hole it stands for, or after the node that ends where it starts *)
+type position = Into of path | After of path
+type view = Whole | Word of {start : int; stop : int; at : position}
+
 (* A node being replaced, with the text typed in place of it, or the comment
    on an expression being written *)
 type replacing = {
   path : path; (* where the text goes *)
   origin : path; (* the node replacing began at *)
   comment : bool; (* whether it's a comment *)
-  completions : completion list; (* what can be chosen to type there *)
-  scope : (string * Type.t) list; (* the variables in scope there, with their types *)
+  before : expr; (* the program before, which what's typed is read into as it's typed *)
+  mutable view : view; (* where what's typed goes, as it's read so far *)
+  mutable completions : completion list; (* what can be chosen to type there *)
+  mutable scope : (string * Type.t) list; (* the variables in scope there, with their types *)
   own : Type.t option; (* the type of what's replaced, if it's an expression *)
   mutable choice : int; (* the one of those matching what's typed that's picked out *)
   mutable text : string;
@@ -682,6 +691,9 @@ type state = {
 }
 
 let root st = E st.doc
+
+(* The program as last checked, typed, to look types up in *)
+let last_checked : (expr * path Type.expr) option ref = ref None
 
 (* The part of what's shown beside the program that's selected, if one is,
    in place of a node in it: the slot it's in, and its path there *)
@@ -799,46 +811,60 @@ let rec set_comment comment : tree -> tree = function
 (* [node], with [comment] on it if it has none of its own *)
 let keep_comment comment node = if comment_on node = None then set_comment comment node else node
 
-(* The program with [text] in place of a chain's line at a path, if it reads
-   as lines like it, which go before what followed it. Returns the paths of
-   the lines too. *)
-let fill_lines root path text =
-  let parent, _ = Option.get (split path) in
-  let rest = get untyped root (parent @ [1]) in
-  (* The chain read, with what followed in place of the hole after it, and
-     how many lines it has *)
-  let rec lines node =
-    if chained untyped node then
-      let line, after = match children untyped node with [line; after] -> line, after | _ -> invalid_arg "lines" in
-      let* after, count = lines after in
-      Some (rebuild node [line; after], count + 1)
-    else if hole node then Some (rest, 0)
-    else None
+(* The nodes of what's read, each with its path, from [path], and its span,
+   less [shift], if it's an expression or a pattern *)
+let rec spans path shift (node : fragment) =
+  let here =
+    match node with
+    | E e -> [path, (fst e.loc - shift, snd e.loc - shift)]
+    | P p -> [path, (fst p.loc - shift, snd p.loc - shift)]
+    | _ -> []
   in
-  let read = try Some (strip_node (parse_expr (text ^ " in _"))) with Parsing.Syntax_error _ -> None in
-  match Option.bind read lines with
-  | Some (chain, count) when count > 0 ->
-    (* The comment on the line stays on the first in its place *)
-    let chain = keep_comment (comment_on (get untyped root parent)) chain in
-    Ok (update root parent (fun _ -> chain), List.init count (fun k -> parent @ List.init k (fun _ -> 1) @ [0]))
-  | _ -> Error "this doesn't fit here"
+  here @ List.concat (List.mapi (fun i child -> spans (path @ [i]) shift child) (children untyped node))
 
-(* The program with [text] in place of the node at a path, if it reads as
-   one there, or in a list, as items of it. Each `?` stands for the node, or
-   an entry's value. Its comment stays in its place, on the first item.
-   Returns the paths of what's put there too. *)
-let fill root path text =
-  match get untyped root path with
-  | Binding _ | Bound _ | Declaration _ -> fill_lines root path text
+(* What [text] reads as in place of the node at a path, if it does, with any
+   closing tokens and holes it's missing filled in at its end: the program
+   with it there, the paths of what's put there, and the spans in [text] of
+   the nodes in what's read, by their paths, once each `?` in [text] is
+   spliced as the variable [name]. In a list, it can be several items, and
+   for a chain's line, it can be several lines, which go before what
+   followed it. Each `?` stands for the node, or an entry's value. The
+   node's comment stays in its place, on the first of what's put there. *)
+let read_in root path ~name text =
+  let text = splice text name in
+  let node = get untyped root path in
+  match node with
+  | Binding _ | Bound _ | Declaration _ ->
+    let parent, _ = Option.get (split path) in
+    let rest = get untyped root (parent @ [1]) in
+    (* The lines read, with what followed in place of the hole after them,
+       their paths, and the spans of what's in them *)
+    let rec lines k (node : fragment) =
+      let at = parent @ List.init k (fun _ -> 1) in
+      if chained untyped node then
+        match children untyped node with
+        | [line; after] ->
+          let* after, paths, found = lines (k + 1) after in
+          Some (rebuild (strip_node node) [strip_node line; after], (at @ [0]) :: paths,
+                spans (at @ [0]) 0 line @ found)
+        | _ -> None
+      else if hole node then Some (rest, [], [])
+      else None
+    in
+    begin match Option.bind (read expr_frame text) (fun (_, read) -> lines 0 read) with
+      | Some (chain, (_ :: _ as paths), found) when not (mentions name chain) ->
+        let chain = keep_comment (comment_on (get untyped root parent)) chain in
+        Ok (update root parent (fun _ -> chain), paths, found)
+      | _ -> Error "this doesn't fit here"
+    end
   | node ->
-    let name = unused text in
     let old = match node with Entry (_, value) | Item (_, value) -> value | node -> node in
     let comment = comment_on node and old = set_comment None old in
     let frame, list = slot root path in
-    let read = try frame.items (frame.parse (frame.prefix ^ splice text name ^ frame.suffix)) with Parsing.Syntax_error _ -> None in
-    match read with
-    | Some (_, items) when items <> [] && (list <> None || List.length items = 1) ->
-      let items = List.map (fun item -> substitute name old (strip_node item)) items in
+    let shift = String.length frame.prefix in
+    match Option.bind (read frame (frame.prefix ^ text)) (fun (_, read) -> frame.items read) with
+    | Some (_, read) when read <> [] && (list <> None || List.length read = 1) ->
+      let items = List.map (fun item -> substitute name old (strip_node item)) read in
       let items = match items with first :: rest -> keep_comment comment first :: rest | [] -> [] in
       if List.exists (mentions name) items then Error "`?` can't stand for this there"
       else
@@ -847,8 +873,13 @@ let fill root path text =
           | Some (parent, i) -> List.mapi (fun k _ -> parent @ [i + k]) items
           | None -> [path]
         in
-        Ok (replace root path list items, paths)
+        Ok (replace root path list items, paths, List.concat (List.map2 (fun p item -> spans p shift item) paths read))
     | _ -> Error "this doesn't fit here"
+
+(* The program with [text] in place of the node at a path, as [read_in]
+   reads it, and the paths of what's put there *)
+let fill root path text =
+  Result.map (fun (root, paths, _) -> root, paths) (read_in root path ~name:(unused text) text)
 
 let attempt f = try f () with Invalid_argument _ | Failure _ | Not_found -> None
 
@@ -942,19 +973,15 @@ let expression_at root path =
   | Entry (_, (E _ | P _)) | Item (_, (E _ | P _)) -> Some (path @ [0])
   | _ -> None
 
-(* The variables in scope where the expression or pattern at a path goes,
-   with their types, and the type expected of it, if it's known *)
-let scope_at root path =
-  match Option.bind (expression_at root path) (at_hole root) with
-  | Some (vars, _, expected) ->
-    vars, (match (Type.prune expected).shape with Var _ | Error _ -> None | _ -> Some expected)
-  | None -> [], None
+(* The type expected of what goes somewhere, if it's known: not if it's
+   only a variable, or an error *)
+let known_type expected =
+  match (Type.prune expected).shape with Var _ | Error _ -> None | _ -> Some expected
 
-(* The type of the expression at a path, as the program's checked *)
-let type_at root path =
-  match expression_at root path, locate [] root with
-  | Some path, E located ->
-    let program, _ = check ~vars:prelude.vars located in
+(* The type of the expression at a path in [doc], as it was last checked *)
+let type_at doc path =
+  match expression_at (E doc) path, !last_checked with
+  | Some path, Some (checked, program) when checked == doc ->
     (match find typed (E program) path with Some (E e) -> Some e.ty | _ -> None)
   | _ -> None
 
@@ -1064,10 +1091,12 @@ let type_of_path (r : replacing) base =
 (* The completions matching what's typed: after a variable, or `?`, and a
    field or more, and then a dot, the fields of what's before the dot that
    start with what's after it, each with its type, or else a variable
-   starting with what's typed, or a form whose word or text does *)
+   starting with what's typed, or a form whose word or text does. After a
+   node, where what's typed can't be what goes in a hole, there are none. *)
 let matching (r : replacing) =
   let _, _, word = typing r in
   match String.rindex_opt word '.' with
+  | _ when (match r.view with Word {at = After _; _} -> true | _ -> false) -> []
   | Some i when i > 0 ->
     let base = String.sub word 0 i and partial = String.sub word (i + 1) (String.length word - i - 1) in
     let fields = Option.fold ~none:[] ~some:fields_of (type_of_path r base) in
@@ -1101,6 +1130,71 @@ let choose_completion (r : replacing) c =
   r.caret <- last;
   r.choice <- 0
 
+(* A variable's path, as an expression or a pattern *)
+let rec find_var name path (node : tree) =
+  match node with
+  | E {expr = Var v; _} | P {pat = Var v; _} when v = name -> Some path
+  | _ -> List.find_map Fun.id (List.mapi (fun i child -> find_var name (path @ [i]) child) (children untyped node))
+
+(* The program as what's typed in place of the node at [r.path] makes it so
+   far, and where what's being typed goes in it. The word being typed,
+   around the selection, stands for a hole, if what's typed reads with one
+   there, or else goes after the node that ends where it starts. If what's
+   typed doesn't read either way, or the selection isn't within a word, it's
+   the program before, with all the text in place of the node. *)
+let live (r : replacing) =
+  let root = E r.before and length = String.length r.text in
+  let lo = min r.anchor r.caret and hi = max r.anchor r.caret in
+  let rec back i = if i > 0 && word_char r.text.[i - 1] then back (i - 1) else i in
+  let rec forth i = if i < length && word_char r.text.[i] then forth (i + 1) else i in
+  let start = back lo and stop = forth hi in
+  let before = String.sub r.text 0 start and after = String.sub r.text stop (length - stop) in
+  let name = unused r.text in
+  let mark = unused (r.text ^ " " ^ name) in
+  let read text = try read_in root r.path ~name text with Invalid_argument _ | Failure _ | Not_found -> Error "" in
+  let into () =
+    match read (before ^ " " ^ mark ^ " " ^ after) with
+    | Ok (root, _, _) ->
+      let* at = find_var mark [] root in
+      let blank = function E _ -> E hole_expr | P _ -> P wildcard | node -> node in
+      Some (update root at blank, Into at)
+    | Error _ -> None
+  in
+  let after_node () =
+    let rec ending i = if i > 0 && before.[i - 1] = ' ' then ending (i - 1) else i in
+    let ended = String.sub before 0 (ending (String.length before)) in
+    if ended = "" then None
+    else
+      match read (before ^ after) with
+      | Ok (root, _, found) ->
+        let stop = String.length (splice ended name) in
+        let* at, _ = List.find_opt (fun (_, (_, s)) -> s = stop) found in
+        Some (root, After at)
+      | Error _ -> None
+  in
+  let found = if forth lo < hi then None else match into () with Some found -> Some found | None -> after_node () in
+  match found, expression_at root r.path with
+  | Some (E doc, at), _ -> doc, Word {start; stop; at}
+  | _, Some at ->
+    let blank = function E _ -> E hole_expr | P _ -> P wildcard | node -> node in
+    (match update root at blank with E doc -> doc | _ -> r.before), Whole
+  | _ -> r.before, Whole
+
+(* Where the hole is that what's typed stands for, if there's one: the word
+   being typed's, or what's in place of the node being replaced *)
+let input_hole (r : replacing) =
+  match r.view with
+  | Word {at = Into at; _} -> Some at
+  | Word {at = After _; _} -> None
+  | Whole -> expression_at (E r.before) r.path
+
+(* Reads what's typed in place of a node into the program so far, which is
+   checked with a hole where the input is *)
+let relive st r =
+  let doc, view = live r in
+  r.view <- view;
+  st.doc <- doc
+
 (* Starts replacing the selected node, with its text all selected, so typing
    replaces it. A hole's is empty. *)
 let start_replace st =
@@ -1117,10 +1211,13 @@ let start_replace st =
         String.sub text 0 (snd (List.assoc [0] spans))
       | node -> if hole node then "" else print_at ~comments:false (root st) path
     in
-    let scope, expected = scope_at (root st) path in
-    st.replacing <-
-      Some {path; origin = st.cursor; comment = false; completions = completions (root st) path scope expected;
-            scope; own = type_at (root st) path; choice = 0; text; anchor = 0; caret = String.length text};
+    let r =
+      {path; origin = st.cursor; comment = false; before = st.doc; view = Whole;
+       completions = completions (root st) path [] None; scope = []; own = type_at st.doc path;
+       choice = 0; text; anchor = 0; caret = String.length text}
+    in
+    st.replacing <- Some r;
+    relive st r;
     st.message <- ""
 
 (* The expression the comment on the node at a path is on: an expression's
@@ -1141,7 +1238,8 @@ let start_comment st =
   | _, Some path ->
     let text = Option.value (comment_on (get untyped (root st) path)) ~default:"" in
     st.replacing <-
-      Some {path; origin = st.cursor; comment = true; completions = []; scope = []; own = None; choice = 0;
+      Some {path; origin = st.cursor; comment = true; before = st.doc; view = Whole; completions = []; scope = [];
+            own = None; choice = 0;
             text; anchor = 0; caret = String.length text};
     st.message <- ""
 
@@ -1444,6 +1542,7 @@ let delete st =
    whether it fit. *)
 let finish st r =
   st.replacing <- None;
+  st.doc <- r.before;
   st.cursor <- r.origin;
   if r.comment then begin
     let comment = if String.trim r.text = "" then None else Some r.text in
@@ -1457,12 +1556,13 @@ let finish st r =
       let hole = List.find_opt (fun h -> List.exists (fun p -> is_prefix p h) paths) (holes root) in
       change st root (Option.value hole ~default:(List.hd paths));
       true
-    | Some (Error message) -> st.replacing <- Some r; st.message <- message; false
-    | None -> st.replacing <- Some r; st.message <- "this doesn't fit here"; false
+    | Some (Error message) -> st.replacing <- Some r; relive st r; st.message <- message; false
+    | None -> st.replacing <- Some r; relive st r; st.message <- "this doesn't fit here"; false
 
 (* Stops replacing, leaving the node as it was *)
 let cancel st r =
   st.replacing <- None;
+  st.doc <- r.before;
   st.cursor <- r.origin;
   st.message <- ""
 
@@ -1485,7 +1585,33 @@ let deselect st =
 (* Keys while replacing, other than typing. Returns whether the key was used.
    A comment can have several lines: Shift+Enter is left to the browser,
    which starts one. *)
-let replacing_key st r key ~shift =
+let replacing_key st (r : replacing) key ~shift =
+  let at caret = r.anchor <- caret; r.caret <- caret; relive st r in
+  let delete a b =
+    r.text <- String.sub r.text 0 a ^ String.sub r.text b (String.length r.text - b);
+    at a
+  in
+  let length = String.length r.text in
+  match r.view with
+  (* Past the ends of the word being typed, keys edit and move in the text
+     around it *)
+  | Word {start; stop; _} when r.anchor = r.caret && not r.comment
+                              && (match key with
+                                  | "Backspace" | "ArrowLeft" -> r.caret = start && start > 0
+                                  | "Delete" | "ArrowRight" -> r.caret = stop && stop < length
+                                  | "Home" -> start > 0
+                                  | "End" -> stop < length
+                                  | _ -> false) ->
+    begin match key with
+      | "Backspace" -> delete (start - 1) start
+      | "Delete" -> delete stop (stop + 1)
+      | "ArrowLeft" -> at (start - 1)
+      | "ArrowRight" -> at (stop + 1)
+      | "Home" -> at 0
+      | _ -> at length
+    end;
+    true
+  | _ ->
   match key with
   | "Enter" when shift && r.comment -> false
   | "ArrowDown" | "ArrowUp" when matching r <> [] ->
@@ -1495,6 +1621,7 @@ let replacing_key st r key ~shift =
   | "Tab" when matching r <> [] ->
     let options = matching r in
     choose_completion r (List.nth options (min r.choice (List.length options - 1)));
+    relive st r;
     true
   | "Enter" -> ignore (finish st r); true
   | "Escape" -> cancel st r; true
@@ -2128,6 +2255,12 @@ type context = {
 (* Draws a node, giving [report] its errors and those of the inline nodes
    within it, for the line they're on. A block shows those on each of its own
    lines under it. *)
+(* Whether what's being typed goes after the node at [path] *)
+let typed_after st path =
+  match st.replacing with
+  | Some {comment = false; view = Word {at = After at; _}; _} -> at = path
+  | _ -> false
+
 (* The comment on the expression at [path], on a line of its own before it,
    or in its place, the text typed for it while it's being written *)
 let comment_part st ctx path (node : checked) =
@@ -2151,7 +2284,7 @@ let comment_part st ctx path (node : checked) =
 let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment_drawn = false) path
     (node : checked) : Dom.node Js.t =
   match st.replacing with
-  | Some r when r.path = path && not r.comment ->
+  | Some r when not r.comment && (match r.view with Whole -> r.path = path | Word {at = Into at; _} -> at = path | _ -> false) ->
     ctx.placed <- true;
     (st.area :> Dom.node Js.t)
   | _ ->
@@ -2257,6 +2390,12 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
           let last = i = 1 && chained typed node && not (chained typed child) in
           if List.mem_assoc p ctx.evaluation.slots then Dom.appendChild !line (slot st ctx.evaluation p);
           Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) ~down ~last ~comment_drawn p child);
+          (* What's being typed after what it ends *)
+          if typed_after st p then begin
+            ctx.placed <- true;
+            Dom.appendChild !line (text " ");
+            Dom.appendChild !line st.area
+          end;
           after_block := ends_block child;
           i + 1)
         0 (match inferred st path node with
@@ -2279,6 +2418,9 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
 (* The text typed in place of the node being replaced, and its selection,
    as the browser has them *)
 let read_text st (r : replacing) =
+  (* The text and selection in the browser, of the word being typed, or all
+     of the text *)
+  let start, stop = match r.view with Word {start; stop; _} when not r.comment -> start, stop | _ -> 0, String.length r.text in
   let text = Js.Opt.case st.area##.textContent (fun () -> "") Js.to_string in
   let length = String.length text in
   let offset node offset =
@@ -2291,20 +2433,23 @@ let read_text st (r : replacing) =
   let selection = Dom_html.window##getSelection in
   begin match offset selection##.anchorNode selection##.anchorOffset,
               offset selection##.focusNode selection##.focusOffset with
-    | anchor, caret -> r.anchor <- anchor; r.caret <- caret
-    | exception _ -> r.anchor <- length; r.caret <- length
+    | anchor, caret -> r.anchor <- start + anchor; r.caret <- start + caret
+    | exception _ -> r.anchor <- start + length; r.caret <- start + length
   end;
-  r.text <- text
+  r.text <- String.sub r.text 0 start ^ text ^ String.sub r.text stop (String.length r.text - stop)
 
-(* Puts the text and selection in the browser, and focuses it *)
+(* Puts the text and selection in the browser, of the word being typed, or
+   all of the text, and focuses it *)
 let show_text st (r : replacing) =
+  let first, last = match r.view with Word {start; stop; _} when not r.comment -> start, stop | _ -> 0, String.length r.text in
+  let text = String.sub r.text first (last - first) in
   let current = Js.Opt.case st.area##.textContent (fun () -> "") Js.to_string in
-  if current <> r.text then st.area##.textContent := Js.some (Js.string r.text);
+  if current <> text then st.area##.textContent := Js.some (Js.string text);
   st.area##focus;
   let range = doc##createRange in
-  let length = String.length r.text in
+  let length = String.length text in
   let clamp n = max 0 (min length n) in
-  let start = clamp (min r.anchor r.caret) and stop = clamp (max r.anchor r.caret) in
+  let start = clamp (min r.anchor r.caret - first) and stop = clamp (max r.anchor r.caret - first) in
   begin match Js.Opt.to_option st.area##.firstChild with
     | Some child -> range##setStart child start; range##setEnd child stop
     | None ->
@@ -2320,6 +2465,7 @@ let show_text st (r : replacing) =
 type analysis = {
   of_doc : expr;
   program : path Type.expr;
+  holes : (path * ((string * Type.t) list * Type.t)) list; (* the variables in scope at each hole, and its type *)
   problems : (path * string) list;
   warnings : (path * string) list;
   evaluation : evaluation;
@@ -2357,15 +2503,17 @@ let analyse st =
   match !analysis with
   | Some a when a.of_doc == st.doc -> a
   | _ ->
+    let holes = ref [] in
     let program, errors =
       match locate [] (root st) with
-      | E located -> check ~vars:prelude.vars located
+      | E located -> check ~vars:prelude.vars located ~holes:(fun path vars _ expected -> holes := (path, (vars, expected)) :: !holes)
       | _ -> invalid_arg "analyse"
     in
+    last_checked := Some (st.doc, program);
     let warnings, problems = List.partition (fun (_, problem) -> is_warning problem) errors in
     let described = List.map (fun (path, problem) -> path, Type.describe problem) in
     let a = {
-      of_doc = st.doc; program; problems = described problems; warnings = described warnings;
+      of_doc = st.doc; program; holes = !holes; problems = described problems; warnings = described warnings;
       evaluation = evaluation st.doc program (List.map fst errors);
     } in
     analysis := Some a;
@@ -2480,6 +2628,7 @@ let draw_completions st (editor : Dom_html.element Js.t) =
             Dom_html.stopPropagation ev;
             read_text st r;
             choose_completion r c;
+            relive st r;
             !redraw ();
             Js._false);
         Dom.appendChild el item)
@@ -2495,7 +2644,19 @@ let draw_completions st (editor : Dom_html.element Js.t) =
   | _ -> ()
 
 let draw st =
-  let {program; problems; warnings; evaluation = values; _} = analyse st in
+  let {program; problems; warnings; evaluation = values; holes} = analyse st in
+  (* What can be chosen to type where the input is, from what the program's
+     checked finds at its hole *)
+  Option.iter (fun r ->
+      match input_hole r with
+      | Some at when not r.comment ->
+        Option.iter (fun (vars, expected) ->
+            let root, path = match r.view with Whole -> E r.before, r.path | Word _ -> E st.doc, at in
+            r.scope <- vars;
+            r.completions <- completions root path vars (known_type expected))
+          (List.assoc_opt at holes)
+      | _ -> ())
+    st.replacing;
   (* Beside the program: the values found, or the types, as if found *)
   let evaluation =
     if not !showing_types then values
@@ -2520,6 +2681,11 @@ let draw st =
   if List.mem_assoc [] evaluation.slots then Dom.appendChild editor (slot st evaluation []);
   let pending = ref [] in
   Dom.appendChild editor (render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root);
+  if typed_after st [] then begin
+    ctx.placed <- true;
+    Dom.appendChild editor (text " ");
+    Dom.appendChild editor st.area
+  end;
   if st.replacing <> None && not ctx.placed then Dom.appendChild editor st.area;
   List.iter (fun notice -> Dom.appendChild editor (problem_block false notice)) (List.rev !pending);
   (* What a call returns is shown in its slot if its body's last expression
@@ -2703,7 +2869,10 @@ let () =
     Option.iter (fun r ->
         read_text st r;
         r.choice <- 0;
-        if not r.comment then draw st)
+        if not r.comment then begin
+          relive st r;
+          draw st
+        end)
       st.replacing
   in
   listen "input" (fun ev -> if not (composing ev) then typed (); Js._true);
