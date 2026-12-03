@@ -38,6 +38,8 @@ type ('e, 'p) node =
   | Rest of ('e, 'p) node option (* `..r` in a record, and `..` in a record pattern *)
   | Clause of 'p * 'e
   | Binding of 'p * 'e (* a let's `p = e`, without the body *)
+  | Bound of 'p * 'e (* a bind's `p <- e`, without the body *)
+  | Declaration of string * Annot.t option (* an abstract type's name, or an alias's `t = ty` *)
   | Acc of 'p * 'e (* a recur's accumulator, `p = init` *)
 
 (* How to see the shapes of a tree's nodes, checked or not *)
@@ -73,6 +75,8 @@ let rec strip_node : fragment -> tree = function
   | Rest x -> Rest (Option.map strip_node x)
   | Clause (p, e) -> Clause (strip_pat p, strip e)
   | Binding (p, e) -> Binding (strip_pat p, strip e)
+  | Bound (p, e) -> Bound (strip_pat p, strip e)
+  | Declaration (name, ann) -> Declaration (name, ann)
   | Acc (p, e) -> Acc (strip_pat p, strip e)
 
 (* Fields, with None for the name of each positional one *)
@@ -218,11 +222,10 @@ let parts ?(sugared = false) s node =
         @ [Text ") do "; Part (E body)]
       | The (ann, r) -> [Text "the "; Part (T ann); Text " "] @ parens (has_match r) (E r)
       | With {builder; body} -> [Text "with "; Part (E builder); Text " do "; Part (E body)]
-      | Bind {pat; defn; body} ->
-        [Text "let "; Part (P pat); Text " <- "; Part (E defn); Text " in "; Part (E body)]
+      | Bind {pat; defn; body} -> [Text "let "; Part (Bound (pat, defn)); Text " in "; Part (E body)]
       | Pure r -> Text "pure " :: parens (has_match r) (E r)
-      | Abstract (name, body) -> [Text ("abstract " ^ name ^ " in "); Part (E body)]
-      | Alias (name, ann, body) -> [Text ("type " ^ name ^ " = "); Part (T ann); Text " in "; Part (E body)]
+      | Abstract (name, body) -> [Text "abstract "; Part (Declaration (name, None)); Text " in "; Part (E body)]
+      | Alias (name, ann, body) -> [Text "type "; Part (Declaration (name, Some ann)); Text " in "; Part (E body)]
     end
   | P q ->
     begin match s.of_pat q with
@@ -252,6 +255,9 @@ let parts ?(sugared = false) s node =
   | Clause (q, b) -> [Part (P q); Text " -> "; Part (E b)]
   | Binding (q, d) when sugar s node -> [Part (P q); Part (E d)]
   | Binding (q, d) | Acc (q, d) -> [Part (P q); Text " = "; Part (E d)]
+  | Bound (q, d) -> [Part (P q); Text " <- "; Part (E d)]
+  | Declaration (name, None) -> [Text name]
+  | Declaration (name, Some ann) -> [Text (name ^ " = "); Part (T ann)]
 
 let children s node = List.filter_map (function Part n -> Some n | Text _ -> None) (parts s node)
 
@@ -276,6 +282,8 @@ let form s = function
   | Rest _ -> "rest"
   | Clause _ -> "clause"
   | Binding _ -> "binding"
+  | Bound _ -> "bound"
+  | Declaration _ -> "declaration"
   | Acc _ -> "accumulator"
 
 (* Holes, and wildcards, which are what's missing from a pattern. An entry of
@@ -287,6 +295,11 @@ let rec is_hole s = function
   | _ -> false
 
 let hole node = is_hole untyped node
+
+(* Constructs that bind names for what follows them, a line each, ending in
+   `in`: lets, binds, abstract types and aliases. Their first child is the
+   line, and their second, what follows. *)
+let chained s node = List.mem (form s node) ["let"; "bind"; "abstract"; "alias"]
 
 let rec find s node = function
   | [] -> Some node
@@ -389,10 +402,10 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
         end
       | The _, [T ann; r] -> The (ann, e r)
       | With _, [builder; body] -> With {builder = e builder; body = e body}
-      | Bind _, [P pat; defn; body] -> Bind {pat; defn = e defn; body = e body}
+      | Bind _, [Bound (pat, defn); body] -> Bind {pat; defn; body = e body}
       | Pure _, [r] -> Pure (e r)
-      | Abstract (name, _), [body] -> Abstract (name, e body)
-      | Alias (name, _, _), [T ann; body] -> Alias (name, ann, e body)
+      | Abstract _, [Declaration (name, None); body] -> Abstract (name, e body)
+      | Alias _, [Declaration (name, Some ann); body] -> Alias (name, ann, e body)
       | Var name, [] -> Var name
       | Dep name, [] -> Dep name
       | Literal n, [] -> Literal n
@@ -429,6 +442,9 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
   | Rest None, [] -> Rest None
   | Clause _, [P q; E b] -> Clause (q, b)
   | Binding _, [P q; E d] -> Binding (q, d)
+  | Bound _, [P q; E d] -> Bound (q, d)
+  | Declaration (name, None), [] -> Declaration (name, None)
+  | Declaration (name, Some _), [T ann] -> Declaration (name, Some ann)
   | Acc _, [P q; E init] -> Acc (q, init)
   | _ -> bad ()
 
@@ -526,11 +542,6 @@ let pat_variant_frame = list_frame "#x(" ")" parse_pat "_" (fun read ->
     | Some (Variant ("x", _)) -> Some (Some ([], 0), children untyped read)
     | _ -> None)
 
-let binding_frame = list_frame "let " " in _" parse_expr "_ = _" (fun read ->
-    match shape_of read, children untyped read with
-    | Some (Let {body; _}), [binding; _] when hole (E body) -> Some (Some ([], 0), [binding])
-    | _ -> None)
-
 (* A function written `(x) = e`, as a let's *)
 let lambda_frame = list_frame "let f" " in _" parse_expr "(_) = _" (fun read ->
     match shape_of read, children untyped read with
@@ -567,7 +578,6 @@ let slot root path =
     match get untyped root path with
     | P _ -> pat_frame
     | T _ -> type_frame
-    | Binding _ -> binding_frame
     | E _ when sugared root path -> lambda_frame
     | _ -> expr_frame
   in
@@ -732,26 +742,51 @@ let rec mentions name (node : tree) =
   | E {expr = Var v; _} | P {pat = Var v; _} when v = name -> true
   | _ -> List.exists (mentions name) (children untyped node)
 
+(* The program with [text] in place of a chain's line at a path, if it reads
+   as lines like it, which go before what followed it. Returns the paths of
+   the lines too. *)
+let fill_lines root path text =
+  let parent, _ = Option.get (split path) in
+  let rest = get untyped root (parent @ [1]) in
+  (* The chain read, with what followed in place of the hole after it, and
+     how many lines it has *)
+  let rec lines node =
+    if chained untyped node then
+      let line, after = match children untyped node with [line; after] -> line, after | _ -> invalid_arg "lines" in
+      let* after, count = lines after in
+      Some (rebuild node [line; after], count + 1)
+    else if hole node then Some (rest, 0)
+    else None
+  in
+  let read = try Some (strip_node (parse_expr (text ^ " in _"))) with Parsing.Syntax_error _ -> None in
+  match Option.bind read lines with
+  | Some (chain, count) when count > 0 ->
+    Ok (update root parent (fun _ -> chain), List.init count (fun k -> parent @ List.init k (fun _ -> 1) @ [0]))
+  | _ -> Error "this doesn't fit here"
+
 (* The program with [text] in place of the node at a path, if it reads as
    one there, or in a list, as items of it. Each `?` stands for the node, or
    an entry's value. Returns the paths of what's put there too. *)
 let fill root path text =
-  let name = unused text in
-  let old = match get untyped root path with Entry (_, value) | Item (_, value) -> value | node -> node in
-  let frame, list = slot root path in
-  let read = try frame.items (frame.parse (frame.prefix ^ splice text name ^ frame.suffix)) with Parsing.Syntax_error _ -> None in
-  match read with
-  | Some (_, items) when items <> [] && (list <> None || List.length items = 1) ->
-    let items = List.map (fun item -> substitute name old (strip_node item)) items in
-    if List.exists (mentions name) items then Error "`?` can't stand for this there"
-    else
-      let paths =
-        match list with
-        | Some (parent, i) -> List.mapi (fun k _ -> parent @ [i + k]) items
-        | None -> [path]
-      in
-      Ok (replace root path list items, paths)
-  | _ -> Error "this doesn't fit here"
+  match get untyped root path with
+  | Binding _ | Bound _ | Declaration _ -> fill_lines root path text
+  | node ->
+    let name = unused text in
+    let old = match node with Entry (_, value) | Item (_, value) -> value | node -> node in
+    let frame, list = slot root path in
+    let read = try frame.items (frame.parse (frame.prefix ^ splice text name ^ frame.suffix)) with Parsing.Syntax_error _ -> None in
+    match read with
+    | Some (_, items) when items <> [] && (list <> None || List.length items = 1) ->
+      let items = List.map (fun item -> substitute name old (strip_node item)) items in
+      if List.exists (mentions name) items then Error "`?` can't stand for this there"
+      else
+        let paths =
+          match list with
+          | Some (parent, i) -> List.mapi (fun k _ -> parent @ [i + k]) items
+          | None -> [path]
+        in
+        Ok (replace root path list items, paths)
+    | _ -> Error "this doesn't fit here"
 
 let attempt f = try f () with Invalid_argument _ | Failure _ | Not_found -> None
 
@@ -786,7 +821,15 @@ let start_replace st =
   | Some (path, n) when path = st.cursor && n <> 0 -> st.message <- "only one row can be replaced at a time"
   | _ ->
     let path = into (root st) st.cursor in
-    let text = if hole (get untyped (root st) path) then "" else print_at (root st) path in
+    let text =
+      match get untyped (root st) path with
+      | Binding _ | Bound _ | Declaration _ ->
+        (* A chain's line, as it's written, from its keyword *)
+        let parent, _ = Option.get (split path) in
+        let text, spans = print_spans_at (root st) parent in
+        String.sub text 0 (snd (List.assoc [0] spans))
+      | node -> if hole node then "" else print_at (root st) path
+    in
     st.replacing <- Some {path; origin = st.cursor; text; anchor = 0; caret = String.length text};
     st.message <- ""
 
@@ -858,40 +901,48 @@ let choice_label = function
   | Some (name, fields) -> String.concat "." (name :: fields)
 
 (* Rows are a record's entries, a match's clauses, a recur's accumulators,
-   and the bindings of a chain of lets, which can be rearranged *)
-let is_row = function Entry _ | Clause _ | Binding _ | Acc _ -> true | _ -> false
+   and the lines of a chain of constructs like lets, which can be
+   rearranged, and the expression that ends the chain *)
+let is_row = function Entry _ | Clause _ | Binding _ | Bound _ | Declaration _ | Acc _ -> true | _ -> false
+
+(* Whether the node at a path is a chain's last expression, a row that stays
+   last *)
+let last_of_chain root path =
+  match split path with
+  | Some (parent, 1) -> chained untyped (get untyped root parent) && not (chained untyped (get untyped root path))
+  | _ -> false
 
 (* The innermost row at or around the cursor *)
 let enclosing_row st =
   let rec go path =
-    if is_row (get untyped (root st) path) then Some path
+    if is_row (get untyped (root st) path) || last_of_chain (root st) path then Some path
     else Option.bind (split path) (fun (parent, _) -> go parent)
   in
   go st.cursor
 
-(* A chain of lets, each the body of the one before, is drawn as rows: the
-   bindings, and then the body of the last. If the node at a path is in one,
-   the path of the outermost let, and of each row. *)
+(* A chain of constructs like lets, each what follows the one before, is
+   drawn as rows: their lines, and then the last expression. If the node at a
+   path is in one, the path of the outermost construct, and of each row. *)
 let chain root path =
-  let is_let path = form untyped (get untyped root path) = "let" in
+  let is_chained path = chained untyped (get untyped root path) in
   let rec top path =
     match split path with
-    | Some (parent, 1) when is_let parent -> top parent
+    | Some (parent, 1) when is_chained parent -> top parent
     | _ -> path
   in
-  let rec rows path = if is_let path then (path @ [0]) :: rows (path @ [1]) else [path] in
+  let rec rows path = if is_chained path then (path @ [0]) :: rows (path @ [1]) else [path] in
   match split path with
-  | Some (parent, _) when is_let parent -> let top = top parent in Some (top, rows top)
+  | Some (parent, _) when is_chained parent -> let top = top parent in Some (top, rows top)
   | _ -> None
 
 (* The rows a row is one of, in order: the items of its list of its form, or
-   the bindings of the chain of lets it's in *)
+   the rows of the chain it's in *)
 let rows_of root path =
-  let node = get untyped root path in
-  let parent, _ = Option.get (split path) in
-  match node, chain root path with
-  | Binding _, Some (_, rows) -> all_but_last rows
-  | _ ->
+  match chain root path with
+  | Some (_, rows) -> rows
+  | None ->
+    let node = get untyped root path in
+    let parent, _ = Option.get (split path) in
     List.concat (List.mapi (fun j child -> if form untyped child = form untyped node then [parent @ [j]] else [])
                    (children untyped (get untyped root parent)))
 
@@ -932,15 +983,39 @@ let move_rows st earlier =
     let index path = Option.get (List.find_index (( = ) path) rows) in
     let lo = index (List.hd selected) and hi = index (List.nth selected (List.length selected - 1)) in
     let d = if earlier then -1 else 1 in
-    if 0 <= lo + d && hi + d < List.length rows then begin
-      (* The row next to them swaps places with each in turn, to the other side *)
-      let order = List.init (hi - lo + 1) (fun k -> if earlier then lo + k else hi - k) in
-      let swap root j =
-        let a = List.nth rows j and b = List.nth rows (j + d) in
-        let x = get untyped root a and y = get untyped root b in
-        update (update root a (fun _ -> y)) b (fun _ -> x)
+    let last = List.length rows - 1 in
+    (* A chain's last expression stays last *)
+    let ends_chain = chain (root st) (List.hd selected) <> None && (hi = last || hi + d = last) in
+    if 0 <= lo + d && hi + d <= last && not ends_chain then begin
+      let moved_rows () =
+        match chain (root st) (List.hd selected) with
+        | Some (top, _) ->
+          (* The lines, rebuilt in their new order, around the last expression *)
+          let rec lines node =
+            if chained untyped node then
+              let rest, body = lines (List.nth (children untyped node) 1) in
+              node :: rest, body
+            else [], node
+          in
+          let lines, body = lines (get untyped (root st) top) in
+          let source j =
+            if earlier then (if lo - 1 <= j && j < hi then j + 1 else if j = hi then lo - 1 else j)
+            else if lo < j && j <= hi + 1 then j - 1 else if j = lo then hi + 1 else j
+          in
+          let lines = List.init (List.length lines) (fun j -> List.nth lines (source j)) in
+          let rebuilt = List.fold_right (fun line body -> rebuild line [List.hd (children untyped line); body]) lines body in
+          update (root st) top (fun _ -> rebuilt)
+        | None ->
+          (* The row next to them swaps places with each in turn, to the other side *)
+          let order = List.init (hi - lo + 1) (fun k -> if earlier then lo + k else hi - k) in
+          let swap root j =
+            let a = List.nth rows j and b = List.nth rows (j + d) in
+            let x = get untyped root a and y = get untyped root b in
+            update (update root a (fun _ -> y)) b (fun _ -> x)
+          in
+          List.fold_left swap (root st) order
       in
-      match List.fold_left swap (root st) order with
+      match moved_rows () with
       | root ->
         (* The cursor goes with its row, and so does the selection *)
         let moved path =
@@ -956,12 +1031,14 @@ let move_rows st earlier =
 
 let expr_of = function E e -> e | _ -> invalid_arg "expr_of"
 
-(* The program without a row. A binding goes with the rest of its let,
-   leaving the let's body. *)
+(* The program without a row. A chain's line goes with the rest of its
+   construct, leaving what follows it, and its last expression leaves a
+   hole. *)
 let without_row root path =
   let parent, i = Option.get (split path) in
   match get untyped root path with
-  | Binding _ -> update root parent (fun _ -> get untyped root (parent @ [1]))
+  | Binding _ | Bound _ | Declaration _ -> update root parent (fun _ -> get untyped root (parent @ [1]))
+  | E _ -> update root path (fun _ -> E hole_expr)
   | _ -> remove root parent i
 
 (* Deletes rows, in order, from the last, so the paths of those before stay
@@ -977,7 +1054,7 @@ let delete_rows st paths =
     let is_row path = Option.map (form untyped) (find untyped after path) = Some (form untyped node) in
     let cursor =
       match node with
-      | Binding _ -> Some parent
+      | Binding _ | Bound _ | Declaration _ -> Some parent
       | _ -> List.find_opt is_row (first :: if i > 0 then [parent @ [i - 1]] else [])
     in
     change st after (Option.value cursor ~default:parent)
@@ -995,33 +1072,36 @@ let insert_row st after =
   | [] -> st.message <- "not in a row"
   | rows ->
     let path = if after then List.nth rows (List.length rows - 1) else List.hd rows in
-    let root = root st in
-    let parent, i = Option.get (split path) in
-    let fresh body = E {Expr.expr = Let {pat = wildcard; defn = hole_expr; body = expr_of body}; loc = ()} in
-    let inserted =
-      attempt (fun () ->
-          match get untyped root path with
-          | Binding _ ->
-            if after then Some (update root (parent @ [1]) fresh, parent @ [1; 0])
-            else Some (update root parent fresh, parent @ [0])
-          | _ ->
-            let* frame, _, _ = list_of (get untyped root parent) in
-            let* row = template frame in
-            let j = if after then i + 1 else i in
-            let root =
-              update root parent (fun node ->
-                  let cs = children untyped node in
-                  rebuild node (List.take j cs @ [row] @ List.drop j cs))
-            in
-            Some (root, parent @ [j]))
-    in
-    match inserted with
-    | None -> st.message <- "can't insert a row here"
-    | Some (root, row) ->
-      change st root row;
-      Option.iter (fun h -> st.cursor <- h)
-        (List.find_opt (is_prefix row) (holes (E st.doc)));
-      start_replace st
+    if after && last_of_chain (root st) path then st.message <- "nothing can go after the last expression"
+    else
+      let root = root st in
+      let parent, i = Option.get (split path) in
+      let fresh body = E {Expr.expr = Let {pat = wildcard; defn = hole_expr; body = expr_of body}; loc = ()} in
+      let inserted =
+        attempt (fun () ->
+            match get untyped root path with
+            | Binding _ | Bound _ | Declaration _ ->
+              if after then Some (update root (parent @ [1]) fresh, parent @ [1; 0])
+              else Some (update root parent fresh, parent @ [0])
+            | E _ -> Some (update root path fresh, path @ [0])
+            | _ ->
+              let* frame, _, _ = list_of (get untyped root parent) in
+              let* row = template frame in
+              let j = if after then i + 1 else i in
+              let root =
+                update root parent (fun node ->
+                    let cs = children untyped node in
+                    rebuild node (List.take j cs @ [row] @ List.drop j cs))
+              in
+              Some (root, parent @ [j]))
+      in
+      match inserted with
+      | None -> st.message <- "can't insert a row here"
+      | Some (root, row) ->
+        change st root row;
+        Option.iter (fun h -> st.cursor <- h)
+          (List.find_opt (is_prefix row) (holes (E st.doc)));
+        start_replace st
 
 (* Replaces the selected node with a hole, or removes it from its list if
    it's a row, a named item, or already a hole *)
@@ -1093,7 +1173,7 @@ let replacing_key st r key =
 (* Layout. Blocks span several lines; everything else is inline. *)
 let rec is_block node =
   match form typed node with
-  | "let" | "abstract" | "alias" | "recur" -> true
+  | "let" | "bind" | "abstract" | "alias" | "recur" -> true
   | "match" -> List.length (children typed node) > 2 || List.exists is_block (children typed node)
   | _ -> List.exists is_block (children typed node)
 
@@ -1109,13 +1189,13 @@ let line_break node i child =
   let last = i = List.length (children typed node) - 1 in
   let when_ cond break = if cond then Some break else None in
   match form typed node with
-  | "let" | "abstract" | "alias" -> when_ last (Ends_line false)
+  | "let" | "bind" | "abstract" | "alias" -> when_ last (Ends_line false)
   | "recur" -> when_ last (Ends_line true)
   | "match" -> when_ (i > 0) (Starts_line true)
   | "record" | "variant" -> when_ (i > 0) (Starts_line false)
   | "apply" -> when_ (i > 1) (Starts_line false)
   (* Other blocks can start on the same line, and break within *)
-  | _ -> when_ (last && List.mem (form typed child) ["let"; "abstract"; "alias"]) (Ends_line true)
+  | _ -> when_ (last && List.mem (form typed child) ["let"; "bind"; "abstract"; "alias"]) (Ends_line true)
 
 let closing_break node =
   match form typed node with
@@ -1183,8 +1263,7 @@ let body_index params deps = List.length params + Option.fold ~none:0 ~some:(fun
 (* The last expression of a chain of lets *)
 let rec final path (e : path Type.expr) =
   match e.expr with
-  | Let {body; _} | Alias (_, _, body) -> final (path @ [1]) body
-  | Abstract (_, body) -> final (path @ [0]) body
+  | Let {body; _} | Abstract (_, body) | Alias (_, _, body) -> final (path @ [1]) body
   | _ -> path
 
 (* The slots of a chain of lets at [path], [depth] calls in, within the
@@ -1211,8 +1290,7 @@ let rec layout key depth path (e : path Type.expr) =
       | _ -> [path @ [0], (Value, depth)]
     in
     here @ layout key depth (path @ [1]) body
-  | Abstract (_, body) -> layout key depth (path @ [0]) body
-  | Alias (_, _, body) -> layout key depth (path @ [1]) body
+  | Abstract (_, body) | Alias (_, _, body) -> layout key depth (path @ [1]) body
   | _ -> slot path "" e.ty e path
 
 (* The types beside a chain of lets at [path], [depth] functions in: what
@@ -1233,8 +1311,7 @@ let rec type_layout depth path (e : path Type.expr) =
       | names -> List.map (fun (name, ty) -> Some name, ty) names
     in
     ((path @ [0], (Value, depth)), bound) :: within defn (path @ [0; 1]) @ type_layout depth (path @ [1]) body
-  | Abstract (_, body) -> type_layout depth (path @ [0]) body
-  | Alias (_, _, body) -> type_layout depth (path @ [1]) body
+  | Abstract (_, body) | Alias (_, _, body) -> type_layout depth (path @ [1]) body
   | _ -> ((path, (Value, depth)), [None, e.ty]) :: within e path
 
 (* The types beside the program, as if they were values found. Each slot
@@ -1426,8 +1503,7 @@ let evaluation doc (program : path Type.expr) errors =
                 Runtime.after (call sc env path defn (path @ [0; 1]) (path @ [0])) (fun () ->
                     go sc env' (path @ [1]) body ~ty))
           | None -> result sc (final path e) ty Runtime.hole)
-    | Abstract (_, body) -> go sc env (path @ [0]) body ~ty
-    | Alias (_, _, body) -> go sc env (path @ [1]) body ~ty
+    | Abstract (_, body) | Alias (_, _, body) -> go sc env (path @ [1]) body ~ty
     | _ ->
       Runtime.after (Runtime.eval ~cache:sc.cache ~literals:sc.literals env e) (fun value ->
           Runtime.after (result sc path ty value) (fun () -> call sc env path e path path))
@@ -1643,7 +1719,7 @@ type context = {
 (* Draws a node, giving [report] its errors and those of the inline nodes
    within it, for the line they're on. A block shows those on each of its own
    lines under it. *)
-let rec render st ctx ~report ?sugared ?(down = false) path (node : checked) : Dom.node Js.t =
+let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) path (node : checked) : Dom.node Js.t =
   match st.replacing with
   | Some r when r.path = path ->
     ctx.placed <- true;
@@ -1654,10 +1730,13 @@ let rec render st ctx ~report ?sugared ?(down = false) path (node : checked) : D
     let el = Dom_html.createSpan doc in
     let classes = ["node"; "form-" ^ form typed node] in
     let classes = if List.mem path ctx.selected then "selected" :: classes else classes in
-    (* A row is laid out down, on a line of its own, or across *)
+    (* A row is laid out down, on a line of its own, or across. A chain's
+       last expression is a row that stays last. *)
     let classes =
       match node with
-      | Entry _ | Clause _ | Binding _ | Acc _ -> (if down then "row-down" else "row-across") :: classes
+      | Entry _ | Clause _ | Binding _ | Bound _ | Declaration _ | Acc _ ->
+        (if down then "row-down" else "row-across") :: classes
+      | _ when last -> "row-down" :: "row-last" :: classes
       | _ -> classes
     in
     let here = List.filter_map (fun (p, msg) -> if p = path then Some msg else None) in
@@ -1723,8 +1802,9 @@ let rec render st ctx ~report ?sugared ?(down = false) path (node : checked) : D
           put g (List.nth breaks i);
           let p = path @ [i] in
           if List.mem_assoc p ctx.evaluation.slots then Dom.appendChild !line (slot st ctx.evaluation p);
-          let down = match child with Binding _ -> true | Acc _ -> false | _ -> block in
-          Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) ~down p child);
+          let down = match child with Binding _ | Bound _ | Declaration _ -> true | Acc _ -> false | _ -> block in
+          let last = i = 1 && chained typed node && not (chained typed child) in
+          Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) ~down ~last p child);
           after_block := is_block child;
           i + 1)
         0 (match inferred st path node with
@@ -1868,7 +1948,7 @@ let draw_menu st (editor : Dom_html.element Js.t) =
 
 (* Lines where `o` and `O` insert rows, before and after the selected rows:
    on either side of them if rows go across, or above and below them if they
-   go down *)
+   go down. Nothing goes after a chain's last expression. *)
 let draw_row_marks (editor : Dom_html.element Js.t) =
   let rows = editor##querySelectorAll (Js.string ".node.selected.row-down, .node.selected.row-across") in
   if rows##.length > 0 then begin
@@ -1893,9 +1973,10 @@ let draw_row_marks (editor : Dom_html.element Js.t) =
       el##.style##.height := px height;
       Dom.appendChild editor el
     in
-    if Js.to_bool ((row 0)##.classList##contains (Js.string "row-down")) then begin
+    let has k name = Js.to_bool ((row k)##.classList##contains (Js.string name)) in
+    if has 0 "row-down" then begin
       mark left (top -. 1.) (right -. left) 2.;
-      mark left (bottom -. 1.) (right -. left) 2.
+      if not (has (rows##.length - 1) "row-last") then mark left (bottom -. 1.) (right -. left) 2.
     end
     else begin
       mark (left -. 2.) top 2. (bottom -. top);
