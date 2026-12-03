@@ -1195,9 +1195,9 @@ module Type = struct
     deps : t; (* dependencies of the innermost function *)
     consts : string list; (* the variables known before running *)
     report : 'loc -> error -> unit;
-    (* Given each hole and wildcard's location, the variables known before
-       running in scope there, and the type expected of it *)
-    holes : ('loc -> (string * t) list -> t -> unit) option;
+    (* Given each hole and wildcard's location, the variables in scope there,
+       those of them known before running, and the type expected of it *)
+    holes : ('loc -> (string * t) list -> (string * t) list -> t -> unit) option;
     inferred : 'loc inferred list ref; (* literals written without notations, last first *)
   }
 
@@ -1205,16 +1205,16 @@ module Type = struct
      enough that only one of the notations [known] where it's written fits *)
   and 'loc inferred = {literal : literal; ty : t; known : (string * t) list; at : 'loc}
 
+  (* The variables in scope, each once, the innermost first *)
+  let visible scope =
+    List.fold_left (fun acc (name, ty) -> if List.mem_assoc name acc then acc else acc @ [name, ty]) [] scope.vars
+
   (* The variables known before running in scope, each once *)
-  let known scope =
-    let visible = List.fold_left (fun acc (name, ty) ->
-        if List.mem_assoc name acc then acc else acc @ [name, ty]) [] scope.vars
-    in
-    List.filter (fun (name, _) -> List.mem name scope.consts) visible
+  let known scope = List.filter (fun (name, _) -> List.mem name scope.consts) (visible scope)
 
   (* Tells [scope.holes] of a hole or wildcard *)
   let hole scope loc expected =
-    Option.iter (fun holes -> holes loc (known scope) expected) scope.holes
+    Option.iter (fun holes -> holes loc (visible scope) (known scope) expected) scope.holes
 
   (* [scope] with [binds] in it, which are known before running if [const] *)
   let within scope ~const binds =

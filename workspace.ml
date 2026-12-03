@@ -640,12 +640,22 @@ let replace root path list items =
 
 (* Replacing *)
 
+(* What can be chosen to type in place of a node: a variable in scope, or a
+   form, with holes for what goes in it. Choosing one puts [insert] in place
+   of the word being typed, with [select] selected in it, or else the caret
+   after it. *)
+type completion = {label : string; insert : string; select : string option; kind : string}
+
 (* A node being replaced, with the text typed in place of it, or the comment
    on an expression being written *)
 type replacing = {
   path : path; (* where the text goes *)
   origin : path; (* the node replacing began at *)
   comment : bool; (* whether it's a comment *)
+  completions : completion list; (* what can be chosen to type there *)
+  scope : (string * Type.t) list; (* the variables in scope there, with their types *)
+  own : Type.t option; (* the type of what's replaced, if it's an expression *)
+  mutable choice : int; (* the one of those matching what's typed that's picked out *)
   mutable text : string;
   mutable anchor : int; (* the selection in the text, from anchor to caret *)
   mutable caret : int;
@@ -866,6 +876,180 @@ let rec is_prefix p q =
   | a :: p, b :: q -> a = b && is_prefix p q
   | _ -> false
 
+(* What the checker finds at the node at a path, in place of which there's
+   a hole or a wildcard: the variables in scope there, those of them known
+   before running, and the type expected of it *)
+let at_hole root path =
+  let blank = update root path (function E _ -> E hole_expr | P _ -> P wildcard | node -> node) in
+  let found = ref None in
+  begin match locate [] blank with
+    | E located ->
+      ignore (check ~vars:prelude.vars located ~holes:(fun loc vars known expected ->
+          if loc = path then found := Some (vars, known, expected)))
+    | _ -> ()
+  end;
+  !found
+
+(* The forms that can go in each kind of place, each with what to type for
+   it, a word it's known by, and what in that's selected to type over *)
+let snippet ?select key insert = {label = insert; insert; select; kind = key}
+
+let expression_forms = [
+  snippet "let" "let _ = _ in _" ~select:"_";
+  snippet "fun" "fun(_) -> _" ~select:"_";
+  snippet "match" "_ [_ -> _]" ~select:"_";
+  snippet "record" "{_}" ~select:"_";
+  snippet "tag" "#tag" ~select:"tag";
+  snippet "tag" "#tag(_)" ~select:"tag";
+  snippet "roll" "&_" ~select:"_";
+  snippet "recur" "recur go(_ <- _) do _" ~select:"go";
+  snippet "the" "the {} _" ~select:"{}";
+  snippet "abstract" "abstract T in _" ~select:"T";
+  snippet "type" "type T = {} in _" ~select:"T";
+  snippet "with" "with _ do _" ~select:"_";
+  snippet "pure" "pure _" ~select:"_";
+]
+
+let pattern_forms = [
+  snippet "record" "{_}" ~select:"_";
+  snippet "tag" "#tag" ~select:"tag";
+  snippet "tag" "#tag(_)" ~select:"tag";
+  snippet "roll" "&_" ~select:"_";
+  snippet "or" "_ or _" ~select:"_";
+  snippet "as" "_ as name" ~select:"_";
+  snippet "the" "the {} _" ~select:"{}";
+]
+
+let type_forms = [
+  snippet "record" "{}";
+  snippet "variant" "[#tag]" ~select:"tag";
+  snippet "fun" "fun({}) -> {}" ~select:"{}";
+  snippet "rec" "rec 'r. [#tag('r)]" ~select:"tag";
+]
+
+let line_forms = [
+  snippet "let" "let _ = _" ~select:"_";
+  snippet "bind" "let _ <- _" ~select:"_";
+  snippet "abstract" "abstract T" ~select:"T";
+  snippet "type" "type T = {}" ~select:"T";
+]
+
+(* The expression at a path, or an entry's or item's value, if there's one *)
+let expression_at root path =
+  match get untyped root path with
+  | E _ -> Some path
+  | Entry (_, E _) | Item (_, E _) -> Some (path @ [0])
+  | _ -> None
+
+(* The variables in scope where the expression at a path goes, with their
+   types *)
+let scope_at root path =
+  match Option.bind (expression_at root path) (at_hole root) with Some (vars, _, _) -> vars | None -> []
+
+(* The type of the expression at a path, as the program's checked *)
+let type_at root path =
+  match expression_at root path, locate [] root with
+  | Some path, E located ->
+    let program, _ = check ~vars:prelude.vars located in
+    (match find typed (E program) path with Some (E e) -> Some e.ty | _ -> None)
+  | _ -> None
+
+(* What can be chosen to type in place of the node at a path: the forms that
+   can go there, and where an expression goes, the variables in scope [vars],
+   the program's before the forms, innermost first, and the prelude's after *)
+let completions root path vars =
+  let with_variables forms =
+    let variable kind name = {label = name; insert = name; select = None; kind} in
+    let from_prelude name = List.mem_assoc name prelude.vars in
+    List.map (variable "variable") (List.filter (fun name -> not (from_prelude name)) vars)
+    @ forms
+    @ List.map (variable "prelude") (List.filter from_prelude vars)
+  in
+  let named = snippet "entry" ".name = _" ~select:"name" in
+  match get untyped root path with
+  | E _ -> with_variables expression_forms
+  | Entry (_, E _) | Item (_, E _) -> with_variables (named :: expression_forms)
+  | P _ | Entry (_, P _) -> pattern_forms
+  | T _ -> type_forms
+  | Binding _ | Bound _ | Declaration _ -> line_forms
+  | Clause _ -> [snippet "clause" "_ -> _" ~select:"_"]
+  | Acc _ -> [snippet "accumulator" "_ = _" ~select:"_"]
+  | _ -> []
+
+(* Whether a character can be in the word being typed *)
+let word_char = function 'a'..'z' | 'A'..'Z' | '0'..'9' | '_' | '.' | '#' | '\'' | '?' -> true | _ -> false
+
+(* Where what's chosen goes in what's typed: in place of what's selected, or
+   else of the word before the caret, and what to match it against, which is
+   nothing for what's selected *)
+let typing (r : replacing) =
+  let start = min r.anchor r.caret and stop = max r.anchor r.caret in
+  if start < stop then start, stop, ""
+  else
+    let rec back i = if i > 0 && word_char r.text.[i - 1] then back (i - 1) else i in
+    let start = back stop in
+    start, stop, String.sub r.text start (stop - start)
+
+(* How many of the completions matching what's typed are shown *)
+let shown_completions = 12
+
+(* The fields of a record type, each once *)
+let fields_of ty =
+  match Type.row_of `Record ty with
+  | Some row ->
+    List.fold_left (fun acc (name, ty) -> if List.mem_assoc name acc then acc else acc @ [name, ty])
+      [] (fst (Type.flatten `Record row))
+  | None -> []
+
+(* The type of [base], a variable, or `?` for what's replaced, and then
+   fields of it, each of the one before *)
+let type_of_path (r : replacing) base =
+  match String.split_on_char '.' base with
+  | first :: fields ->
+    let start = if first = "?" then r.own else List.assoc_opt first r.scope in
+    List.fold_left (fun ty field -> Option.bind ty (fun ty -> List.assoc_opt field (fields_of ty))) start fields
+  | [] -> None
+
+(* The completions matching what's typed: after a variable, or `?`, and a
+   field or more, and then a dot, the fields of what's before the dot that
+   start with what's after it, each with its type, or else a variable
+   starting with what's typed, or a form whose word or text does *)
+let matching (r : replacing) =
+  let _, _, word = typing r in
+  match String.rindex_opt word '.' with
+  | Some i when i > 0 ->
+    let base = String.sub word 0 i and partial = String.sub word (i + 1) (String.length word - i - 1) in
+    let fields = Option.fold ~none:[] ~some:fields_of (type_of_path r base) in
+    List.filter_map (fun (name, ty) ->
+        if String.starts_with ~prefix:partial name then
+          Some {label = "." ^ name; insert = base ^ "." ^ name; select = None; kind = Type.show ty}
+        else None)
+      fields
+  | _ ->
+    List.filter (fun c ->
+        String.starts_with ~prefix:word c.insert
+        || (c.kind <> "variable" && c.kind <> "prelude" && String.starts_with ~prefix:word c.kind))
+      r.completions
+
+(* Puts what's chosen in what's typed *)
+let choose_completion (r : replacing) c =
+  let start, stop, _ = typing r in
+  r.text <- String.sub r.text 0 start ^ c.insert ^ String.sub r.text stop (String.length r.text - stop);
+  let first, last =
+    match c.select with
+    | Some s ->
+      let rec find i =
+        if i + String.length s > String.length c.insert then None
+        else if String.sub c.insert i (String.length s) = s then Some i
+        else find (i + 1)
+      in
+      (match find 0 with Some i -> start + i, start + i + String.length s | None -> start + String.length c.insert, start + String.length c.insert)
+    | None -> start + String.length c.insert, start + String.length c.insert
+  in
+  r.anchor <- first;
+  r.caret <- last;
+  r.choice <- 0
+
 (* Starts replacing the selected node, with its text all selected, so typing
    replaces it. A hole's is empty. *)
 let start_replace st =
@@ -882,7 +1066,10 @@ let start_replace st =
         String.sub text 0 (snd (List.assoc [0] spans))
       | node -> if hole node then "" else print_at ~comments:false (root st) path
     in
-    st.replacing <- Some {path; origin = st.cursor; comment = false; text; anchor = 0; caret = String.length text};
+    let scope = scope_at (root st) path in
+    st.replacing <-
+      Some {path; origin = st.cursor; comment = false; completions = completions (root st) path (List.map fst scope);
+            scope; own = type_at (root st) path; choice = 0; text; anchor = 0; caret = String.length text};
     st.message <- ""
 
 (* The expression the comment on the node at a path is on: an expression's
@@ -902,7 +1089,9 @@ let start_comment st =
   | _, None -> st.message <- "only expressions have comments"
   | _, Some path ->
     let text = Option.value (comment_on (get untyped (root st) path)) ~default:"" in
-    st.replacing <- Some {path; origin = st.cursor; comment = true; text; anchor = 0; caret = String.length text};
+    st.replacing <-
+      Some {path; origin = st.cursor; comment = true; completions = []; scope = []; own = None; choice = 0;
+            text; anchor = 0; caret = String.length text};
     st.message <- ""
 
 (* Choosing a literal's notation *)
@@ -917,16 +1106,8 @@ let literal_at st path =
    are notations for the type it needs. That's found with a hole, or a
    wildcard, in its place. *)
 let notations st path =
-  let blank = update (root st) path (function E _ -> E hole_expr | P _ -> P wildcard | node -> node) in
-  let found = ref None in
-  begin match locate [] blank with
-    | E located ->
-      ignore (check ~vars:prelude.vars located ~holes:(fun loc known expected ->
-          if loc = path then found := Some (known, expected)))
-    | _ -> ()
-  end;
-  match !found, literal_at st path with
-  | Some (known, expected), Some n -> Type.notations_for known n.written expected
+  match at_hole (root st) path, literal_at st path with
+  | Some (_, known, expected), Some n -> Type.notations_for known n.written expected
   | _ -> []
 
 (* The notation the literal at [path] is inferred to be in, if it's written
@@ -1256,6 +1437,14 @@ let deselect st =
 let replacing_key st r key ~shift =
   match key with
   | "Enter" when shift && r.comment -> false
+  | "ArrowDown" | "ArrowUp" when matching r <> [] ->
+    let count = min shown_completions (List.length (matching r)) in
+    r.choice <- (r.choice + (if key = "ArrowDown" then 1 else count - 1)) mod count;
+    true
+  | "Tab" when matching r <> [] ->
+    let options = matching r in
+    choose_completion r (List.nth options (min r.choice (List.length options - 1)));
+    true
   | "Enter" -> ignore (finish st r); true
   | "Escape" -> cancel st r; true
   | _ -> false
@@ -2138,11 +2327,11 @@ let draw_menu st (editor : Dom_html.element Js.t) =
   match st.menu with
   | Some m when m.where = st.cursor && shows_cursor st && literal_at st m.where <> None ->
     Js.Opt.iter (editor##querySelector (Js.string ".node.selected")) (fun node ->
-        let box = node##getBoundingClientRect and outer = editor##getBoundingClientRect in
+        let box = node##getBoundingClientRect in
         let el = Dom_html.createDiv doc in
         el##.className := Js.string "menu";
-        el##.style##.top := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.bottom -. Js.to_float outer##.top));
-        el##.style##.left := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.left -. Js.to_float outer##.left));
+        el##.style##.top := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.bottom));
+        el##.style##.left := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.left));
         List.iteri (fun i choice ->
             let item = Dom_html.createDiv doc in
             item##.className := Js.string (if i = m.picked then "choice picked" else "choice");
@@ -2214,6 +2403,45 @@ let draw_row_marks (editor : Dom_html.element Js.t) =
       mark right top 2. (bottom -. top)
     end
   end
+
+(* The completions matching what's typed in place of a node, as a menu under
+   it, with the one picked out highlighted, and how many more there are *)
+let draw_completions st (editor : Dom_html.element Js.t) =
+  match st.replacing with
+  | Some r when not r.comment && matching r <> [] ->
+    let options = matching r in
+    let box = st.area##getBoundingClientRect in
+    let el = Dom_html.createDiv doc in
+    el##.className := Js.string "menu completions";
+    el##.style##.top := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.bottom));
+    el##.style##.left := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.left));
+    List.iteri (fun i c ->
+        let item = Dom_html.createDiv doc in
+        item##.className := Js.string (if i = r.choice then "choice picked" else "choice");
+        Dom.appendChild item (text (arrows c.label));
+        let kind = Dom_html.createSpan doc in
+        kind##.className := Js.string "kind";
+        Dom.appendChild kind (text c.kind);
+        Dom.appendChild item kind;
+        (* Choosing one keeps what's typed focused *)
+        item##.onmousedown := Dom_html.handler (fun _ -> Js._false);
+        item##.onclick := Dom_html.handler (fun ev ->
+            Dom_html.stopPropagation ev;
+            read_text st r;
+            choose_completion r c;
+            !redraw ();
+            Js._false);
+        Dom.appendChild el item)
+      (List.take shown_completions options);
+    let more = List.length options - shown_completions in
+    if more > 0 then begin
+      let item = Dom_html.createDiv doc in
+      item##.className := Js.string "choice more";
+      Dom.appendChild item (text (Printf.sprintf "%d more, which typing narrows down" more));
+      Dom.appendChild el item
+    end;
+    Dom.appendChild editor el
+  | _ -> ()
 
 let draw st =
   let {program; problems; warnings; evaluation = values; _} = analyse st in
@@ -2287,6 +2515,7 @@ let draw st =
   Option.iter (show_text st) st.replacing;
   draw_row_marks editor;
   draw_menu st editor;
+  draw_completions st editor;
   Option.iter (fun (input, start, stop) ->
       input##focus;
       input##.selectionStart := start;
@@ -2414,11 +2643,20 @@ let () =
       st.menu <- None);
   arguments_changed := (fun () -> analysis := None; draw st);
   let composing ev = Js.to_bool (Js.Unsafe.coerce ev)##.isComposing in
-  (* What's typed is kept as it changes, so redrawing doesn't lose it *)
+  (* What's typed is kept as it changes, so redrawing doesn't lose it, and
+     the completions matching it are drawn again *)
   let listen event f =
     ignore (Dom_html.addEventListener area (Dom_html.Event.make event) (Dom_html.handler f) Js._false)
   in
-  listen "input" (fun _ -> Option.iter (read_text st) st.replacing; Js._true);
+  let typed () =
+    Option.iter (fun r ->
+        read_text st r;
+        r.choice <- 0;
+        if not r.comment then draw st)
+      st.replacing
+  in
+  listen "input" (fun ev -> if not (composing ev) then typed (); Js._true);
+  listen "compositionend" (fun _ -> typed (); Js._true);
   (* Values or types beside the program. A button clicked isn't kept
      focused, so keys go on to the editor. *)
   let buttons = doc##querySelectorAll (Js.string "#beside button") in

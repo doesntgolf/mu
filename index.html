@@ -46,13 +46,19 @@
     @media (prefers-reduced-motion: reduce) { .pending::after { animation: none; } }
     /* A function returned, called right after the call that returned it */
     .value .value { position: static; margin-left: 0; }
-    /* Notations to choose from, under a literal */
-    .menu { position: absolute; z-index: 1; min-width: 16ch; padding: 4px 0; white-space: pre;
+    /* Notations to choose from, under a literal, and what can be chosen to
+       type, under it, placed in the window, so the program's box doesn't
+       cut them off */
+    .menu { position: fixed; z-index: 1; min-width: 16ch; padding: 4px 0; white-space: pre;
             background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
             box-shadow: 0 2px 8px rgb(0 0 0 / 15%); }
     .choice { padding: 0 10px; cursor: pointer; }
     .choice:hover { background: var(--hover); }
     .choice.picked { background: var(--select); }
+    /* What can be chosen to type, and what kind of thing each is */
+    .completions .choice { display: flex; justify-content: space-between; gap: 3ch; }
+    .completions .kind, .completions .more { color: var(--dim); }
+    .completions .kind { max-width: 40ch; overflow: hidden; text-overflow: ellipsis; }
     /* A literal's notation, inferred rather than written */
     .inferred { color: var(--dim); }
     .node { border-radius: 3px; }
@@ -117,7 +123,7 @@
       Esc, or clicking away: select nothing, until an arrow, hjkl or Enter selects it again
     </p>
     <p class="help">
-      Replacing: type what goes in place of it, where <code>?</code> stands for what's
+      Replacing: type what goes in place of it, or choose it from the menu under it, with ↑/↓ and Tab, where <code>?</code> stands for what's
       replaced, as in <code>f(?)</code> or <code>?.x</code>, and in a list, several items, as in
       <code>?, y</code>, and for a line ending in <code>in</code>, lines like it, keyword and all &middot;
       Enter: done, then on to its first hole &middot; nothing typed: delete
