@@ -830,7 +830,36 @@ let rec spans path shift (node : fragment) =
    for a chain's line, it can be several lines, which go before what
    followed it. Each `?` stands for the node, or an entry's value. The
    node's comment stays in its place, on the first of what's put there. *)
-let read_in root path ~name text =
+let rec read_in root path ~name text =
+  match read_here root path ~name text with
+  | Ok _ as read -> read
+  | Error _ as failed ->
+    (* What doesn't read in place of the node might in place of the item of
+       a list it's in, like a clause, with the rest of the item's text
+       around it: after a clause's body, a comma starts another clause *)
+    let rec item p =
+      match split p with
+      | Some (parent, _) -> if snd (slot root parent) <> None then Some parent else item parent
+      | None -> None
+    in
+    match item path with
+    | None -> failed
+    | Some at ->
+      let within = List.drop (List.length at) path in
+      let whole, spans = print_spans_at ~comments:false root at in
+      let start, stop = List.assoc within spans in
+      let prefix = String.sub whole 0 start and suffix = String.sub whole stop (String.length whole - stop) in
+      match read_here root at ~name ~instead:(path, within) (prefix ^ text ^ suffix) with
+      | Ok (root, paths, found) ->
+        let shift = String.length prefix in
+        Ok (root, paths, List.map (fun (p, (a, b)) -> p, (a - shift, b - shift)) found)
+      | Error _ -> failed
+
+(* As [read_in], but only in place of the node at [path], or else of the
+   item it's in, if it's [instead], the path of the node and of it within
+   the item: then each `?` stands for that node, whose comment stays in its
+   place in the first item *)
+and read_here ?instead root path ~name text =
   let text = splice text name in
   let node = get untyped root path in
   match node with
@@ -858,8 +887,14 @@ let read_in root path ~name text =
       | _ -> Error "this doesn't fit here"
     end
   | node ->
+    let node = match instead with Some (original, _) -> get untyped root original | None -> node in
     let old = match node with Entry (_, value) | Item (_, value) -> value | node -> node in
     let comment = comment_on node and old = set_comment None old in
+    let keep_comment comment item =
+      match instead with
+      | Some (_, within) -> (try update item within (keep_comment comment) with Invalid_argument _ -> item)
+      | None -> keep_comment comment item
+    in
     let frame, list = slot root path in
     let shift = String.length frame.prefix in
     match Option.bind (read frame (frame.prefix ^ text)) (fun (_, read) -> frame.items read) with
@@ -1585,6 +1620,68 @@ let deselect st =
 (* Keys while replacing, other than typing. Returns whether the key was used.
    A comment can have several lines: Shift+Enter is left to the browser,
    which starts one. *)
+(* Where the placeholders are in [text]: each `_` by itself, outside quotes *)
+let placeholders text =
+  let n = String.length text in
+  let rec go i quoted found =
+    if i >= n then List.rev found
+    else match text.[i] with
+      | '"' -> go (i + 1) (not quoted) found
+      | '\\' -> go (i + 2) quoted found
+      | '_' when not quoted && (i = 0 || not (word_char text.[i - 1])) && (i + 1 = n || not (word_char text.[i + 1])) ->
+        go (i + 1) quoted (i :: found)
+      | _ -> go (i + 1) quoted found
+  in
+  go 0 false []
+
+(* The position after the spaces from [i] in [text] *)
+let rec past_spaces text i = if i < String.length text && text.[i] = ' ' then past_spaces text (i + 1) else i
+
+(* Keywords that go between the parts of a form, which typing moves past if
+   they're next *)
+let separators = ["in"; "do"; "or"; "as"; "using"]
+
+(* Typing [c], a character that isn't part of a word, where it's already
+   next, maybe after spaces, moves past it rather than putting it there
+   again, as does typing a separator before it, once [c] ends it. A space
+   is only moved past before what isn't a word, or is a placeholder, so a
+   word typed after it doesn't run into the one there. Then a placeholder
+   next, after spaces, is selected, to type over. Returns whether it moved
+   past anything. *)
+let step_over (r : replacing) c =
+  let text = r.text and caret = r.caret in
+  let rec back i = if i > 0 && word_char text.[i - 1] then back (i - 1) else i in
+  let word = String.sub text (back caret) (caret - back caret) in
+  let follows i w =
+    i + String.length w <= String.length text && String.sub text i (String.length w) = w
+    && (i + String.length w = String.length text || not (word_char text.[i + String.length w]))
+  in
+  (* A separator typed before itself goes, so the one there's moved past *)
+  let text, caret =
+    let next = past_spaces text caret in
+    if List.mem word separators && follows next word then
+      let start = back caret in
+      String.sub text 0 start ^ String.sub text caret (String.length text - caret),
+      next - (caret - start) + String.length word
+    else text, caret
+  in
+  let next = past_spaces text caret in
+  let stepped = text <> r.text in
+  let caret, stepped =
+    if c = ' ' && caret < String.length text && text.[caret] = ' '
+       && (next = String.length text || not (word_char text.[next]) || List.mem next (placeholders text))
+    then caret + 1, true
+    else if c <> ' ' && next < String.length text && text.[next] = c then next + 1, true
+    else caret, stepped
+  in
+  if stepped then begin
+    r.text <- text;
+    let hole = past_spaces text caret in
+    if List.mem hole (placeholders text) then (r.anchor <- hole; r.caret <- hole + 1)
+    else (r.anchor <- caret; r.caret <- caret)
+  end;
+  stepped
+
 let replacing_key st (r : replacing) key ~shift =
   let at caret = r.anchor <- caret; r.caret <- caret; relive st r in
   let delete a b =
@@ -1612,16 +1709,31 @@ let replacing_key st (r : replacing) key ~shift =
     end;
     true
   | _ ->
+  let _, _, word = typing r in
   match key with
   | "Enter" when shift && r.comment -> false
+  | _ when String.length key = 1 && not r.comment && r.anchor = r.caret && not (word_char key.[0])
+           && step_over r key.[0] ->
+    relive st r;
+    true
   | "ArrowDown" | "ArrowUp" when matching r <> [] ->
     let count = min shown_completions (List.length (matching r)) in
     r.choice <- (r.choice + (if key = "ArrowDown" then 1 else count - 1)) mod count;
     true
-  | "Tab" when matching r <> [] ->
+  (* Tab completes what's typed, or what's picked in the menu, and with
+     neither, goes to the next placeholder, or with Shift, the one before *)
+  | "Tab" when matching r <> [] && (word <> "" || r.choice <> 0) ->
     let options = matching r in
     choose_completion r (List.nth options (min r.choice (List.length options - 1)));
     relive st r;
+    true
+  | "Tab" when not r.comment ->
+    let holes = placeholders r.text in
+    let target =
+      if shift then List.fold_left (fun found p -> if p < min r.anchor r.caret then Some p else found) None holes
+      else List.find_opt (fun p -> p >= max r.anchor r.caret) holes
+    in
+    Option.iter (fun p -> r.anchor <- p; r.caret <- p + 1; relive st r) target;
     true
   | "Enter" -> ignore (finish st r); true
   | "Escape" -> cancel st r; true
