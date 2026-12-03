@@ -934,17 +934,21 @@ let line_forms = [
   snippet "type" "type T = {}" ~select:"T";
 ]
 
-(* The expression at a path, or an entry's or item's value, if there's one *)
+(* The expression or pattern at a path, or an entry's or item's value, if
+   there's one *)
 let expression_at root path =
   match get untyped root path with
-  | E _ -> Some path
-  | Entry (_, E _) | Item (_, E _) -> Some (path @ [0])
+  | E _ | P _ -> Some path
+  | Entry (_, (E _ | P _)) | Item (_, (E _ | P _)) -> Some (path @ [0])
   | _ -> None
 
-(* The variables in scope where the expression at a path goes, with their
-   types *)
+(* The variables in scope where the expression or pattern at a path goes,
+   with their types, and the type expected of it, if it's known *)
 let scope_at root path =
-  match Option.bind (expression_at root path) (at_hole root) with Some (vars, _, _) -> vars | None -> []
+  match Option.bind (expression_at root path) (at_hole root) with
+  | Some (vars, _, expected) ->
+    vars, (match (Type.prune expected).shape with Var _ | Error _ -> None | _ -> Some expected)
+  | None -> [], None
 
 (* The type of the expression at a path, as the program's checked *)
 let type_at root path =
@@ -954,22 +958,77 @@ let type_at root path =
     (match find typed (E program) path with Some (E e) -> Some e.ty | _ -> None)
   | _ -> None
 
+(* The fields of a record type, or the tags of a variant type, each once *)
+let members kind ty =
+  match Type.row_of kind ty with
+  | Some row ->
+    List.fold_left (fun acc (name, ty) -> if List.mem_assoc name acc then acc else acc @ [name, ty])
+      [] (fst (Type.flatten kind row))
+  | None -> []
+
+let fields_of = members `Record
+
+(* Holes for the fields of a record type, `_` for positional ones and
+   `.name = _` for named ones *)
+let holes_for ty =
+  String.concat ", "
+    (List.mapi (fun i (name, _) -> if name = label i then "_" else "." ^ name ^ " = _") (fields_of ty))
+
+(* The forms of the type [expected]: a record with its fields, each of a
+   variant's tags with its payload, a function taking as many inputs as it
+   does, unless it's a pattern, and a recursive type's rolled *)
+let rec forms_of ~pattern expected =
+  let ty = Type.prune expected in
+  match ty.shape with
+  | Record _ -> [snippet "record" ("{" ^ holes_for ty ^ "}") ~select:"_"]
+  | Variant _ ->
+    List.map (fun (tag, payload) ->
+        match holes_for payload with
+        | "" -> snippet "tag" ("#" ^ tag)
+        | holes -> snippet "tag" ("#" ^ tag ^ "(" ^ holes ^ ")") ~select:"_")
+      (members `Variant ty)
+  | Function fn when not pattern -> [snippet "fun" ("fun(" ^ holes_for fn.inputs ^ ") -> _") ~select:"_"]
+  | Recurs r ->
+    List.map (fun c -> {c with insert = "&" ^ c.insert; label = "&" ^ c.label}) (forms_of ~pattern r.body)
+  | _ -> []
+
 (* What can be chosen to type in place of the node at a path: the forms that
    can go there, and where an expression goes, the variables in scope [vars],
-   the program's before the forms, innermost first, and the prelude's after *)
-let completions root path vars =
+   the program's before the forms, innermost first, and the prelude's after.
+   If the type [expected] of what goes there is known, what fits it comes
+   first: the forms of its type, the variables of its type, and calls of
+   functions that give it. A type that's only a variable, which fits
+   anything, doesn't count. *)
+let completions root path vars expected =
+  let fits ty =
+    match expected, (Type.prune ty).shape with
+    | _, Var _ | None, _ -> false
+    | Some e, _ -> Type.fits ty e
+  in
+  let gives ty = match (Type.prune ty).shape with Function fn -> fits fn.output | _ -> false in
+  let vars = List.map (fun (name, ty) -> name, Type.instantiate ty) vars in
+  let typed ~pattern = Option.fold ~none:[] ~some:(forms_of ~pattern) expected in
   let with_variables forms =
-    let variable kind name = {label = name; insert = name; select = None; kind} in
-    let from_prelude name = List.mem_assoc name prelude.vars in
-    List.map (variable "variable") (List.filter (fun name -> not (from_prelude name)) vars)
+    let variable kind (name, _) = {label = name; insert = name; select = None; kind} in
+    let call (name, ty) =
+      let holes = match (Type.prune ty).shape with Function fn -> holes_for fn.inputs | _ -> "" in
+      snippet "call" (name ^ "(" ^ holes ^ ")") ~select:"_"
+    in
+    let from_prelude (name, _) = List.mem_assoc name prelude.vars in
+    let kind var = if from_prelude var then "prelude" else "variable" in
+    let fitting, others = List.partition (fun (_, ty) -> fits ty) vars in
+    typed ~pattern:false
+    @ List.map (fun var -> variable (kind var) var) fitting
+    @ List.map call (List.filter (fun (_, ty) -> gives ty) vars)
+    @ List.map (variable "variable") (List.filter (fun var -> not (from_prelude var)) others)
     @ forms
-    @ List.map (variable "prelude") (List.filter from_prelude vars)
+    @ List.map (variable "prelude") (List.filter from_prelude others)
   in
   let named = snippet "entry" ".name = _" ~select:"name" in
   match get untyped root path with
   | E _ -> with_variables expression_forms
   | Entry (_, E _) | Item (_, E _) -> with_variables (named :: expression_forms)
-  | P _ | Entry (_, P _) -> pattern_forms
+  | P _ | Entry (_, P _) -> typed ~pattern:true @ pattern_forms
   | T _ -> type_forms
   | Binding _ | Bound _ | Declaration _ -> line_forms
   | Clause _ -> [snippet "clause" "_ -> _" ~select:"_"]
@@ -992,14 +1051,6 @@ let typing (r : replacing) =
 
 (* How many of the completions matching what's typed are shown *)
 let shown_completions = 12
-
-(* The fields of a record type, each once *)
-let fields_of ty =
-  match Type.row_of `Record ty with
-  | Some row ->
-    List.fold_left (fun acc (name, ty) -> if List.mem_assoc name acc then acc else acc @ [name, ty])
-      [] (fst (Type.flatten `Record row))
-  | None -> []
 
 (* The type of [base], a variable, or `?` for what's replaced, and then
    fields of it, each of the one before *)
@@ -1066,9 +1117,9 @@ let start_replace st =
         String.sub text 0 (snd (List.assoc [0] spans))
       | node -> if hole node then "" else print_at ~comments:false (root st) path
     in
-    let scope = scope_at (root st) path in
+    let scope, expected = scope_at (root st) path in
     st.replacing <-
-      Some {path; origin = st.cursor; comment = false; completions = completions (root st) path (List.map fst scope);
+      Some {path; origin = st.cursor; comment = false; completions = completions (root st) path scope expected;
             scope; own = type_at (root st) path; choice = 0; text; anchor = 0; caret = String.length text};
     st.message <- ""
 
