@@ -1849,7 +1849,23 @@ let redraw = ref (fun () -> ())
    to call it with, and what it returns. If the function's body is shown,
    with its bindings' values, it returns its last expression's, at
    [returns]. *)
-type slot = Value | Call of {key : string list; returns : path option}
+type slot =
+  | Value
+  (* A function's, which can be called with arguments typed in, by [key]:
+     what its body returns, if it's written out and called, and if it isn't,
+     how many more of its calls arguments can be typed in for, one for each
+     function it returns in turn *)
+  | Call of {key : string list; returns : path option; more : int}
+
+(* The key of the arguments typed in for the [n]th call after the first of a
+   function a call returns *)
+let then_key key n = key @ List.init n (fun _ -> "()")
+
+(* How many functions a function returns in turn, by its type *)
+let rec returns_functions ty =
+  match (Type.prune ty).shape with
+  | Function fn -> (match (Type.prune fn.output).shape with Function _ -> 1 + returns_functions fn.output | _ -> 0)
+  | _ -> 0
 
 (* Evaluating the program. Its values are found in order: those bound by
    its top-level lets, then the whole program's, each shown by the path of
@@ -1921,9 +1937,10 @@ let rec layout key depth path (e : path Type.expr) =
       match value.expr with
       | Function {params; deps; body} when given key ->
         let body_path = value_path @ [body_index params deps] in
-        (at, (Call {key; returns = Some (final body_path body)}, depth))
+        (at, (Call {key; returns = Some (final body_path body); more = 0}, depth))
         :: layout key (depth + 1) body_path body
-      | _ -> [at, (Call {key; returns = None}, depth)]
+      | Function _ -> [at, (Call {key; returns = None; more = 0}, depth)]
+      | _ -> [at, (Call {key; returns = None; more = returns_functions ty}, depth)]
   in
   match e.expr with
   | Let {pat; defn; body} ->
@@ -2155,7 +2172,7 @@ let evaluation doc (program : path Type.expr) errors =
   and call sc env whole (value : path Type.expr) value_path at =
     let at = sc.real at in
     match List.assoc_opt at ev.slots with
-    | Some (Call {key; _}, _) when given key ->
+    | Some (Call {key; more; _}, _) when given key ->
       let fail msg = ev.calls <- (at, Error msg) :: ev.calls; Runtime.Done () in
       let report = Option.iter (fun msg -> ev.calls <- (at, Error msg) :: ev.calls) in
       let within prefix p = is_prefix prefix p in
@@ -2177,10 +2194,19 @@ let evaluation doc (program : path Type.expr) errors =
                     | None -> Done ())
               | _ -> invalid_arg "call")
         | Ok args, E f ->
-          let applied : expr =
+          (* Called with those arguments, and then what it returns with
+             those typed in for it, while there are *)
+          let rec more_args n =
+            if n > more || not (given (then_key key n)) then []
+            else match arguments (then_key key n) with Ok args -> args :: more_args (n + 1) | Error _ -> []
+          in
+          let apply (f : expr) (args : expr) : expr =
             {expr = Apply {f; args = (match args.expr with Record r -> r.fields | _ -> []); deps = None}; loc = (); comment = None}
           in
-          let real p = if within (whole @ [0]) p then moved (whole @ [0]) value_path p else sc.real p in
+          let others = more_args 1 in
+          let applied = List.fold_left apply (apply f args) others in
+          let at_f = whole @ List.init (List.length others + 1) (fun _ -> 0) in
+          let real p = if within at_f p then moved at_f value_path p else sc.real p in
           Runtime.after (made sc whole applied real) (fun (sc, node, problem) ->
               Runtime.after (Runtime.eval ~cache:sc.cache ~literals:sc.literals env node) (fun returned ->
                   Runtime.after (Runtime.show_spans ~literals:sc.literals node.ty returned) (fun (text, parts) ->
@@ -2321,7 +2347,7 @@ let argument_inputs : (string list, Dom_html.inputElement Js.t) Hashtbl.t = Hash
 
 (* Where each call whose arguments can be typed in is, by its key, as last
    drawn *)
-let argument_paths : (string list, path) Hashtbl.t = Hashtbl.create 8
+let argument_paths : (string list, path * int) Hashtbl.t = Hashtbl.create 8
 
 (* Which of the arguments in [text] the caret's in: one named, or else the
    one after how many come before it *)
@@ -2354,9 +2380,10 @@ let argument_completions a =
   in
   a.typed.completions <- named @ completions (E a.source) a.fn a.typed.scope (Option.bind expected known_type)
 
-(* A prompt for the arguments for the call at [at]: the variables in scope
-   where the function's defined, which they're read in, and its type *)
-let argument_prompt_for st at text =
+(* A prompt for the arguments for the call at [at], or the [n]th after it
+   of what that returns: the variables in scope where the function's
+   defined, which they're read in, and the type of the function called *)
+let argument_prompt_for st (at, n) text =
   let root = E st.doc in
   let fn, scope =
     match get untyped root at with
@@ -2366,7 +2393,11 @@ let argument_prompt_for st at text =
   let typed = prompt text in
   typed.anchor <- String.length text;
   typed.scope <- (match at_hole root scope with Some (vars, _, _) -> vars | None -> []);
-  let a = {fn; fn_type = Option.map Type.instantiate (type_at st.doc fn); source = st.doc; typed} in
+  let rec returned n ty =
+    if n = 0 then Some ty else match (Type.prune ty).shape with Function f -> returned (n - 1) f.output | _ -> None
+  in
+  let fn_type = Option.bind (type_at st.doc fn) (fun ty -> returned n (Type.instantiate ty)) in
+  let a = {fn; fn_type; source = st.doc; typed} in
   argument_completions a;
   a
 
@@ -2468,14 +2499,18 @@ let slot st ev path =
   let el = Dom_html.createSpan doc in
   let shown =
     match List.assoc_opt path ev.slots with
-    | Some (Call {key; _}, depth) ->
+    | Some (Call {key; more; _}, depth) ->
       el##.className := Js.string "value call";
       if depth > 0 then el##.style##.marginLeft := Js.string (Printf.sprintf "%dch" (4 + 2 * depth));
       let name = if List.mem path !merged then "" else List.nth key (List.length key - 1) in
-      Dom.appendChild el (text (name ^ "("));
-      Hashtbl.replace argument_paths key path;
-      Dom.appendChild el (argument_input st key);
-      Dom.appendChild el (text ")");
+      Dom.appendChild el (text name);
+      for n = 0 to more do
+        let key = then_key key n in
+        Hashtbl.replace argument_paths key (path, n);
+        Dom.appendChild el (text "(");
+        Dom.appendChild el (argument_input st key);
+        Dom.appendChild el (text ")")
+      done;
       let returned = Dom_html.createSpan doc in
       Dom.appendChild el returned;
       returned
