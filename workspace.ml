@@ -1579,7 +1579,7 @@ type context = {
 (* Draws a node, giving [report] its errors and those of the inline nodes
    within it, for the line they're on. A block shows those on each of its own
    lines under it. *)
-let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
+let rec render st ctx ~report ?sugared ?(down = false) path (node : checked) : Dom.node Js.t =
   match st.replacing with
   | Some r when r.path = path ->
     ctx.placed <- true;
@@ -1590,6 +1590,12 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
     let el = Dom_html.createSpan doc in
     let classes = ["node"; "form-" ^ form typed node] in
     let classes = if path = st.cursor && st.replacing = None then "selected" :: classes else classes in
+    (* A row is laid out down, on a line of its own, or across *)
+    let classes =
+      match node with
+      | Entry _ | Clause _ | Binding _ | Acc _ -> (if down then "row-down" else "row-across") :: classes
+      | _ -> classes
+    in
     let here = List.filter_map (fun (p, msg) -> if p = path then Some msg else None) in
     let problems = here ctx.problems and warnings = here ctx.warnings in
     let classes =
@@ -1653,7 +1659,8 @@ let rec render st ctx ~report ?sugared path (node : checked) : Dom.node Js.t =
           put g (List.nth breaks i);
           let p = path @ [i] in
           if List.mem_assoc p ctx.evaluation.slots then Dom.appendChild !line (slot st ctx.evaluation p);
-          Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) p child);
+          let down = match child with Binding _ -> true | Acc _ -> false | _ -> block in
+          Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) ~down p child);
           after_block := is_block child;
           i + 1)
         0 (match inferred st path node with
@@ -1795,6 +1802,35 @@ let draw_menu st (editor : Dom_html.element Js.t) =
         Dom.appendChild editor el)
   | _ -> st.menu <- None
 
+(* Lines where `o` and `O` insert rows, before and after the selected row: on
+   either side of it if rows go across, or above and below it if they go
+   down *)
+let draw_row_marks (editor : Dom_html.element Js.t) =
+  Js.Opt.iter (editor##querySelector (Js.string ".node.selected.row-down, .node.selected.row-across")) (fun row ->
+      let box = row##getBoundingClientRect and outer = editor##getBoundingClientRect in
+      let left = Js.to_float box##.left -. Js.to_float outer##.left
+      and right = Js.to_float box##.right -. Js.to_float outer##.left
+      and top = Js.to_float box##.top -. Js.to_float outer##.top
+      and bottom = Js.to_float box##.bottom -. Js.to_float outer##.top in
+      let mark left top width height =
+        let el = Dom_html.createDiv doc in
+        el##.className := Js.string "row-mark";
+        let px n = Js.string (Printf.sprintf "%gpx" n) in
+        el##.style##.left := px left;
+        el##.style##.top := px top;
+        el##.style##.width := px width;
+        el##.style##.height := px height;
+        Dom.appendChild editor el
+      in
+      if Js.to_bool (row##.classList##contains (Js.string "row-down")) then begin
+        mark left (top -. 1.) (right -. left) 2.;
+        mark left (bottom -. 1.) (right -. left) 2.
+      end
+      else begin
+        mark (left -. 2.) top 2. (bottom -. top);
+        mark right top 2. (bottom -. top)
+      end)
+
 let draw st =
   let {program; problems; warnings; evaluation = values; _} = analyse st in
   (* Beside the program: the values found, or the types, as if found *)
@@ -1852,6 +1888,7 @@ let draw st =
   set "output" (String.concat "\n" (List.filter (( <> ) "") [prelude_error; st.message]));
   set "source" (print untyped (E st.doc));
   Option.iter (show_text st) st.replacing;
+  draw_row_marks editor;
   draw_menu st editor;
   Option.iter (fun (input, start, stop) ->
       input##focus;
