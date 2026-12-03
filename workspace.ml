@@ -653,7 +653,21 @@ type completion = {label : string; insert : string; select : string option; kind
 type position = Into of path | After of path
 type view = Whole | Word of {start : int; stop : int; at : position}
 
-(* A node being replaced, with the text typed in place of it, or the comment
+(* Text being typed, in place of a node, for a comment, or for a call's
+   arguments, with what can be chosen to type in it *)
+type prompt = {
+  mutable text : string;
+  mutable anchor : int; (* the selection in the text, from anchor to caret *)
+  mutable caret : int;
+  mutable completions : completion list; (* what can be chosen to type *)
+  mutable scope : (string * Type.t) list; (* the variables in scope, with their types *)
+  own : Type.t option; (* the type of what `?` stands for, if anything *)
+  mutable choice : int; (* the one of the completions matching what's typed that's picked out *)
+}
+
+let prompt ?own text = {text; anchor = 0; caret = String.length text; completions = []; scope = []; own; choice = 0}
+
+(* A node being replaced, with what's typed in place of it, or the comment
    on an expression being written *)
 type replacing = {
   path : path; (* where the text goes *)
@@ -661,13 +675,7 @@ type replacing = {
   comment : bool; (* whether it's a comment *)
   before : expr; (* the program before, which what's typed is read into as it's typed *)
   mutable view : view; (* where what's typed goes, as it's read so far *)
-  mutable completions : completion list; (* what can be chosen to type there *)
-  mutable scope : (string * Type.t) list; (* the variables in scope there, with their types *)
-  own : Type.t option; (* the type of what's replaced, if it's an expression *)
-  mutable choice : int; (* the one of those matching what's typed that's picked out *)
-  mutable text : string;
-  mutable anchor : int; (* the selection in the text, from anchor to caret *)
-  mutable caret : int;
+  prompt : prompt;
 }
 
 (* The notations a literal can be chosen to be in, as a menu under it, with
@@ -1097,29 +1105,72 @@ let completions root path vars expected =
   | Acc _ -> [snippet "accumulator" "_ = _" ~select:"_"]
   | _ -> []
 
-(* Whether a character can be in the word being typed *)
-let word_char = function 'a'..'z' | 'A'..'Z' | '0'..'9' | '_' | '.' | '#' | '&' | '\'' | '?' -> true | _ -> false
+(* Typing *)
+
+(* The tokens of what's typed, with where they start and stop: the
+   language's, `?`, which stands for what's replaced, the start of one
+   that's being typed, like a tag's `#` before its name, and characters
+   that start none, like the quote of a string that hasn't ended yet *)
+type kind = Token of Parsing.token | Question | Partial | Stray
+type lexeme = {kind : kind; start : int; stop : int}
+
+let lex text =
+  let rec go pos found =
+    let start = Parsing.skip text pos in
+    if start >= String.length text then List.rev found
+    else
+      match Parsing.tokenize text pos with
+      | Parsing.EOF, _ -> List.rev found
+      | token, stop -> go stop ({kind = Token token; start; stop} :: found)
+      | exception Parsing.Syntax_error _ ->
+        let kind = match text.[start] with '?' -> Question | '#' | '\'' | '@' -> Partial | _ -> Stray in
+        go (start + 1) ({kind; start; stop = start + 1} :: found)
+  in
+  go 0 []
+
+let keyword : Parsing.token -> bool = function
+  | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or | As -> true
+  | _ -> false
+
+(* Whether a token can be part of a word being typed: as much of a name, a
+   path of fields, a tag, a numeral or a keyword as has been typed *)
+let wordy = function
+  | Question | Partial -> true
+  | Stray -> false
+  | Token (Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Underscore | Ampersand | Dot | Literal (Number _ | Char _)) -> true
+  | Token token -> keyword token
+
+(* The word in [text] around [lo] to [hi]: the run of wordy tokens, each
+   right after the one before, that they're in, from where it starts to
+   where it stops, if all of what's between them is in it *)
+let word_around text lo hi =
+  let wordy = List.filter (fun l -> wordy l.kind) (lex text) in
+  let rec back s = match List.find_opt (fun l -> l.start < s && s <= l.stop) wordy with Some l -> back l.start | None -> s in
+  let rec forth e = match List.find_opt (fun l -> l.start <= e && e < l.stop) wordy with Some l -> forth l.stop | None -> e in
+  if forth lo < hi then None else Some (back lo, forth hi)
+
+(* Where the placeholders are in [text]: each `_` *)
+let placeholders text = List.filter_map (fun l -> if l.kind = Token Underscore then Some l.start else None) (lex text)
 
 (* Where what's chosen goes in what's typed: in place of what's selected, or
    else of the word before the caret, and what to match it against, which is
    nothing for what's selected *)
-let typing (r : replacing) =
-  let start = min r.anchor r.caret and stop = max r.anchor r.caret in
+let typing (p : prompt) =
+  let start = min p.anchor p.caret and stop = max p.anchor p.caret in
   if start < stop then start, stop, ""
   else
-    let rec back i = if i > 0 && word_char r.text.[i - 1] then back (i - 1) else i in
-    let start = back stop in
-    start, stop, String.sub r.text start (stop - start)
+    let start = match word_around p.text stop stop with Some (start, _) -> start | None -> stop in
+    start, stop, String.sub p.text start (stop - start)
 
 (* How many of the completions matching what's typed are shown *)
 let shown_completions = 12
 
 (* The type of [base], a variable, or `?` for what's replaced, and then
    fields of it, each of the one before *)
-let type_of_path (r : replacing) base =
+let type_of_path (p : prompt) base =
   match String.split_on_char '.' base with
   | first :: fields ->
-    let start = if first = "?" then r.own else List.assoc_opt first r.scope in
+    let start = if first = "?" then p.own else List.assoc_opt first p.scope in
     List.fold_left (fun ty field -> Option.bind ty (fun ty -> List.assoc_opt field (fields_of ty))) start fields
   | [] -> None
 
@@ -1128,13 +1179,12 @@ let type_of_path (r : replacing) base =
    start with what's after it, each with its type, or else a variable
    starting with what's typed, or a form whose word or text does. After a
    node, where what's typed can't be what goes in a hole, there are none. *)
-let matching (r : replacing) =
-  let _, _, word = typing r in
+let matching (p : prompt) =
+  let _, _, word = typing p in
   match String.rindex_opt word '.' with
-  | _ when (match r.view with Word {at = After _; _} -> true | _ -> false) -> []
   | Some i when i > 0 ->
     let base = String.sub word 0 i and partial = String.sub word (i + 1) (String.length word - i - 1) in
-    let fields = Option.fold ~none:[] ~some:fields_of (type_of_path r base) in
+    let fields = Option.fold ~none:[] ~some:fields_of (type_of_path p base) in
     List.filter_map (fun (name, ty) ->
         if String.starts_with ~prefix:partial name then
           Some {label = "." ^ name; insert = base ^ "." ^ name; select = None; kind = Type.show ty}
@@ -1144,12 +1194,19 @@ let matching (r : replacing) =
     List.filter (fun c ->
         String.starts_with ~prefix:word c.insert
         || (c.kind <> "variable" && c.kind <> "prelude" && String.starts_with ~prefix:word c.kind))
-      r.completions
+      p.completions
+
+(* The completions offered for what's typed in place of a node: none after
+   a node, where what's typed can't be what goes in a hole *)
+let options (r : replacing) =
+  match r.view with
+  | Word {at = After _; _} -> []
+  | _ -> matching r.prompt
 
 (* Puts what's chosen in what's typed *)
-let choose_completion (r : replacing) c =
-  let start, stop, _ = typing r in
-  r.text <- String.sub r.text 0 start ^ c.insert ^ String.sub r.text stop (String.length r.text - stop);
+let choose_completion (p : prompt) c =
+  let start, stop, _ = typing p in
+  p.text <- String.sub p.text 0 start ^ c.insert ^ String.sub p.text stop (String.length p.text - stop);
   let first, last =
     match c.select with
     | Some s ->
@@ -1161,9 +1218,9 @@ let choose_completion (r : replacing) c =
       (match find 0 with Some i -> start + i, start + i + String.length s | None -> start + String.length c.insert, start + String.length c.insert)
     | None -> start + String.length c.insert, start + String.length c.insert
   in
-  r.anchor <- first;
-  r.caret <- last;
-  r.choice <- 0
+  p.anchor <- first;
+  p.caret <- last;
+  p.choice <- 0
 
 (* A variable's path, as an expression or a pattern *)
 let rec find_var name path (node : tree) =
@@ -1178,14 +1235,13 @@ let rec find_var name path (node : tree) =
    typed doesn't read either way, or the selection isn't within a word, it's
    the program before, with all the text in place of the node. *)
 let live (r : replacing) =
-  let root = E r.before and length = String.length r.text in
-  let lo = min r.anchor r.caret and hi = max r.anchor r.caret in
-  let rec back i = if i > 0 && word_char r.text.[i - 1] then back (i - 1) else i in
-  let rec forth i = if i < length && word_char r.text.[i] then forth (i + 1) else i in
-  let start = back lo and stop = forth hi in
-  let before = String.sub r.text 0 start and after = String.sub r.text stop (length - stop) in
-  let name = unused r.text in
-  let mark = unused (r.text ^ " " ^ name) in
+  let root = E r.before and length = String.length r.prompt.text in
+  let lo = min r.prompt.anchor r.prompt.caret and hi = max r.prompt.anchor r.prompt.caret in
+  let word = word_around r.prompt.text lo hi in
+  let start, stop = Option.value word ~default:(lo, hi) in
+  let before = String.sub r.prompt.text 0 start and after = String.sub r.prompt.text stop (length - stop) in
+  let name = unused r.prompt.text in
+  let mark = unused (r.prompt.text ^ " " ^ name) in
   let read text = try read_in root r.path ~name text with Invalid_argument _ | Failure _ | Not_found -> Error "" in
   let into () =
     match read (before ^ " " ^ mark ^ " " ^ after) with
@@ -1207,7 +1263,7 @@ let live (r : replacing) =
         Some (root, After at)
       | Error _ -> None
   in
-  let found = if forth lo < hi then None else match into () with Some found -> Some found | None -> after_node () in
+  let found = if word = None then None else match into () with Some found -> Some found | None -> after_node () in
   match found, expression_at root r.path with
   | Some (E doc, at), _ -> doc, Word {start; stop; at}
   | _, Some at ->
@@ -1246,11 +1302,9 @@ let start_replace st =
         String.sub text 0 (snd (List.assoc [0] spans))
       | node -> if hole node then "" else print_at ~comments:false (root st) path
     in
-    let r =
-      {path; origin = st.cursor; comment = false; before = st.doc; view = Whole;
-       completions = completions (root st) path [] None; scope = []; own = type_at st.doc path;
-       choice = 0; text; anchor = 0; caret = String.length text}
-    in
+    let prompt = prompt ?own:(type_at st.doc path) text in
+    prompt.completions <- completions (root st) path [] None;
+    let r = {path; origin = st.cursor; comment = false; before = st.doc; view = Whole; prompt} in
     st.replacing <- Some r;
     relive st r;
     st.message <- ""
@@ -1272,10 +1326,7 @@ let start_comment st =
   | _, None -> st.message <- "only expressions have comments"
   | _, Some path ->
     let text = Option.value (comment_on (get untyped (root st) path)) ~default:"" in
-    st.replacing <-
-      Some {path; origin = st.cursor; comment = true; before = st.doc; view = Whole; completions = []; scope = [];
-            own = None; choice = 0;
-            text; anchor = 0; caret = String.length text};
+    st.replacing <- Some {path; origin = st.cursor; comment = true; before = st.doc; view = Whole; prompt = prompt text};
     st.message <- ""
 
 (* Choosing a literal's notation *)
@@ -1580,13 +1631,13 @@ let finish st r =
   st.doc <- r.before;
   st.cursor <- r.origin;
   if r.comment then begin
-    let comment = if String.trim r.text = "" then None else Some r.text in
+    let comment = if String.trim r.prompt.text = "" then None else Some r.prompt.text in
     change st (update (root st) r.path (set_comment comment)) r.origin;
     true
   end
-  else if String.trim r.text = "" then (delete st; true)
+  else if String.trim r.prompt.text = "" then (delete st; true)
   else
-    match attempt (fun () -> Some (fill (root st) r.path r.text)) with
+    match attempt (fun () -> Some (fill (root st) r.path r.prompt.text)) with
     | Some (Ok (root, paths)) ->
       let hole = List.find_opt (fun h -> List.exists (fun p -> is_prefix p h) paths) (holes root) in
       change st root (Option.value hole ~default:(List.hd paths));
@@ -1620,82 +1671,59 @@ let deselect st =
 (* Keys while replacing, other than typing. Returns whether the key was used.
    A comment can have several lines: Shift+Enter is left to the browser,
    which starts one. *)
-(* Where the placeholders are in [text]: each `_` by itself, outside quotes *)
-let placeholders text =
-  let n = String.length text in
-  let rec go i quoted found =
-    if i >= n then List.rev found
-    else match text.[i] with
-      | '"' -> go (i + 1) (not quoted) found
-      | '\\' -> go (i + 2) quoted found
-      | '_' when not quoted && (i = 0 || not (word_char text.[i - 1])) && (i + 1 = n || not (word_char text.[i + 1])) ->
-        go (i + 1) quoted (i :: found)
-      | _ -> go (i + 1) quoted found
-  in
-  go 0 false []
-
-(* The position after the spaces from [i] in [text] *)
-let rec past_spaces text i = if i < String.length text && text.[i] = ' ' then past_spaces text (i + 1) else i
-
-(* Keywords that go between the parts of a form, which typing moves past if
-   they're next *)
-let separators = ["in"; "do"; "or"; "as"; "using"]
-
-(* Typing [c], a character that isn't part of a word, where it's already
-   next, maybe after spaces, moves past it rather than putting it there
-   again, as does typing a separator before it, once [c] ends it. A space
-   is only moved past before what isn't a word, or is a placeholder, so a
-   word typed after it doesn't run into the one there. Then a placeholder
-   next, after spaces, is selected, to type over. Returns whether it moved
-   past anything. *)
-let step_over (r : replacing) c =
-  let text = r.text and caret = r.caret in
-  let rec back i = if i > 0 && word_char text.[i - 1] then back (i - 1) else i in
-  let word = String.sub text (back caret) (caret - back caret) in
-  let follows i w =
-    i + String.length w <= String.length text && String.sub text i (String.length w) = w
-    && (i + String.length w = String.length text || not (word_char text.[i + String.length w]))
-  in
-  (* A separator typed before itself goes, so the one there's moved past *)
+(* Typing [c], which isn't part of a word, where it's next already, maybe
+   after spaces, in punctuation, moves past it rather than putting it there
+   again, as does typing a keyword before the same keyword, once [c] ends
+   it. A space is only moved past before what isn't a word, or is a
+   placeholder, so a word typed after it doesn't run into the one there.
+   Then a placeholder next is selected, to type over. Returns whether it
+   moved past anything. *)
+let step_over (p : prompt) c =
+  let next text i = List.find_opt (fun l -> l.start >= i) (lex text) in
+  (* A keyword typed before the same one goes, and the one there's moved past *)
   let text, caret =
-    let next = past_spaces text caret in
-    if List.mem word separators && follows next word then
-      let start = back caret in
-      String.sub text 0 start ^ String.sub text caret (String.length text - caret),
-      next - (caret - start) + String.length word
-    else text, caret
+    match List.find_opt (fun l -> l.stop = p.caret) (lex p.text), next p.text p.caret with
+    | Some ({kind = Token t; _} as typed), Some ahead when keyword t && ahead.kind = typed.kind ->
+      String.sub p.text 0 typed.start ^ String.sub p.text p.caret (String.length p.text - p.caret),
+      ahead.stop - (p.caret - typed.start)
+    | _ -> p.text, p.caret
   in
-  let next = past_spaces text caret in
-  let stepped = text <> r.text in
-  let caret, stepped =
-    if c = ' ' && caret < String.length text && text.[caret] = ' '
-       && (next = String.length text || not (word_char text.[next]) || List.mem next (placeholders text))
-    then caret + 1, true
-    else if c <> ' ' && next < String.length text && text.[next] = c then next + 1, true
-    else caret, stepped
+  let length = String.length text in
+  let rec past i = if i < length && text.[i] = ' ' then past (i + 1) else i in
+  let ahead = next text caret in
+  let caret' =
+    if c = ' ' then
+      if caret < length && text.[caret] = ' '
+         && (match ahead with Some l -> not (wordy l.kind) || l.kind = Token Underscore | None -> true)
+      then caret + 1 else caret
+    else
+      let i = past caret in
+      let punctuation = match List.find_opt (fun l -> l.start <= i && i < l.stop) (lex text) with Some l -> not (wordy l.kind) | None -> false in
+      if i < length && text.[i] = c && punctuation then i + 1 else caret
   in
+  let stepped = text <> p.text || caret' <> caret in
   if stepped then begin
-    r.text <- text;
-    let hole = past_spaces text caret in
-    if List.mem hole (placeholders text) then (r.anchor <- hole; r.caret <- hole + 1)
-    else (r.anchor <- caret; r.caret <- caret)
+    p.text <- text;
+    match next text caret' with
+    | Some {kind = Token Underscore; start; stop} when past caret' = start -> p.anchor <- start; p.caret <- stop
+    | _ -> p.anchor <- caret'; p.caret <- caret'
   end;
   stepped
 
 let replacing_key st (r : replacing) key ~shift =
-  let at caret = r.anchor <- caret; r.caret <- caret; relive st r in
+  let at caret = r.prompt.anchor <- caret; r.prompt.caret <- caret; relive st r in
   let delete a b =
-    r.text <- String.sub r.text 0 a ^ String.sub r.text b (String.length r.text - b);
+    r.prompt.text <- String.sub r.prompt.text 0 a ^ String.sub r.prompt.text b (String.length r.prompt.text - b);
     at a
   in
-  let length = String.length r.text in
+  let length = String.length r.prompt.text in
   match r.view with
   (* Past the ends of the word being typed, keys edit and move in the text
      around it *)
-  | Word {start; stop; _} when r.anchor = r.caret && not r.comment
+  | Word {start; stop; _} when r.prompt.anchor = r.prompt.caret && not r.comment
                               && (match key with
-                                  | "Backspace" | "ArrowLeft" -> r.caret = start && start > 0
-                                  | "Delete" | "ArrowRight" -> r.caret = stop && stop < length
+                                  | "Backspace" | "ArrowLeft" -> r.prompt.caret = start && start > 0
+                                  | "Delete" | "ArrowRight" -> r.prompt.caret = stop && stop < length
                                   | "Home" -> start > 0
                                   | "End" -> stop < length
                                   | _ -> false) ->
@@ -1709,31 +1737,31 @@ let replacing_key st (r : replacing) key ~shift =
     end;
     true
   | _ ->
-  let _, _, word = typing r in
+  let _, _, word = typing r.prompt in
   match key with
   | "Enter" when shift && r.comment -> false
-  | _ when String.length key = 1 && not r.comment && r.anchor = r.caret && not (word_char key.[0])
-           && step_over r key.[0] ->
+  | _ when String.length key = 1 && not r.comment && r.prompt.anchor = r.prompt.caret
+           && not (wordy (match lex key with [l] -> l.kind | _ -> Stray)) && step_over r.prompt key.[0] ->
     relive st r;
     true
-  | "ArrowDown" | "ArrowUp" when matching r <> [] ->
-    let count = min shown_completions (List.length (matching r)) in
-    r.choice <- (r.choice + (if key = "ArrowDown" then 1 else count - 1)) mod count;
+  | "ArrowDown" | "ArrowUp" when options r <> [] ->
+    let count = min shown_completions (List.length (options r)) in
+    r.prompt.choice <- (r.prompt.choice + (if key = "ArrowDown" then 1 else count - 1)) mod count;
     true
   (* Tab completes what's typed, or what's picked in the menu, and with
      neither, goes to the next placeholder, or with Shift, the one before *)
-  | "Tab" when matching r <> [] && (word <> "" || r.choice <> 0) ->
-    let options = matching r in
-    choose_completion r (List.nth options (min r.choice (List.length options - 1)));
+  | "Tab" when options r <> [] && (word <> "" || r.prompt.choice <> 0) ->
+    let options = options r in
+    choose_completion r.prompt (List.nth options (min r.prompt.choice (List.length options - 1)));
     relive st r;
     true
   | "Tab" when not r.comment ->
-    let holes = placeholders r.text in
+    let holes = placeholders r.prompt.text in
     let target =
-      if shift then List.fold_left (fun found p -> if p < min r.anchor r.caret then Some p else found) None holes
-      else List.find_opt (fun p -> p >= max r.anchor r.caret) holes
+      if shift then List.fold_left (fun found p -> if p < min r.prompt.anchor r.prompt.caret then Some p else found) None holes
+      else List.find_opt (fun p -> p >= max r.prompt.anchor r.prompt.caret) holes
     in
-    Option.iter (fun p -> r.anchor <- p; r.caret <- p + 1; relive st r) target;
+    Option.iter (fun p -> r.prompt.anchor <- p; r.prompt.caret <- p + 1; relive st r) target;
     true
   | "Enter" -> ignore (finish st r); true
   | "Escape" -> cancel st r; true
@@ -2282,9 +2310,14 @@ let arguments_changed = ref (fun () -> ())
    what's being typed in one isn't lost *)
 let argument_inputs : (string list, Dom_html.inputElement Js.t) Hashtbl.t = Hashtbl.create 8
 
-(* The arguments being typed in for a call, while they have the focus, with
-   what can be chosen to type there *)
-let argument_prompt : (string list * replacing) option ref = ref None
+(* Arguments being typed in for a call: the function's path and its type, in
+   the program as it was when they were focused, which they're read in
+   where the function's defined *)
+type arguments = {fn : path; fn_type : Type.t option; source : expr; typed : prompt}
+
+(* The arguments being typed in for a call, while they have the focus, by
+   the call's key *)
+let argument_prompt : (string list * arguments) option ref = ref None
 
 (* Whether the editor's being drawn, which takes inputs out and puts them
    back, and focuses the one that was, which isn't typing moving to it *)
@@ -2297,28 +2330,24 @@ let argument_paths : (string list, path) Hashtbl.t = Hashtbl.create 8
 (* Which of the arguments in [text] the caret's in: one named, or else the
    one after how many come before it *)
 let argument_at text caret =
-  let depth = ref 0 and quoted = ref false and start = ref 0 and count = ref 0 in
-  String.iteri (fun i c ->
-      if i < caret then
-        if !quoted then (if c = '"' then quoted := false)
-        else match c with
-          | '"' -> quoted := true
-          | '(' | '[' | '{' -> incr depth
-          | ')' | ']' | '}' -> decr depth
-          | ',' when !depth = 0 -> incr count; start := i + 1
-          | _ -> ())
-    text;
-  let current = String.trim (String.sub text !start (max 0 (caret - !start))) in
-  let rec name i = if i < String.length current && word_char current.[i] && current.[i] <> '.' then name (i + 1) else i in
-  if String.length current > 1 && current.[0] = '.' then `Named (String.sub current 1 (name 1 - 1))
-  else `Positional !count
+  let rec go depth count current = function
+    | {kind = Token (LeftParen | LeftCurly | LeftSquare); _} as l :: rest -> go (depth + 1) count (l :: current) rest
+    | {kind = Token (RightParen | RightCurly | RightSquare); _} as l :: rest -> go (depth - 1) count (l :: current) rest
+    | {kind = Token Comma; _} :: rest when depth = 0 -> go depth (count + 1) [] rest
+    | l :: rest -> go depth count (l :: current) rest
+    | [] ->
+      match List.rev current with
+      | {kind = Token (Field name); _} :: _ -> `Named name
+      | _ -> `Positional count
+  in
+  go 0 0 [] (List.filter (fun l -> l.stop <= caret) (lex text))
 
 (* What can be chosen to type for the argument the caret's in, ranked by
    the type of the function's parameter for it *)
-let argument_completions (r : replacing) =
-  let params = match Option.map (fun ty -> (Type.prune ty).shape) r.own with Some (Function fn) -> fields_of fn.inputs | _ -> [] in
+let argument_completions a =
+  let params = match Option.map (fun ty -> (Type.prune ty).shape) a.fn_type with Some (Function fn) -> fields_of fn.inputs | _ -> [] in
   let expected =
-    match argument_at r.text r.caret with
+    match argument_at a.typed.text a.typed.caret with
     | `Named name -> List.assoc_opt name params
     | `Positional i -> List.assoc_opt (label i) params
   in
@@ -2327,7 +2356,7 @@ let argument_completions (r : replacing) =
       else Some (snippet "argument" ("." ^ name ^ " = _") ~select:"_"))
       params
   in
-  r.completions <- named @ completions (E r.before) r.path r.scope (Option.bind expected known_type)
+  a.typed.completions <- named @ completions (E a.source) a.fn a.typed.scope (Option.bind expected known_type)
 
 (* A prompt for the arguments for the call at [at]: the variables in scope
    where the function's defined, which they're read in, and its type *)
@@ -2338,14 +2367,12 @@ let argument_prompt_for st at text =
     | Binding _ -> at @ [1], fst (Option.get (split at))
     | _ -> at, at
   in
-  let vars = match at_hole root scope with Some (vars, _, _) -> vars | None -> [] in
-  let r = {
-    path = fn; origin = st.cursor; comment = false; before = st.doc; view = Whole; completions = [];
-    scope = vars; own = Option.map Type.instantiate (type_at st.doc fn); choice = 0;
-    text; anchor = String.length text; caret = String.length text;
-  } in
-  argument_completions r;
-  r
+  let typed = prompt text in
+  typed.anchor <- String.length text;
+  typed.scope <- (match at_hole root scope with Some (vars, _, _) -> vars | None -> []);
+  let a = {fn; fn_type = Option.map Type.instantiate (type_at st.doc fn); source = st.doc; typed} in
+  argument_completions a;
+  a
 
 let argument_input st key =
   match Hashtbl.find_opt argument_inputs key with
@@ -2362,23 +2389,23 @@ let argument_input st key =
     input##.onclick := own;
     input##.ondblclick := own;
     (* What's typed, and where the caret is, for the prompt *)
-    let read (r : replacing) =
-      r.text <- Js.to_string input##.value;
-      r.anchor <- input##.selectionStart;
-      r.caret <- input##.selectionEnd;
-      argument_completions r
+    let read a =
+      a.typed.text <- Js.to_string input##.value;
+      a.typed.anchor <- input##.selectionStart;
+      a.typed.caret <- input##.selectionEnd;
+      argument_completions a
     in
     (* The prompt for these arguments, made when they're focused, or else
        once they're typed in, if focusing them hasn't, and again once the
        program's changed *)
     let prompt () =
       match !argument_prompt with
-      | Some (k, r) when k = key && r.before == st.doc -> Some r
+      | Some (k, a) when k = key && a.source == st.doc -> Some a
       | _ ->
         Option.map (fun at ->
-            let r = argument_prompt_for st at (Js.to_string input##.value) in
-            argument_prompt := Some (key, r);
-            r)
+            let a = argument_prompt_for st at (Js.to_string input##.value) in
+            argument_prompt := Some (key, a);
+            a)
           (Hashtbl.find_opt argument_paths key)
     in
     input##.onkeydown := Dom_html.handler (fun ev ->
@@ -2386,20 +2413,21 @@ let argument_input st key =
         let name = Js.Optdef.case ev##.key (fun () -> "") Js.to_string in
         let prompt = prompt () in
         match prompt, name with
-        | Some r, ("ArrowDown" | "ArrowUp" | "Tab") when matching r <> [] ->
-          let options = matching r in
+        | Some a, ("ArrowDown" | "ArrowUp" | "Tab") when matching a.typed <> [] ->
+          let p = a.typed in
+          let options = matching p in
           if name = "Tab" then begin
-            choose_completion r (List.nth options (min r.choice (List.length options - 1)));
-            input##.value := Js.string r.text;
-            input##setSelectionRange r.anchor r.caret;
+            choose_completion p (List.nth options (min p.choice (List.length options - 1)));
+            input##.value := Js.string p.text;
+            input##setSelectionRange p.anchor p.caret;
             fit ();
-            read r;
-            Hashtbl.replace inputs key r.text;
+            read a;
+            Hashtbl.replace inputs key p.text;
             !arguments_changed ()
           end
           else begin
             let count = min shown_completions (List.length options) in
-            r.choice <- (r.choice + (if name = "ArrowDown" then 1 else count - 1)) mod count;
+            p.choice <- (p.choice + (if name = "ArrowDown" then 1 else count - 1)) mod count;
             !redraw ()
           end;
           Js._false
@@ -2410,8 +2438,8 @@ let argument_input st key =
     input##.onkeyup := Dom_html.handler (fun ev ->
         let name = Js.Optdef.case ev##.key (fun () -> "") Js.to_string in
         (match prompt () with
-         | Some r when List.mem name ["ArrowLeft"; "ArrowRight"; "Home"; "End"] ->
-           read r;
+         | Some a when List.mem name ["ArrowLeft"; "ArrowRight"; "Home"; "End"] ->
+           read a;
            !redraw ()
          | _ -> ());
         Js._true);
@@ -2430,7 +2458,7 @@ let argument_input st key =
         Js._true);
     input##.oninput := Dom_html.handler (fun _ ->
         fit ();
-        Option.iter (fun r -> read r; r.choice <- 0) (prompt ());
+        Option.iter (fun a -> read a; a.typed.choice <- 0) (prompt ());
         Hashtbl.replace inputs key (Js.to_string input##.value);
         !arguments_changed ();
         Js._true);
@@ -2658,7 +2686,7 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
 let read_text st (r : replacing) =
   (* The text and selection in the browser, of the word being typed, or all
      of the text *)
-  let start, stop = match r.view with Word {start; stop; _} when not r.comment -> start, stop | _ -> 0, String.length r.text in
+  let start, stop = match r.view with Word {start; stop; _} when not r.comment -> start, stop | _ -> 0, String.length r.prompt.text in
   let text = Js.Opt.case st.area##.textContent (fun () -> "") Js.to_string in
   let length = String.length text in
   let offset node offset =
@@ -2671,23 +2699,23 @@ let read_text st (r : replacing) =
   let selection = Dom_html.window##getSelection in
   begin match offset selection##.anchorNode selection##.anchorOffset,
               offset selection##.focusNode selection##.focusOffset with
-    | anchor, caret -> r.anchor <- start + anchor; r.caret <- start + caret
-    | exception _ -> r.anchor <- start + length; r.caret <- start + length
+    | anchor, caret -> r.prompt.anchor <- start + anchor; r.prompt.caret <- start + caret
+    | exception _ -> r.prompt.anchor <- start + length; r.prompt.caret <- start + length
   end;
-  r.text <- String.sub r.text 0 start ^ text ^ String.sub r.text stop (String.length r.text - stop)
+  r.prompt.text <- String.sub r.prompt.text 0 start ^ text ^ String.sub r.prompt.text stop (String.length r.prompt.text - stop)
 
 (* Puts the text and selection in the browser, of the word being typed, or
    all of the text, and focuses it *)
 let show_text st (r : replacing) =
-  let first, last = match r.view with Word {start; stop; _} when not r.comment -> start, stop | _ -> 0, String.length r.text in
-  let text = String.sub r.text first (last - first) in
+  let first, last = match r.view with Word {start; stop; _} when not r.comment -> start, stop | _ -> 0, String.length r.prompt.text in
+  let text = String.sub r.prompt.text first (last - first) in
   let current = Js.Opt.case st.area##.textContent (fun () -> "") Js.to_string in
   if current <> text then st.area##.textContent := Js.some (Js.string text);
   st.area##focus;
   let range = doc##createRange in
   let length = String.length text in
   let clamp n = max 0 (min length n) in
-  let start = clamp (min r.anchor r.caret - first) and stop = clamp (max r.anchor r.caret - first) in
+  let start = clamp (min r.prompt.anchor r.prompt.caret - first) and stop = clamp (max r.prompt.anchor r.prompt.caret - first) in
   begin match Js.Opt.to_option st.area##.firstChild with
     | Some child -> range##setStart child start; range##setEnd child stop
     | None ->
@@ -2843,8 +2871,8 @@ let draw_row_marks (editor : Dom_html.element Js.t) =
 
 (* The completions matching what's typed in place of a node, as a menu under
    it, with the one picked out highlighted, and how many more there are *)
-let draw_completions (editor : Dom_html.element Js.t) (r : replacing) (under : Dom_html.element Js.t) choose =
-  match matching r with
+let draw_completions (editor : Dom_html.element Js.t) (p : prompt) options (under : Dom_html.element Js.t) choose =
+  match options with
   | [] -> ()
   | options ->
     let box = under##getBoundingClientRect in
@@ -2854,7 +2882,7 @@ let draw_completions (editor : Dom_html.element Js.t) (r : replacing) (under : D
     el##.style##.left := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.left));
     List.iteri (fun i c ->
         let item = Dom_html.createDiv doc in
-        item##.className := Js.string (if i = r.choice then "choice picked" else "choice");
+        item##.className := Js.string (if i = p.choice then "choice picked" else "choice");
         Dom.appendChild item (text (arrows c.label));
         let kind = Dom_html.createSpan doc in
         kind##.className := Js.string "kind";
@@ -2892,8 +2920,8 @@ and draw_now st =
       | Some at when not r.comment ->
         Option.iter (fun (vars, expected) ->
             let root, path = match r.view with Whole -> E r.before, r.path | Word _ -> E st.doc, at in
-            r.scope <- vars;
-            r.completions <- completions root path vars (known_type expected))
+            r.prompt.scope <- vars;
+            r.prompt.completions <- completions root path vars (known_type expected))
           (List.assoc_opt at holes)
       | _ -> ())
     st.replacing;
@@ -2975,19 +3003,19 @@ and draw_now st =
   (* What can be chosen to type in place of a node, or for a call's arguments *)
   begin match st.replacing, !argument_prompt with
     | Some r, _ when not r.comment ->
-      draw_completions editor r st.area (fun c ->
+      draw_completions editor r.prompt (options r) st.area (fun c ->
           read_text st r;
-          choose_completion r c;
+          choose_completion r.prompt c;
           relive st r;
           !redraw ())
-    | _, Some (key, r) ->
+    | _, Some (key, a) ->
       Option.iter (fun (input : Dom_html.inputElement Js.t) ->
-          draw_completions editor r (input :> Dom_html.element Js.t) (fun c ->
-              choose_completion r c;
-              input##.value := Js.string r.text;
-              input##setSelectionRange r.anchor r.caret;
-              argument_completions r;
-              Hashtbl.replace inputs key r.text;
+          draw_completions editor a.typed (matching a.typed) (input :> Dom_html.element Js.t) (fun c ->
+              choose_completion a.typed c;
+              input##.value := Js.string a.typed.text;
+              input##setSelectionRange a.typed.anchor a.typed.caret;
+              argument_completions a;
+              Hashtbl.replace inputs key a.typed.text;
               !arguments_changed ()))
         (Hashtbl.find_opt argument_inputs key)
     | _ -> ()
@@ -3127,7 +3155,7 @@ let () =
   let typed () =
     Option.iter (fun r ->
         read_text st r;
-        r.choice <- 0;
+        r.prompt.choice <- 0;
         if not r.comment then begin
           relive st r;
           draw st
