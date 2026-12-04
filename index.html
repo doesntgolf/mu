@@ -23,8 +23,22 @@
     /* The program, at its natural width, with the values beside it */
     #program { overflow-x: auto; padding: 12px 16px; border: 1px solid var(--border);
                border-radius: 8px; }
+    /* Leaving room for the values, a line too long wraps, between tokens,
+       and what's wrapped is further in than a line within it would be. A
+       line within another is drawn from where that one starts, rather than
+       where its text wraps to. */
     #editor { display: inline-block; position: relative; vertical-align: top;
-              white-space: pre; min-width: 1ch; min-height: 1.6em; }
+              max-width: max(40ch, calc(100% - 44ch)); white-space: pre-wrap; overflow-wrap: break-word;
+              min-width: 1ch; min-height: 1.6em; }
+    @property --wrap { syntax: "<length>"; inherits: true; initial-value: 0px; }
+    @property --indent { syntax: "<length>"; inherits: true; initial-value: 0px; }
+    /* In the program's characters, even in smaller text, like a problem's */
+    #editor { --wrap: 4ch; --indent: 2ch; }
+    #editor .line { padding-left: var(--wrap); text-indent: calc(-1 * var(--wrap)); }
+    #editor .line.indent { padding-left: calc(var(--wrap) + var(--indent)); }
+    #editor .line :is(.line, .comment, .problem) { margin-left: calc(-1 * var(--wrap)); }
+    #editor .line .problem.indent { margin-left: calc(var(--indent) - var(--wrap)); }
+    #editor :is(.comment, .problem, .value, .cell, .arguments, .menu) { text-indent: 0; }
     /* Level with the line their node starts on */
     .value { position: absolute; left: 100%; margin-left: 4ch; max-width: 40ch;
              overflow: hidden; text-overflow: ellipsis; white-space: pre; color: var(--dim); }
@@ -84,9 +98,9 @@
     .inferred { color: var(--dim); }
     .node { border-radius: 3px; }
     .node:hover { background: var(--hover); }
-    .node.selected, .node.selected .line { background: var(--select); }
+    .node.selected, .node.selected :is(.line, .comment) { background: var(--select); }
     /* Selected rows other than the cursor's, which the selection moves from */
-    .node.selected.with-cursor, .node.selected.with-cursor .line { background: var(--select-also); }
+    .node.selected.with-cursor, .node.selected.with-cursor :is(.line, .comment) { background: var(--select-also); }
     /* Where rows are inserted, before and after the selected one */
     .row-mark { position: absolute; background: var(--mark); border-radius: 1px; pointer-events: none; }
     /* A comment, on a line before what it's on */
@@ -105,7 +119,7 @@
     .problem.indent { margin-left: 2ch; padding-left: 8px; }
     .problem.warning { border-left-color: var(--warning); background: var(--warning-bg); color: var(--warning); }
     /* The text typed in place of a node, which grows as it's typed */
-    .cell { display: inline-block; min-width: 1ch; vertical-align: top; white-space: pre;
+    .cell { display: inline-block; min-width: 1ch; vertical-align: top; white-space: pre-wrap;
             outline: none; border-radius: 3px; background: var(--hover);
             box-shadow: inset 0 -1px var(--dim); }
     #output { white-space: pre-wrap; background: var(--panel); padding: 6px 12px;

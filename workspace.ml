@@ -1866,6 +1866,11 @@ let trim_end s =
   while !n > 0 && s.[!n - 1] = ' ' do decr n done;
   String.sub s 0 !n
 
+let trim_start s =
+  let n = ref 0 in
+  while !n < String.length s && s.[!n] = ' ' do incr n done;
+  String.sub s !n (String.length s - !n)
+
 (* Set below, once drawing the whole workspace is defined *)
 let redraw = ref (fun () -> ())
 
@@ -2713,31 +2718,45 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
       pending := []
     in
     let report = if block then (fun notice -> pending := notice :: !pending) else report in
-    let new_line indent =
+    (* Whether the last thing drawn is a block, so what's after it is on a
+       line of its own *)
+    let after_block = ref false in
+    (* A line, after [lead], like a comment, which is a line before it, so
+       the line's text is what it starts with, which is what a line that's
+       too long wraps from *)
+    let new_line ?lead indent =
       flush ();
       indented := indent;
+      after_block := false;
+      Option.iter (fun (lead : Dom_html.element Js.t) ->
+          if indent then lead##.classList##add (Js.string "indent");
+          Dom.appendChild el lead)
+        lead;
       let div = Dom_html.createDiv doc in
       div##.className := Js.string (if indent then "line indent" else "line");
       Dom.appendChild el div;
       line := (div :> Dom.node Js.t)
     in
-    (* The text before a break, which is put on one side of it. After a block,
-       it's on a line of its own. *)
-    let after_block = ref false in
-    (* [lead], like a comment, goes at the start of what's after the text *)
+    (* What's after a block starts a line, as the block's lines do, where
+       it would be drawn anyway, with this one's indent if it's on a line of
+       this node's *)
+    let resume () = if !after_block then new_line (!line != (el :> Dom.node Js.t) && !indented) in
+    (* The text before a break, which is put on one side of it *)
     let put ?lead gap break =
-      let lead () = Option.iter (Dom.appendChild !line) lead in
       match break with
       | Some (Ends_line indent) ->
         let gap = if !after_block then String.trim gap else trim_end gap in
-        if gap <> "" then Dom.appendChild !line (code gap);
-        new_line indent;
-        lead ()
+        if gap <> "" then begin resume (); Dom.appendChild !line (code gap) end;
+        new_line ?lead indent
       | Some (Starts_line indent) ->
-        new_line indent;
-        lead ();
+        new_line ?lead indent;
         Dom.appendChild !line (code (String.trim gap ^ " "))
-      | None -> if gap <> "" then Dom.appendChild !line (code gap); lead ()
+      | None ->
+        let gap = if !after_block then trim_start gap else gap in
+        if gap <> "" then begin resume (); Dom.appendChild !line (code gap) end;
+        (* A comment within a line is a line, and what's after it starts
+           one, both where they'd be drawn anyway *)
+        if lead <> None then new_line ?lead (!line != (el :> Dom.node Js.t) && !indented)
     in
     let breaks =
       List.mapi (fun i child -> if block then line_break node i child else None) (children typed node)
@@ -2765,8 +2784,9 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
           in
           note_line_comment ctx p child lead;
           if last then Option.iter (fun el -> ctx.line_comments <- (p, el) :: ctx.line_comments) lead;
-          put ?lead:(Option.map (fun el -> (el :> Dom.node Js.t)) lead) g (List.nth breaks i);
+          put ?lead g (List.nth breaks i);
           let down = match child with Binding _ | Bound _ | Declaration _ -> true | Acc _ -> false | _ -> block in
+          resume ();
           if List.mem_assoc p ctx.evaluation.slots then Dom.appendChild !line (slot st ctx.evaluation p);
           Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) ~down ~last ~comment_drawn p child);
           (* What's being typed after what it ends *)
@@ -3049,15 +3069,19 @@ and draw_now st =
   let comment = comment_part st ctx [] root in
   note_line_comment ctx [] root comment;
   Option.iter (Dom.appendChild editor) comment;
-  if List.mem_assoc [] evaluation.slots then Dom.appendChild editor (slot st evaluation []);
+  (* The program's first line, which its other lines are within *)
+  let first = Dom_html.createDiv doc in
+  first##.className := Js.string "line";
+  Dom.appendChild editor first;
+  if List.mem_assoc [] evaluation.slots then Dom.appendChild first (slot st evaluation []);
   let pending = ref [] in
-  Dom.appendChild editor (render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root);
+  Dom.appendChild first (render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root);
   if typed_after st [] then begin
     ctx.placed <- true;
-    Dom.appendChild editor (text " ");
-    Dom.appendChild editor st.area
+    Dom.appendChild first (text " ");
+    Dom.appendChild first st.area
   end;
-  if st.replacing <> None && not ctx.placed then Dom.appendChild editor st.area;
+  if st.replacing <> None && not ctx.placed then Dom.appendChild first st.area;
   List.iter (fun notice -> Dom.appendChild editor (problem_block false notice)) (List.rev !pending);
   (* What a call returns is shown in its slot if its body's last expression
      is on the same line *)
