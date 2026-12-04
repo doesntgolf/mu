@@ -514,3 +514,64 @@ a surrogate. It reads strings that are UTF-8, so `"\xff" using utf8` is an error
 text as a string. `utf8.of_bytes` gives `#ok` and the text bytes are, or `#not_utf8`,
 `utf8.bytes` gives text's bytes back, and `utf8.append` joins two texts. As `bytes` and `utf8`
 both read strings, a string's notation is only inferred where it's used as one or the other.
+
+#### Lists
+
+A list is written in square brackets, as in `[a, b, c]`, which is
+`&#cons(a, &#cons(b, &#cons(c, &#nil)))`, and `[a, b, ..rest]` ends in the list `rest`
+instead of `#nil`. Its items all have one type, and it has the type
+`rec 'l. [#cons('a, 'l), #nil]` of lists of them. It's the same type at each layer, unlike
+the rolls it stands for, which each have their own unless something unifies them.
+
+Unlike the other literals, a list isn't read by a notation, since its items are only known
+once the program runs. Its type takes note of it instead, as a numeral's does, so lists of
+the type are shown as lists: `[1 using nat, ..[2]]` is shown as `[1, 2]`. A notation given
+for a list is preferred to showing it as one, so `[\h, \i] using bytes` is shown as `"hi"`.
+A list that's never met a list literal is shown as the rolls it's made of.
+
+#### Showing values in a notation
+
+Only literals give types notes by being read, so a value built some other way, like a
+list of bytes made with `#cons`, is shown as the tags it's made of. Any expression can be
+given a notation with `using`, as in `e using v.f`, so its values are shown in it. It has
+`e`'s type, with the notation's note, so the note goes wherever the type does. The
+notation is known before running, like a literal's, but it needn't read anything: only its
+`.show` must take `e`'s type. So with `bit = {.show(b) = b [#off -> #plus(0), #on -> #plus(1)]}`,
+`#on using bit` is shown as `1`, and `&#cons(\h, &#cons(\i, &#nil)) using bytes` as `"hi"`.
+
+`using` takes in what's before it, like a match does, so `&e using n` shows the roll in
+`n`. A literal right before it is the literal's own notation, so `5 using int` is read by
+`int`, while in `(5) using int`, `5`'s notation is inferred from the type `int` shows.
+
+#### Documents
+
+A notation's `.show` can also give a document, as `#doc(blocks)`, which the environment
+draws, and `mu` writes as text, much as Markdown would. A document is a list of blocks:
+
+- `#para(inlines)`, a paragraph
+- `#heading(level, inlines)`, from level 1, the largest, to 6
+- `#items(blocks)`, a list, with a block for each item
+- `#code(bytes)`, a block of code
+
+each of which is a list of inlines:
+
+- `#text(bytes)`
+- `#emph(inlines)` and `#strong(inlines)`
+- `#code(bytes)`, code within a line
+- `#link(url, inlines)`, where the URL is bytes
+
+Blocks and inlines are recursive types, so each is rolled. The prelude's `doc` is a
+notation that shows a list of blocks as itself, so a document is written with `using doc`,
+which gives the whole of it the type of a document:
+
+```
+let t(s) = &#text(s) in
+[
+	&#heading(1, [t("Hello")]),
+	&#para([t("Some "), &#emph([t("words")]), t(".")])
+] using doc
+```
+
+Beside the program, a document is drawn on its line with its blocks run together, and
+when it's picked, or a part of what it's in, it's drawn whole under the program. A
+document with a hole in it isn't drawn, and is shown as what it's made of.

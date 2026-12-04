@@ -46,6 +46,27 @@
     @media (prefers-reduced-motion: reduce) { .pending::after { animation: none; } }
     /* A function returned, called right after the call that returned it */
     .value .value { position: static; margin-left: 0; }
+    /* A document: beside the program, on its line, with its blocks run
+       together, and when it's picked, laid out whole under the program */
+    .doc { font-family: system-ui, sans-serif; color: var(--fg); }
+    .doc code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.9em; }
+    .doc a { color: var(--mark); }
+    .value .doc { display: inline; }
+    .value .doc :is(p, h1, h2, h3, h4, h5, h6, ul, li, pre) { display: inline; margin: 0; padding: 0;
+                                                              font-size: inherit; }
+    .value .doc :is(h1, h2, h3, h4, h5, h6) { font-weight: 600; }
+    .value .doc > * + *::before, .value .doc li + li::before { content: " · "; color: var(--dim); }
+    #document { margin: 12px 0; padding: 4px 16px; line-height: 1.5; border: 1px solid var(--border);
+                border-radius: 8px; }
+    #document:empty { display: none; }
+    #document .doc { max-width: 70ch; }
+    #document .doc :is(p, h1, h2, h3, h4, h5, h6, ul, pre) { margin: 0.6em 0; }
+    #document .doc ul { padding-left: 2.5ch; }
+    #document .doc li > :is(p, pre) { margin: 0.2em 0; }
+    #document .doc pre { overflow-x: auto; padding: 6px 10px; background: var(--panel); border-radius: 4px; }
+    #document .doc h1 { font-size: 1.5em; }
+    #document .doc h2 { font-size: 1.25em; }
+    #document .doc h3 { font-size: 1.1em; }
     /* Notations to choose from, under a literal, and what can be chosen to
        type, under it, placed in the window, so the program's box doesn't
        cut them off */
@@ -110,6 +131,7 @@
       <button type="button" data-beside="values">Values</button><button type="button" data-beside="types">Types</button>
     </div>
     <div id="program"><div id="editor"></div></div>
+    <div id="document"></div>
     <pre id="output"></pre>
     <p class="help">
       ←↓↑→ or hjkl: previous sibling, first child, parent, next sibling &middot;

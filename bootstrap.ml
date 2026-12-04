@@ -188,10 +188,16 @@ module Expr = struct
     | Pure of 'e (* `pure e` *)
 
     | The of Annot.t * 'e
+    (* `e using v.f...`, e shown in the notation a variable holds, or a field
+       within it *)
+    | Notated of 'e * (string * string list)
     | Abstract of string * 'e (* `abstract t in e` *)
     | Alias of string * Annot.t * 'e (* `type T = annotation in e` *)
 
     | Literal of literal
+    (* `[a, b, ..rest]`, a list: a roll of #cons for each item, ending in
+       rest, or else in #nil *)
+    | List of {items : 'e list; rest : 'e option}
     | Hole (* `_` *)
 
   (* Expressions as read, at a location ['loc] of the front end's choosing,
@@ -221,9 +227,11 @@ module Expr = struct
     | Bind {pat; defn; body} -> Bind {pat = p pat; defn = e defn; body = e body}
     | Pure x -> Pure (e x)
     | The (ann, x) -> The (ann, e x)
+    | Notated (x, notation) -> Notated (e x, notation)
     | Abstract (name, x) -> Abstract (name, e x)
     | Alias (name, ann, x) -> Alias (name, ann, e x)
     | Literal n -> Literal n
+    | List {items; rest} -> List {items = List.map e items; rest = Option.map e rest}
     | Hole -> Hole
 
   (* The variable a `with` binds its builder to, which binds and pures use.
@@ -247,8 +255,10 @@ module Expr = struct
         | Literal n -> notation_uses n
         | Hole -> []
         | Record {fields; rest} -> all (List.map snd fields @ Option.to_list rest)
+        | List {items; rest} -> all (items @ Option.to_list rest)
         | Field (e, _) | Roll e | The (_, e) | Abstract (_, e) | Alias (_, _, e) -> go e
         | Pure e -> union [[builder_name]; go e]
+        | Notated (e, (name, _)) -> union [[name]; go e]
         | Variant (_, fields) -> all (List.map snd fields)
         | Match (e, clauses) ->
           union (go e :: List.map (fun (p, body) -> union [uses p; without (binds p) (go body)]) clauses)
@@ -286,6 +296,7 @@ module Type = struct
      type has several. *)
   and note =
     | Decimal (* naturals, rec 'n. [#succ('n), #zero], as numerals *)
+    | Listed (* lists, rec 'l. [#cons('a, 'l), #nil], as [a, b, ...] *)
     (* The notation a variable known before running holds, or a field within
        it, which shows values as literals. The variable is the one whose
        type, where it's bound, is [binding]. *)
@@ -378,17 +389,18 @@ module Type = struct
   let generic = max_int
   let counter = ref 0
 
-  (* Notes, each once, with Decimal first *)
+  (* Notes, each once, with Decimal first and Listed last, so a notation
+     given for a list is preferred to showing it as one *)
   let union xs ys =
     let same a b =
       match a, b with
-      | Decimal, Decimal -> true
+      | Decimal, Decimal | Listed, Listed -> true
       | Read a, Read b -> a.binding == b.binding && a.fields = b.fields
       | _ -> false
     in
     let all = List.fold_left (fun acc y -> if List.exists (same y) acc then acc else acc @ [y]) [] (xs @ ys) in
-    let decimal = function Decimal -> true | Read _ -> false in
-    List.filter decimal all @ List.filter (fun note -> not (decimal note)) all
+    let rank = function Decimal -> 0 | Read _ -> 1 | Listed -> 2 in
+    List.stable_sort (fun a b -> Int.compare (rank a) (rank b)) all
 
   let notes ?(level = !level) set = ref (Notations {set = union [] set; level})
 
@@ -1265,16 +1277,38 @@ module Type = struct
     let bit () = variant ["0", empty (); "1", empty ()] in
     record (List.init 8 (fun i -> label i, bit ()))
 
+  (* Lists of [item] *)
+  let list ?notations item =
+    recursive ?notations (empty ()) (fun l -> variant ["cons", record [label 0, item; label 1, l]; "nil", empty ()])
+
   (* A literal as a notation is given it, and gives it back: a numeral's
      sign and magnitude, a character's code point, or a string's bytes *)
   let numeral () =
     let magnitude () = record [label 0, natural ()] in
     ["plus", magnitude (); "minus", magnitude ()]
   let character () = ["char", record [label 0, natural ()]]
-  let string () =
-    let bytes = recursive (empty ()) (fun l -> variant ["cons", record [label 0, byte (); label 1, l]; "nil", empty ()]) in
-    ["string", record [label 0, bytes]]
+  let string () = ["string", record [label 0, list (byte ())]]
   let given = function Number _ -> numeral () | Char _ -> character () | String _ -> string ()
+
+  (* A document, which a notation can show a value as but not read: a list
+     of blocks, of inline text. Text is bytes. *)
+  let document () =
+    let text () = record [label 0, list (byte ())] in
+    let inline = recursive (empty ()) (fun i ->
+        variant ["text", text (); "emph", record [label 0, list i]; "strong", record [label 0, list i];
+                 "code", text (); "link", record [label 0, list (byte ()); label 1, list i]])
+    in
+    let block = recursive (empty ()) (fun b ->
+        variant ["para", record [label 0, list inline];
+                 "heading", record [label 0, natural (); label 1, list inline];
+                 "items", record [label 0, list b]; "code", text ()])
+    in
+    ["doc", record [label 0, list block]]
+
+  (* How a notation shows values of type [ty], as any literal, or as a
+     document *)
+  let shows ty =
+    func (record [label 0, ty]) (empty ()) (variant (numeral () @ character () @ string () @ document ()))
 
   (* A notation for values of type [ty]: how it reads literals like
      [written], as [ty] or something else that says why not, and how it
@@ -1284,41 +1318,64 @@ module Type = struct
       func (record [label 0, variant (given written) ~rest:(fresh ())]) (empty ())
         (variant ["ok", record [label 0, ty]] ~rest:(fresh ()))
     in
-    let show = func (record [label 0, ty]) (empty ()) (variant (numeral () @ character () @ string ())) in
-    record ["read", read; "show", show] ~rest:(fresh ())
+    record ["read", read; "show", shows ty] ~rest:(fresh ())
 
-  (* The type of literals like [written] in the notation [binding] holds, or
-     a field within it, which has it as a note, and the problem with it, if
-     any *)
-  let notated written binding fields =
+  (* A type with the note of the notation [binding] holds, or a field within
+     it, and the problem [check] finds with that notation's type, if any *)
+  let noted binding fields check =
     let ty = {(fresh ()) with notes = notes [Read {binding; fields}]} in
-    let reads given = record ["read", func (record [label 0, given]) (empty ()) (fresh ())] ~rest:(fresh ()) in
     let rec go held = function
-      | [] when fits (reads (fresh ())) held && not (fits (reads (variant (given written) ~rest:(fresh ()))) held) ->
-        Some (Not_read written)
-      | [] -> expect (notation written ty) held
+      | [] -> check ty held
       | field :: fields ->
         let inner = fresh () in
         first (expect (record [field, inner] ~rest:(fresh ())) held) (fun () -> go inner fields)
     in
     ty, go (instantiate binding) fields
 
+  (* The type of literals like [written] in a notation, and the problem with
+     it, if any *)
+  let notated written binding fields =
+    let reads given = record ["read", func (record [label 0, given]) (empty ()) (fresh ())] ~rest:(fresh ()) in
+    noted binding fields (fun ty held ->
+        if fits (reads (fresh ())) held && not (fits (reads (variant (given written) ~rest:(fresh ()))) held)
+        then Some (Not_read written)
+        else expect (notation written ty) held)
+
+  (* The type of values shown in a notation, and the problem with it, if
+     any. It needn't read anything. *)
+  let shown binding fields =
+    noted binding fields (fun ty held -> expect (record ["show", shows ty] ~rest:(fresh ())) held)
+
+  (* What [f] gives, from the type of the variable [name] where it's bound,
+     if it can hold a notation: one known before the program runs *)
+  let with_notation scope name f =
+    match List.assoc_opt name scope.vars with
+    | None -> fresh (), Some (Unbound_variable name)
+    | Some _ when not (List.mem name scope.consts) -> fresh (), Some (Not_constant name)
+    | Some binding -> f binding
+
   (* The notations among [known] variables, and fields within them a few
-     deep, that read literals like [written] as [ty] *)
+     deep, that read literals like [written] as [ty]. Only how they read is
+     checked, which is all that tells them apart; the rest of the one
+     chosen is checked once it's filled in. The variables' types are walked
+     as they're bound, and only a record with .read is instantiated, to
+     check it. *)
   let notations_for known written ty =
-    let wanted = notation written ty in
-    let rec within depth name fields ty =
-      let inner =
-        match row_of `Record ty with
-        | Some row when depth > 0 ->
-          let fields' = fst (flatten `Record row) in
-          List.concat_map (fun (field, ty) -> within (depth - 1) name (fields @ [field]) ty)
-            (List.filteri (fun i (field, _) -> not (List.mem_assoc field (List.take i fields'))) fields')
-        | _ -> []
-      in
-      (if fits wanted ty then [name, fields] else []) @ inner
+    let wanted =
+      record ["read", func (record [label 0, variant (given written) ~rest:(fresh ())]) (empty ())
+                        (variant ["ok", record [label 0, ty]] ~rest:(fresh ()))] ~rest:(fresh ())
     in
-    List.concat_map (fun (name, ty) -> within 2 name [] (instantiate ty)) known
+    let rec within depth name fields ty =
+      match row_of `Record ty with
+      | Some row ->
+        let fields' = fst (flatten `Record row) in
+        let fields' = List.filteri (fun i (field, _) -> not (List.mem_assoc field (List.take i fields'))) fields' in
+        (if List.mem_assoc "read" fields' && fits wanted (instantiate ty) then [name, fields] else [])
+        @ (if depth > 0 then List.concat_map (fun (field, ty) -> within (depth - 1) name (fields @ [field]) ty) fields'
+           else [])
+      | None -> []
+    in
+    List.concat_map (fun (name, ty) -> within 2 name [] ty) known
 
   (* A literal's type, and the problem with it, if any. Its notation must be
      known before the program runs. Without one, it's inferred once the
@@ -1330,11 +1387,7 @@ module Type = struct
       let ty = fresh ~level:0 () in
       scope.inferred := {literal = n; ty; known = known scope; at} :: !(scope.inferred);
       ty, None
-    | Some (name, fields) ->
-      match List.assoc_opt name scope.vars with
-      | None -> fresh (), Some (Unbound_variable name)
-      | Some _ when not (List.mem name scope.consts) -> fresh (), Some (Not_constant name)
-      | Some binding -> notated n.written binding fields
+    | Some (name, fields) -> with_notation scope name (fun binding -> notated n.written binding fields)
 
   (* Fills in the notations of literals written without them. Each is the one
      notation that fits, of those known where it's written. Filling one in
@@ -1534,6 +1587,16 @@ module Type = struct
       let ty, problem = literal scope e.loc n in
       node (Literal n) ty (found expected ty problem)
 
+    (* A list literal's type takes note of it, so lists of the type are shown
+       as lists *)
+    | List {items; rest} ->
+      let item = fresh () in
+      let ty = list ~notations:[Listed] item in
+      let mismatch = expect expected ty in
+      let items = List.map (check scope item) items in
+      let rest = Option.map (check scope ty) rest in
+      node (List {items; rest}) ty mismatch
+
     | Dep name ->
       let ty = fresh () in
       let record = record [name, ty] ~rest:(fresh ()) in
@@ -1662,6 +1725,13 @@ module Type = struct
       let ty = annotation scope e.loc ann in
       let x = check scope (repr ty) x in
       node (The (ann, x)) ty (expect expected ty)
+
+    (* `e using v.f...` has e's type, with the notation's note, so its values
+       are shown in it *)
+    | Notated (x, (name, fields)) ->
+      let ty, problem = with_notation scope name (fun binding -> shown binding fields) in
+      let x = check scope ty x in
+      node (Notated (x, (name, fields))) ty (found expected ty problem)
 
     | Function {params; deps; body} ->
       let (params, deps, body), ty, problem = lambda scope expected e.loc params deps body in
@@ -2188,21 +2258,26 @@ module Parsing = struct
     in
     let pnode pat start stop = {Pat.pat; loc = (start, stop)}, stop in
 
+    (* A notation, `v.f...` after `using` *)
+    let notation pos =
+      match tokenize pos with
+      | Ident name, next ->
+        let rec fields acc pos =
+          match tokenize pos with
+          | Field name, next -> fields (name :: acc) next
+          | _ -> List.rev acc, pos
+        in
+        let fields, pos = fields [] next in
+        (name, fields), pos
+      | _ -> unexpected pos
+    in
+
     (* A literal, and `using v.f...`, naming its notation *)
     let literal written pos =
       match tokenize pos with
       | Using, next ->
-        begin match tokenize next with
-          | Ident name, next ->
-            let rec fields acc pos =
-              match tokenize pos with
-              | Field name, next -> fields (name :: acc) next
-              | _ -> List.rev acc, pos
-            in
-            let fields, pos = fields [] next in
-            {written; notation = Some (name, fields)}, pos
-          | _ -> unexpected next
-        end
+        let notation, pos = notation next in
+        {written; notation = Some notation}, pos
       | _ -> {written; notation = None}, pos
     in
 
@@ -2371,15 +2446,16 @@ module Parsing = struct
       commented comment (compound_expr start e pos)
 
     (* The operand of `&`, `the T` and `pure` takes field accesses and
-       applications, but not a match, so `&e [clauses]` matches on `&e` *)
+       applications, but not a match or `using`, so `&e [clauses]` matches on
+       `&e` *)
     and operand pos =
       let comment, pos = comment pos in
       let start = skip input pos in
       let e, pos = atomic_expr pos in
       commented comment (compound_expr ~matches:false start e pos)
 
-    (* Field accesses, applications and matches on [left], which begins at
-       [start] *)
+    (* Field accesses, applications, matches and `using` on [left], which
+       begins at [start] *)
     and compound_expr ?(matches = true) start left pos =
       let continue ?(matches = matches) (e, next) = compound_expr ~matches start e next in
       match tokenize pos with
@@ -2397,6 +2473,10 @@ module Parsing = struct
         in
         let clauses, _, _, next = sequence ~sep:Equal clause RightSquare next in
         continue ~matches:true (enode (Expr.Match (left, List.map snd clauses)) start next)
+
+      | Using, next when matches ->
+        let notation, next = notation next in
+        continue (enode (Expr.Notated (left, notation)) start next)
 
       | _ -> left, pos
 
@@ -2442,6 +2522,12 @@ module Parsing = struct
       | Tag tag, next ->
         let fields, next = payload expr next in
         enode (Expr.Variant (tag, fields)) start next
+
+      | LeftSquare, next ->
+        let items, rest, _, stop = sequence ~rest:expr ~sep:Equal expr RightSquare next in
+        if List.exists Fun.id (List.mapi (fun i (name, _) -> name <> label i) items) then
+          fail next "a list's items can't be named";
+        enode (Expr.List {items = List.map snd items; rest}) start stop
 
       | Ampersand, next ->
         let e, next = operand next in
@@ -2530,6 +2616,42 @@ module Parsing = struct
   let parse_type input = let _, _, ty = grammar input in ty ()
 end
 
+(* Documents, as notations show values as them, to be drawn *)
+module Doc = struct
+  type inline =
+    | Text of string
+    | Emph of inline list
+    | Strong of inline list
+    | Code of string
+    | Link of string * inline list (* its URL, and what it says *)
+
+  type block =
+    | Para of inline list
+    | Heading of int * inline list (* from 1, the largest, to 6 *)
+    | Items of block list
+    | Code_block of string
+
+  (* A document as text, much as Markdown writes it *)
+  let rec inline_text = function
+    | Text s -> s
+    | Emph xs -> "*" ^ inlines_text xs ^ "*"
+    | Strong xs -> "**" ^ inlines_text xs ^ "**"
+    | Code s -> "`" ^ s ^ "`"
+    | Link (url, xs) -> "[" ^ inlines_text xs ^ "](" ^ url ^ ")"
+
+  and inlines_text xs = String.concat "" (List.map inline_text xs)
+
+  let rec block_text = function
+    | Para xs -> inlines_text xs
+    | Heading (level, xs) -> String.make level '#' ^ " " ^ inlines_text xs
+    | Items blocks ->
+      let item b = "- " ^ String.concat "\n  " (String.split_on_char '\n' (block_text b)) in
+      String.concat "\n" (List.map item blocks)
+    | Code_block s -> "```\n" ^ s ^ "\n```"
+
+  let text blocks = String.concat "\n\n" (List.map block_text blocks)
+end
+
 module Runtime : sig
   type value
   (* Evaluation pauses every so many steps, giving back the rest of it, so
@@ -2546,8 +2668,10 @@ module Runtime : sig
   (* A value of a type, in its type's notations, which are found in
      [literals] if they're ones variables hold, and the spans of its parts:
      the values within it, by where they are within each other, numbered in
-     order *)
-  val show_spans : ?literals:'loc literals -> Type.t -> value -> (string * (int list * (int * int)) list) result
+     order, and the parts shown as documents, which are written as text too *)
+  val show_spans :
+    ?literals:'loc literals -> Type.t -> value ->
+    (string * (int list * (int * int)) list * (int list * Doc.block list) list) result
   val show : ?literals:'loc literals -> Type.t -> value -> string result
   (* Whether two values are the same, as far as can be told cheaply: those
      with no functions in them if they're equal within a budget of steps,
@@ -2682,23 +2806,64 @@ end = struct
   (* A natural as a numeral's digits *)
   let digits value = Option.map string_of_int (natural value)
 
+  (* A list's items, if it's all there *)
+  let rec items_of = function
+    | Roll (Variant ("nil", [])) -> Some []
+    | Roll (Variant ("cons", fields)) ->
+      Option.map (fun items -> List.assoc (label 0) fields :: items) (items_of (List.assoc (label 1) fields))
+    | _ -> None
+
+  (* A list of bytes, as a string, if it's all there *)
+  let bytes_of value =
+    let byte value = match record (fields_of value) with Byte n -> Some (Char.chr n) | _ -> None in
+    match items_of value with
+    | Some items ->
+      (try
+         let chars = List.map byte items in
+         if List.mem None chars then None else Some (String.of_seq (List.to_seq (List.filter_map Fun.id chars)))
+       with Indeterminate -> None)
+    | None -> None
+
+  (* Each of [xs] by [f], if it gives them all *)
+  let every f xs =
+    List.fold_right (fun x acc -> Option.bind acc (fun ys -> Option.map (fun y -> y :: ys) (f x))) xs (Some [])
+
+  (* A document, as a notation gives it, if it's all there. Its blocks and
+     inlines are each rolled. *)
+  let document value =
+    let ( let* ) = Option.bind in
+    let list f value = Option.bind (items_of value) (every (function Roll x -> f x | _ -> None)) in
+    let rec inline = function
+      | Variant ("text", [_, s]) -> Option.map (fun s -> Doc.Text s) (bytes_of s)
+      | Variant ("emph", [_, xs]) -> Option.map (fun xs -> Doc.Emph xs) (list inline xs)
+      | Variant ("strong", [_, xs]) -> Option.map (fun xs -> Doc.Strong xs) (list inline xs)
+      | Variant ("code", [_, s]) -> Option.map (fun s -> Doc.Code s) (bytes_of s)
+      | Variant ("link", fields) ->
+        let* url = bytes_of (List.assoc (label 0) fields) in
+        let* xs = list inline (List.assoc (label 1) fields) in
+        Some (Doc.Link (url, xs))
+      | _ -> None
+    in
+    let rec block = function
+      | Variant ("para", [_, xs]) -> Option.map (fun xs -> Doc.Para xs) (list inline xs)
+      | Variant ("heading", fields) ->
+        let* level = natural (List.assoc (label 0) fields) in
+        let* xs = list inline (List.assoc (label 1) fields) in
+        Some (Doc.Heading (max 1 (min 6 level), xs))
+      | Variant ("items", [_, blocks]) -> Option.map (fun blocks -> Doc.Items blocks) (list block blocks)
+      | Variant ("code", [_, s]) -> Option.map (fun s -> Doc.Code_block s) (bytes_of s)
+      | _ -> None
+    in
+    match value with
+    | Variant ("doc", [_, blocks]) -> list block blocks
+    | _ -> None
+
   (* A literal, as a notation gives it, as it's written *)
   let written = function
     | Variant ("plus", [_, m]) -> digits m
     | Variant ("minus", [_, m]) -> Option.map (( ^ ) "-") (digits m)
     | Variant ("char", [_, c]) -> Option.map write_char (Option.bind (natural c) (fun c -> if is_char c then Some c else None))
-    | Variant ("string", [_, bytes]) ->
-      let buf = Buffer.create 16 in
-      let rec go = function
-        | Roll (Variant ("nil", [])) -> Some (write_string (Buffer.contents buf))
-        | Roll (Variant ("cons", [_, byte; _, rest])) ->
-          begin match record (fields_of byte) with
-            | Byte n -> Buffer.add_char buf (Char.chr n); go rest
-            | _ -> None
-          end
-        | _ -> None
-      in
-      (try go bytes with Indeterminate -> None)
+    | Variant ("string", [_, bytes]) -> Option.map write_string (bytes_of bytes)
     | _ -> None
 
   (* Each part is shown in the most preferred of its type's notations that
@@ -2707,7 +2872,7 @@ end = struct
   let show_spans ?(literals = unread ()) ty value =
     let buf = Buffer.create 32 in
     let add = Buffer.add_string buf in
-    let spans = ref [] and within = ref None in
+    let spans = ref [] and within = ref None and docs = ref [] in
     (* A type, through abstract types to their underlying ones, which the
        values have, and the notations of each on the way *)
     let rec look ty =
@@ -2727,25 +2892,49 @@ end = struct
           name, (Option.value (List.assoc_opt name fields) ~default:(Type.empty ()), value))
         values
     in
-    (* The value in the first of [notes] it can be written in *)
-    let rec notate value = function
+    (* How to show the value, of type [ty], at [path], in the first of
+       [notes] it can be written in *)
+    let rec notate path ty value = function
       | [] -> Done None
       | note :: notes ->
-        let text =
+        let text s () = add s; Done () in
+        let shown =
           match (note : Type.note) with
-          | Decimal -> Done (digits value)
+          | Decimal -> Done (Option.map text (digits value))
+          | Listed -> Done (Option.map (fun items () -> listed ty items) (items_of value))
           | Read {binding; fields} ->
             match List.assq_opt binding literals.bindings with
             | Some notation ->
               after (notation ()) (fun notation ->
                   let show = field (List.fold_left field notation fields) "show" in
-                  after (call show [label 0, value]) (fun native -> Done (written native)))
+                  after (call show [label 0, value]) (fun native ->
+                      match document native with
+                      | Some blocks -> Done (Some (fun () -> docs := (path, blocks) :: !docs; text (Doc.text blocks) ()))
+                      | None -> Done (Option.map text (written native))))
             | None -> Done None
         in
-        after text (function None -> notate value notes | text -> Done text)
-    in
+        after shown (function None -> notate path ty value notes | shown -> Done shown)
+    (* A list's items, each a part, of the type its #cons holds *)
+    and listed ty items =
+      let item =
+        match (fst (look ty)).shape with
+        | Recurs r ->
+          Option.bind (List.assoc_opt "cons" (fields_of `Variant r.body)) (fun payload ->
+              List.assoc_opt (label 0) (fields_of `Record payload))
+        | _ -> None
+      in
+      let item = Option.value item ~default:(Type.empty ()) in
+      let rec go i = function
+        | [] -> Done ()
+        | value :: values ->
+          if i <> 0 then add ", ";
+          after (aux item value) (fun () -> go (i + 1) values)
+      in
+      add "[";
+      after (go 0 items) (fun () -> add "]"; Done ())
     (* Each value is a part of the one it's within, numbered in order *)
-    let rec aux ty value =
+    and aux ty value =
+
       let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
       let outer = !within and start = Buffer.length buf in
       within := Some (path, ref 0);
@@ -2755,9 +2944,10 @@ end = struct
           Done ())
     and shape ty value =
       let abstract = match (Type.prune ty).shape with Rigid {abs; _} -> Some abs.name | _ -> None in
+      let path = match !within with Some (path, _) -> path | None -> [] in
       let ty, notes = look ty in
-      after (match value with Hole -> Done None | _ -> notate value notes) (function
-          | Some text -> add text; Done ()
+      after (match value with Hole -> Done None | _ -> notate path ty value notes) (function
+          | Some show -> show ()
           | None ->
             match value with
             | Hole -> add "_"; Done ()
@@ -2789,9 +2979,9 @@ end = struct
       in
       go 0 fields
     in
-    after (aux ty value) (fun () -> Done (Buffer.contents buf, !spans))
+    after (aux ty value) (fun () -> Done (Buffer.contents buf, !spans, !docs))
 
-  let show ?literals ty value = after (show_spans ?literals ty value) (fun (text, _) -> Done text)
+  let show ?literals ty value = after (show_spans ?literals ty value) (fun (text, _, _) -> Done text)
 
   let same a b =
     let budget = ref 1000 in
@@ -2951,7 +3141,7 @@ end = struct
 
     | Expr.Roll e -> part env e (fun value -> return k (roll value))
 
-    | Expr.The (_, e) | Expr.Abstract (_, e) | Expr.Alias (_, _, e) -> part env e k
+    | Expr.The (_, e) | Expr.Notated (e, _) | Expr.Abstract (_, e) | Expr.Alias (_, _, e) -> part env e k
 
     (* Unlike a closure, keeps the enclosing function's dependencies *)
     | Expr.Recur {name; root; input; accs; body} ->
@@ -2988,6 +3178,20 @@ end = struct
 
     | Expr.Literal _ ->
       return k (Option.value (Hashtbl.find_opt literals.values node.loc) ~default:Hole)
+
+    | Expr.List {items; rest} ->
+      let rec go items k =
+        match items with
+        | [] ->
+          begin match rest with
+            | Some rest -> part env rest k
+            | None -> return k (Roll (Variant ("nil", [])))
+          end
+        | item :: items ->
+          part env item (fun item ->
+              go items (fun rest -> return k (Roll (Variant ("cons", [label 0, item; label 1, rest])))))
+      in
+      go items k
 
     | Expr.Hole -> return k Hole
 
@@ -3144,13 +3348,15 @@ end = struct
                 after (each (pattern known) ps) (fun () ->
                     go (without (name :: List.concat_map (Pat.binds pat_shape) ps) known) body)))
       | Record {fields; rest} -> each (go known) (List.map snd fields @ Option.to_list rest)
+      | List {items; rest} -> each (go known) (items @ Option.to_list rest)
       | Variant (_, fields) -> each (go known) (List.map snd fields)
       | Apply {f; args; deps} -> each (go known) (f :: List.map snd args @ Option.to_list deps)
       | With {builder; body} -> after (go known builder) (fun () -> go known body)
       | Bind {pat; defn; body} ->
         after (go known defn) (fun () ->
             after (pattern known pat) (fun () -> go (without (Pat.binds pat_shape pat) known) body))
-      | Field (e, _) | Roll e | The (_, e) | Abstract (_, e) | Alias (_, _, e) | Pure e -> go known e
+      | Field (e, _) | Roll e | The (_, e) | Notated (e, _) | Abstract (_, e) | Alias (_, _, e) | Pure e ->
+        go known e
       | Var _ | Dep _ | Hole -> Done ()
     in
     after (go known program) (fun () ->
@@ -3210,4 +3416,6 @@ let run prelude code =
     | _, (_ :: _ as errors) -> Error (describe_errors code errors)
     | literals, [] ->
       let value = Runtime.finish (Runtime.eval ~cache ~literals prelude.env e) in
-      Ok (Printf.sprintf "the %s %s" (Type.show e.ty) (Runtime.finish (Runtime.show ~literals e.ty value)))
+      (* A value of more than a line, like a document, starts on its own *)
+      let shown = Runtime.finish (Runtime.show ~literals e.ty value) in
+      Ok (Printf.sprintf "the %s%s%s" (Type.show e.ty) (if String.contains shown '\n' then "\n" else " ") shown)

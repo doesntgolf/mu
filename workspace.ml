@@ -180,19 +180,22 @@ let parts ?(sugared = false) ?(comments = true) s node =
     | _ -> invalid_arg "function_parts"
   in
   (* Operands that need parentheses, to be read back the same: what would
-     take in a postfix after it, and a match on the left of a postfix
-     operand of `&` or `the`, which would take the match *)
+     take in a postfix after it, a match or `using` on the left of a postfix
+     operand of `&` or `the`, which would take it, and a literal before
+     `using`, which would be its notation *)
   let open_ended x =
     match s.of_expr x with
     | Let _ | Function _ | Abstract _ | Alias _ | Recur _ | With _ | Bind _ -> true
     | _ -> false
   in
   let prefixed x = match s.of_expr x with The _ | Roll _ | Pure _ -> true | _ -> false in
+  (* A field or arguments after `using` would read as part of the notation *)
+  let notated x = match s.of_expr x with Notated _ -> true | _ -> false in
   (* A comment before what a postfix follows would be on the postfix *)
   let commented x = comments && s.comment_of x <> None in
   let rec has_match x =
     match s.of_expr x with
-    | Match _ -> true
+    | Match _ | Notated _ -> true
     | Field (l, _) -> has_match l
     | Apply {f; _} -> has_match f
     | _ -> false
@@ -219,7 +222,10 @@ let parts ?(sugared = false) ?(comments = true) s node =
         let entries = List.map (fun (name, x) -> [Part (Entry (name, E x))]) (named fields) in
         let rest = match rest with Some r -> [[Part (Rest (Some (E r)))]] | None -> [] in
         Text "{" :: sep_by ", " (entries @ rest) @ [Text "}"]
-      | Field (l, name) -> parens (open_ended l || prefixed l || commented l) (E l) @ [Text ("." ^ name)]
+      | List {items; rest} ->
+        let rest = match rest with Some r -> [[Part (Rest (Some (E r)))]] | None -> [] in
+        Text "[" :: sep_by ", " (List.map (fun x -> [Part (E x)]) items @ rest) @ [Text "]"]
+      | Field (l, name) -> parens (open_ended l || prefixed l || notated l || commented l) (E l) @ [Text ("." ^ name)]
       | Variant (tag, []) -> [Text ("#" ^ tag)]
       | Variant (tag, fields) -> Text ("#" ^ tag ^ "(") :: sep_by ", " (items e fields) @ [Text ")"]
       | Match (l, clauses) ->
@@ -229,7 +235,7 @@ let parts ?(sugared = false) ?(comments = true) s node =
       | Function _ -> Text "fun" :: function_parts "->" x
       | Apply {f; args; deps} ->
         let bare = match s.of_expr f with Variant (_, []) -> true | _ -> false in
-        parens (open_ended f || prefixed f || bare || commented f) (E f)
+        parens (open_ended f || prefixed f || notated f || bare || commented f) (E f)
         @ Text "(" :: sep_by ", " (items e args @ using e deps) @ [Text ")"]
       | Let {pat; defn; body} -> [Text "let "; Part (Binding (pat, defn)); Text " in "; Part (E body)]
       | Roll r -> Text "&" :: parens (has_match r) (E r)
@@ -238,6 +244,10 @@ let parts ?(sugared = false) ?(comments = true) s node =
         @ List.concat_map (fun (q, init) -> [Text ", "; Part (Acc (q, init))]) accs
         @ [Text ") do "; Part (E body)]
       | The (ann, r) -> [Text "the "; Part (T ann); Text " "] @ parens (has_match r) (E r)
+      | Notated (r, (name, fields)) ->
+        let literal = match s.of_expr r with Literal _ -> true | _ -> false in
+        parens (open_ended r || literal || commented r) (E r)
+        @ [Text (" using " ^ String.concat "." (name :: fields))]
       | With {builder; body} -> [Text "with "; Part (E builder); Text " do "; Part (E body)]
       | Bind {pat; defn; body} -> [Text "let "; Part (Bound (pat, defn)); Text " in "; Part (E body)]
       | Pure r -> Text "pure " :: parens (has_match r) (E r)
@@ -285,7 +295,7 @@ let form s = function
       | Function _ -> "fun" | Apply _ -> "apply" | Dep _ -> "dep" | Var _ -> "var" | Let _ -> "let"
       | Roll _ -> "roll" | Recur _ -> "recur" | The _ -> "the" | Abstract _ -> "abstract"
       | Alias _ -> "alias" | Literal _ -> "literal" | With _ -> "with" | Bind _ -> "bind"
-      | Pure _ -> "pure" | Hole -> "hole"
+      | Pure _ -> "pure" | Notated _ -> "notated" | List _ -> "list" | Hole -> "hole"
     end
   | P q ->
     begin match s.of_pat q with
@@ -399,6 +409,13 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
           | _ -> cs, None
         in
         Record {fields = entries e cs; rest}
+      | List _, cs ->
+        let cs, rest =
+          match List.rev cs with
+          | Rest (Some r) :: rest -> List.rev rest, Some (e r)
+          | _ -> cs, None
+        in
+        List {items = List.map e cs; rest}
       | Field (_, name), [l] -> Field (e l, name)
       | Variant (tag, _), cs -> Variant (tag, plain e cs)
       | Match _, l :: cs ->
@@ -417,6 +434,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
           | _ -> bad ()
         end
       | The _, [T ann; r] -> The (ann, e r)
+      | Notated (_, notation), [r] -> Notated (e r, notation)
       | With _, [builder; body] -> With {builder = e builder; body = e body}
       | Bind _, [Bound (pat, defn); body] -> Bind {pat; defn; body = e body}
       | Pure _, [r] -> Pure (e r)
@@ -526,6 +544,9 @@ let list_frame prefix suffix parse standin items = {prefix; suffix; parse; stand
 let record_frame = list_frame "{" "}" parse_expr "_" (fun read ->
     match shape_of read with Some (Record _) -> Some (Some ([], 0), children untyped read) | _ -> None)
 
+let list_items_frame = list_frame "[" "]" parse_expr "_" (fun read ->
+    match shape_of read with Some (List _) -> Some (Some ([], 0), children untyped read) | _ -> None)
+
 let variant_frame = list_frame "#x(" ")" parse_expr "_" (fun read ->
     match shape_of read with Some (Variant ("x", _)) -> Some (Some ([], 0), children untyped read) | _ -> None)
 
@@ -572,6 +593,7 @@ let list_of (node : tree) =
   | E e ->
     begin match e.expr with
       | Record _ -> Some (record_frame, 0, 0)
+      | List _ -> Some (list_items_frame, 0, 0)
       | Variant _ -> Some (variant_frame, 0, 0)
       | Function _ -> Some (params_frame, 0, 1)
       | Apply _ -> Some (args_frame, 1, 0)
@@ -978,6 +1000,7 @@ let expression_forms = [
   snippet "fun" "fun(_) -> _" ~select:"_";
   snippet "match" "_ [_ -> _]" ~select:"_";
   snippet "record" "{_}" ~select:"_";
+  snippet "list" "[_]" ~select:"_";
   snippet "tag" "#tag" ~select:"tag";
   snippet "tag" "#tag(_)" ~select:"tag";
   snippet "roll" "&_" ~select:"_";
@@ -987,6 +1010,7 @@ let expression_forms = [
   snippet "type" "type T = {} in _" ~select:"T";
   snippet "with" "with _ do _" ~select:"_";
   snippet "pure" "pure _" ~select:"_";
+  snippet "using" "_ using notation" ~select:"notation";
 ]
 
 let pattern_forms = [
@@ -1873,15 +1897,16 @@ let rec returns_functions ty =
    runs a slice of time at a time, so the browser can take input in
    between. *)
 (* Text shown beside the program, with the spans of its parts, by path: the
-   values or types within it, within each other, numbered in order *)
-type shown = {text : string; parts : (int list * (int * int)) list}
+   values or types within it, within each other, numbered in order, and the
+   parts that are documents, which are drawn rather than their text *)
+type shown = {text : string; parts : (int list * (int * int)) list; docs : (int list * Doc.block list) list}
 
-let plain text = {text; parts = []}
+let plain text = {text; parts = []; docs = []}
 
 (* [s] after [prefix] *)
 let after_text prefix s =
   let n = String.length prefix in
-  {text = prefix ^ s.text; parts = List.map (fun (p, (a, b)) -> p, (a + n, b + n)) s.parts}
+  {s with text = prefix ^ s.text; parts = List.map (fun (p, (a, b)) -> p, (a + n, b + n)) s.parts}
 
 (* Several, after their names if they have them, each a part. One by itself
    without a name is shown as itself. *)
@@ -1898,7 +1923,8 @@ let listed ~sep = function
           List.map (fun (p, (a, b)) -> k :: p, (a + n, b + n)) s.parts)
         items
     in
-    {text = Buffer.contents buf; parts = List.concat parts}
+    let docs = List.mapi (fun k (_, s) -> List.map (fun (p, d) -> k :: p, d) s.docs) items in
+    {text = Buffer.contents buf; parts = List.concat parts; docs = List.concat docs}
 
 type evaluation = {
   slots : (path * (slot * int)) list; (* where values go, and how many calls in *)
@@ -1991,7 +2017,7 @@ let types program =
     List.map (fun ((path, _), bound) ->
         let each (name, ty) =
           if Type.is_error (Type.prune ty) then name, plain ""
-          else match !shown with (text, parts) :: rest -> shown := rest; name, {text; parts} | [] -> name, plain ""
+          else match !shown with (text, parts) :: rest -> shown := rest; name, {text; parts; docs = []} | [] -> name, plain ""
         in
         let shown = listed ~sep:" : " (List.map each bound) in
         path, (shown, shown.text))
@@ -2117,15 +2143,15 @@ let evaluation doc (program : path Type.expr) errors =
       | [] -> Runtime.Done []
       | (name, v) :: rest ->
         let ty = Option.value (List.assoc_opt name types) ~default:(Type.empty ()) in
-        Runtime.after (Runtime.show_spans ~literals:sc.literals ty v) (fun (text, parts) ->
-            Runtime.after (go rest) (fun shown_rest -> Done ((Some name, {text; parts}) :: shown_rest)))
+        Runtime.after (Runtime.show_spans ~literals:sc.literals ty v) (fun (text, parts, docs) ->
+            Runtime.after (go rest) (fun shown_rest -> Done ((Some name, {text; parts; docs}) :: shown_rest)))
     in
     Runtime.after (go (List.rev bound)) (fun shown -> Done (listed ~sep:" = " shown))
   in
   (* A chain's value, which has its type in its tooltip *)
   let result sc path ty value =
-    Runtime.after (Runtime.show_spans ~literals:sc.literals ty value) (fun (text, parts) ->
-        found (sc.real path) {text; parts} (Printf.sprintf "the %s %s" (Type.show ty) text);
+    Runtime.after (Runtime.show_spans ~literals:sc.literals ty value) (fun (text, parts, docs) ->
+        found (sc.real path) {text; parts; docs} (Printf.sprintf "the %s %s" (Type.show ty) text);
         Done ())
   in
   (* [sc] with [node] in place of the one at [path], checked and its
@@ -2209,8 +2235,8 @@ let evaluation doc (program : path Type.expr) errors =
           let real p = if within at_f p then moved at_f value_path p else sc.real p in
           Runtime.after (made sc whole applied real) (fun (sc, node, problem) ->
               Runtime.after (Runtime.eval ~cache:sc.cache ~literals:sc.literals env node) (fun returned ->
-                  Runtime.after (Runtime.show_spans ~literals:sc.literals node.ty returned) (fun (text, parts) ->
-                      ev.calls <- (at, match problem with Some msg -> Error msg | None -> Ok {text; parts}) :: ev.calls;
+                  Runtime.after (Runtime.show_spans ~literals:sc.literals node.ty returned) (fun (text, parts, docs) ->
+                      ev.calls <- (at, match problem with Some msg -> Error msg | None -> Ok {text; parts; docs}) :: ev.calls;
                       Done ())))
         | Ok _, _ -> fail "not a function"
       end
@@ -2250,9 +2276,47 @@ let run ev =
    filled in as they're found: the slot, and what in it shows the value *)
 let slot_elements : (path * (Dom_html.element Js.t * Dom_html.element Js.t)) list ref = ref []
 
+(* What each slot shows, by its path, as it was last drawn *)
+let slot_shown : (path * shown) list ref = ref []
+
 (* The last expressions of the bodies of functions called that are on the
    same line as their calls, and so are shown in their calls' slots *)
 let merged : path list ref = ref []
+
+(* A document, drawn. Links go only to the web or mail, and open apart from
+   the workspace. *)
+let draw_document blocks =
+  let element tag children =
+    let el = doc##createElement (Js.string tag) in
+    List.iter (Dom.appendChild el) children;
+    (el :> Dom.node Js.t)
+  in
+  let linkable url = List.exists (fun scheme -> String.starts_with ~prefix:scheme url) ["https://"; "http://"; "mailto:"] in
+  let rec inline : Doc.inline -> Dom.node Js.t = function
+    | Text s -> text s
+    | Emph xs -> element "em" (List.map inline xs)
+    | Strong xs -> element "strong" (List.map inline xs)
+    | Code s -> element "code" [text s]
+    | Link (url, xs) ->
+      let a = Dom_html.createA doc in
+      List.iter (fun x -> Dom.appendChild a (inline x)) xs;
+      if linkable url then begin
+        a##.href := Js.string url;
+        a##setAttribute (Js.string "target") (Js.string "_blank");
+        a##setAttribute (Js.string "rel") (Js.string "noopener noreferrer")
+      end;
+      (a :> Dom.node Js.t)
+  in
+  let rec block : Doc.block -> Dom.node Js.t = function
+    | Para xs -> element "p" (List.map inline xs)
+    | Heading (level, xs) -> element ("h" ^ string_of_int level) (List.map inline xs)
+    | Items blocks -> element "ul" (List.map (fun b -> element "li" [block b]) blocks)
+    | Code_block s -> element "pre" [element "code" [text s]]
+  in
+  let div = Dom_html.createDiv doc in
+  div##.className := Js.string "doc";
+  List.iter (fun b -> Dom.appendChild div (block b)) blocks;
+  div
 
 (* Shows the value for a slot, or that it's still being found. A call shows
    what it returns, after its arguments. *)
@@ -2274,20 +2338,27 @@ let draw_shown st path (el : Dom_html.element Js.t) s =
   in
   let add parent a b = if a < b then Dom.appendChild parent (text (arrows (String.sub s.text a (b - a)))) in
   (* The parts from [pos] to [stop] in [parent], which are next in order of
-     where they start, the longest first. Returns those after them. *)
+     where they start, the longest first. Returns those after them. A
+     document is drawn in place of its text, with no parts within it. *)
   let rec build parent pos stop = function
     | (part, (a, b)) :: rest when pos <= a && b <= stop ->
       add parent pos a;
       let span = Dom_html.createSpan doc in
       span##.className := Js.string "part";
       pick part span;
-      let rest = build span a b rest in
+      let rest =
+        match List.assoc_opt part s.docs with
+        | Some blocks ->
+          Dom.appendChild span (draw_document blocks);
+          List.filter (fun (_, (c, d)) -> not (a <= c && d <= b)) rest
+        | None -> build span a b rest
+      in
       Dom.appendChild parent span;
       build parent b stop rest
     | parts -> add parent pos stop; parts
   in
   let parts =
-    List.filter (fun (part, (a, b)) -> part <> [] && a < b) s.parts
+    List.filter (fun (part, (a, b)) -> (part <> [] || List.mem_assoc part s.docs) && a < b) s.parts
     |> List.sort (fun (_, (a, b)) (_, (c, d)) -> compare (a, -b) (c, -d))
   in
   ignore (build el 0 (String.length s.text) parts);
@@ -2332,6 +2403,7 @@ let fill_slot st ev path ((outer, el) : Dom_html.element Js.t * Dom_html.element
   in
   el##.className := Js.string name;
   el##.title := Js.string (arrows tooltip);
+  slot_shown := (path, shown) :: List.remove_assoc path !slot_shown;
   draw_shown st path el shown;
   (* What's selected is shown whole, rather than cut off *)
   let whole = match st.picked with Some (p, _) -> p = path | None -> false in
@@ -2971,6 +3043,7 @@ and draw_now st =
   in
   editor##.innerHTML := Js.string "";
   slot_elements := [];
+  slot_shown := [];
   let selected = if shows_cursor st then selection st else [] in
   let ctx = {evaluation; problems = problems @ values.problems; warnings; selected; placed = false; rows = []; line_comments = []} in
   let comment = comment_part st ctx [] root in
@@ -3023,6 +3096,18 @@ and draw_now st =
         end
         else top :: tops)
         [] (List.rev !slot_elements));
+  (* The document picked beside the program, or that the part picked is in
+     or has in it, drawn whole under the program, since beside it there's
+     only a line *)
+  let pane = Dom_html.getElementById "document" in
+  pane##.innerHTML := Js.string "";
+  Option.iter (fun (path, part) ->
+      Option.iter (fun shown ->
+          List.rev shown.docs
+          |> List.find_opt (fun (at, _) -> is_prefix at part || is_prefix part at)
+          |> Option.iter (fun (_, blocks) -> Dom.appendChild pane (draw_document blocks)))
+        (List.assoc_opt path !slot_shown))
+    st.picked;
   let set id s = (Dom_html.getElementById id)##.textContent := Js.some (Js.string s) in
   (* Why the prelude didn't load, and what's happened in the editor *)
   set "output" (String.concat "\n" (List.filter (( <> ) "") [prelude_error; st.message]));

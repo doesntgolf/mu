@@ -1,0 +1,1 @@
+the {rec 'a. [#cons(rec 'b. [#succ('b), #zero], 'a), #nil], rec 'c. [#cons(rec 'd. [#succ('d), #zero], 'c), #nil], rec 'e. [#cons(*, 'e), #nil], rec 'f. [#cons(rec 'g. [#cons(rec 'h. [#succ('h), #zero], 'g), #nil], 'f), #nil]} {[1, 2, 3], [0, 1, 2, 3], [], [[1], []]}

@@ -1,0 +1,4 @@
+line 4, column 16: n isn't known until the program runs, so it can't be a notation
+line 5, column 2: no tag #maybe
+line 5, column 20: no field .show
+line 5, column 37: unbound variable nothing

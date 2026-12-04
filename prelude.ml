@@ -393,8 +393,11 @@ let result = {
 	.pure(a) = #ok(a)
 } in
 
+; Documents, as themselves: lists of blocks, of inline text
+let doc = {.show(d) = #doc(d)} in
+
 {
 	.nat = nat, .byte = byte, .bytes = bytes, .utf8 = utf8, .positive = positive, .int = int, .rational = rational,
-	.option = option, .result = result
+	.option = option, .result = result, .doc = doc
 }
 |}
