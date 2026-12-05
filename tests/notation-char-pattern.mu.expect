@@ -1,1 +1,1 @@
-the {[#vowel, #space, #other, ..], [#vowel, #space, #other, ..], [#vowel, #space, #other, ..]} {#vowel, #space, #other}
+the ([#vowel, #space, #other, ..], [#vowel, #space, #other, ..], [#vowel, #space, #other, ..]) (#vowel, #space, #other)

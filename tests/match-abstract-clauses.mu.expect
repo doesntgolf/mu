@@ -1,1 +1,1 @@
-the [#times([#two, ..], [#three, ..]), #pi_r2([#one, ..]), ..] #times(#two, #three)
+the [#times ([#two, ..], [#three, ..]), #pi_r2 [#one, ..], ..] #times (#two, #three)

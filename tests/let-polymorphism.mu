@@ -1,1 +1,1 @@
-let id = fun(x) -> x in {id(#a), id({})}
+let id = fun x -> x in (id #a, id ())

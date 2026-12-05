@@ -1,1 +1,1 @@
-line 1, column 49: cannot unify rec [recur] _. * with rec _. [#cons([#a, ..], rec _. [#nil, ..]), ..]
+line 1, column 50: cannot unify rec [recur] _. * with rec _. [#cons ([#a, ..], rec _. [#nil, ..]), ..]

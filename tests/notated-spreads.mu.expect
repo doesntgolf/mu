@@ -1,1 +1,1 @@
-the rec 'a. [#cons([#off, #on], 'a), #nil] &#cons(1, &#cons(0, &#nil))
+the rec 'a. [#cons ([#off, #on], 'a), #nil] &#cons (1, &#cons (0, &#nil))

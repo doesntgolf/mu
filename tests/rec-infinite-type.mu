@@ -1,1 +1,1 @@
-fun(x) -> x [&f -> f(x)]
+fun x -> x [&f -> f x]

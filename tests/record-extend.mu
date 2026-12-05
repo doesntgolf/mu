@@ -1,1 +1,1 @@
-let r = {.a = #a} in {.b = #b, ..r}
+let r = {a = #a} in {b = #b, ..r}

@@ -1,1 +1,1 @@
-recur go(l <- &#cons(#a, &#nil)) do l
+recur go(l <- &#cons (#a, &#nil)) do l

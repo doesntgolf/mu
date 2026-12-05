@@ -1,1 +1,1 @@
-fun(x) -> abstract T in the T x
+fun x -> abstract T in the T x

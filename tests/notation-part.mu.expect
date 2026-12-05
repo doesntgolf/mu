@@ -1,1 +1,1 @@
-the rec _. [#succ(rec 'a. [#succ('a), #zero]), ..] &#succ(3)
+the rec _. [#succ (rec 'a. [#succ 'a, #zero]), ..] &#succ 3

@@ -1,1 +1,1 @@
-the fun(rec _. [#cons(*, rec _. [#cons(*, *), #nil]), #nil]) -> [#2, #1, #0, ..] <function>
+the (rec _. [#cons (*, rec _. [#cons (*, *), #nil]), #nil]) -> [#2, #1, #0, ..] <function>

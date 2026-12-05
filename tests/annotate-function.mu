@@ -1,1 +1,1 @@
-the fun('a) -> 'a fun(x) -> x
+the ('a -> 'a) fun x -> x

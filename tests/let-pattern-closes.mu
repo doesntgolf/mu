@@ -1,1 +1,1 @@
-let #a = #a in {}
+let #a = #a in ()

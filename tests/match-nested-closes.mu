@@ -1,1 +1,1 @@
-fun(x) -> x [#some(#a) -> #y, #none -> #n]
+fun x -> x [#some #a -> #y, #none -> #n]

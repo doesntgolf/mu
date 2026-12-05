@@ -1,1 +1,1 @@
-the {[#error([#bad_digit, #divide_by_zero, ..]), #ok(rec 'a. [#succ('a), #zero]), ..], [#error([#bad_digit, #divide_by_zero, ..]), #ok(rec 'b. [#succ('b), #zero]), ..]} {#ok(2), #error(#bad_digit)}
+the ([#error [#bad_digit, #divide_by_zero, ..], #ok (rec 'a. [#succ 'a, #zero]), ..], [#error [#bad_digit, #divide_by_zero, ..], #ok (rec 'b. [#succ 'b, #zero]), ..]) (#ok 2, #error #bad_digit)

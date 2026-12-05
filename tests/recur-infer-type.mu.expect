@@ -1,1 +1,1 @@
-the fun(rec 'a. [#nil, #cons(*, 'a)]) -> [#nil, ..] <function>
+the (rec 'a. [#nil, #cons (*, 'a)]) -> [#nil, ..] <function>

@@ -1,1 +1,1 @@
-let pair(a, .b = c, using d) = {c, a, d.k} in pair(#x, .b = #y, using {.k = #z})
+let pair a {b = c} (d, e) = (c, a, e, d) in pair #x {b = #y} (#z, #w)

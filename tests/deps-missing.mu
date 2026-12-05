@@ -1,1 +1,1 @@
-let f = fun() -> @k in f()
+let f = fun () -> @k in f ()

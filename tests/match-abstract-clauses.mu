@@ -1,1 +1,1 @@
-let p = #c [#c -> abstract T in {.state = the T {.x = #two, .y = #three}, .area(the T d) = #times(d.x, d.y)}, #d -> abstract T in {.state = the T {.r = #one}, .area(the T d) = #pi_r2(d.r)}] in p.area(p.state)
+let p = #c [#c -> abstract T in {state = the T {x = #two, y = #three}, area (the T d) = #times (d.x, d.y)}, #d -> abstract T in {state = the T {r = #one}, area (the T d) = #pi_r2 d.r}] in p.area p.state

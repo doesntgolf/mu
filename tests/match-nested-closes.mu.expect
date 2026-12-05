@@ -1,1 +1,1 @@
-the fun([#some([#a]), #none]) -> [#y, #n, ..] <function>
+the [#some [#a], #none] -> [#y, #n, ..] <function>

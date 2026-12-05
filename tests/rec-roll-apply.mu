@@ -1,1 +1,1 @@
-let f(x) = x in &f(#a)
+let f x = x in &f #a

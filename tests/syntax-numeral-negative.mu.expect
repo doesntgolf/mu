@@ -1,1 +1,1 @@
-the {[#neg(rec 'a. [#succ('a), #one]), #zero, #pos(rec 'b. [#succ('b), #one])], [#zero, #other, ..]} {0, #other}
+the ([#neg (rec 'a. [#succ 'a, #one]), #zero, #pos (rec 'b. [#succ 'b, #one])], [#zero, #other, ..]) (0, #other)

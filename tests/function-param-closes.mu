@@ -1,1 +1,1 @@
-fun(#a, {x, #b}) -> x
+fun #a (x, #b) -> x

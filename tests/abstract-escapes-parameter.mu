@@ -1,1 +1,1 @@
-fun(x) -> abstract t in #c [#c -> x, #d -> the t {}]
+fun x -> abstract t in #c [#c -> x, #d -> the t ()]

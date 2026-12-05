@@ -1,1 +1,1 @@
-line 1, column 47: cannot unify [#a, ..] with {}
+line 1, column 45: cannot unify [#a, ..] with ()

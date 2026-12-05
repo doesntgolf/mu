@@ -1,1 +1,1 @@
-the {[#some(rec _. [#nil, #cons(rec 'a. [#succ('a), #zero], rec 'b. [#nil, #cons('a, 'b), ..'c]), ..'c]), #none], [#some(rec _. [#nil, #cons(rec 'd. [#succ('d), #zero], rec 'e. [#nil, #cons('d, 'e), ..'f]), ..'f]), #none]} {#some(&#cons(2, &#cons(0, &#nil))), #none}
+the ([#some (rec _. [#nil, #cons (rec 'a. [#succ 'a, #zero], rec 'b. [#nil, #cons ('a, 'b), ..'c]), ..'c]), #none], [#some (rec _. [#nil, #cons (rec 'd. [#succ 'd, #zero], rec 'e. [#nil, #cons ('d, 'e), ..'f]), ..'f]), #none]) (#some (&#cons (2, &#cons (0, &#nil))), #none)

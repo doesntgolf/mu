@@ -1,1 +1,1 @@
-the (rec 'l. [#f(fun('l) -> {})]) #f
+the (rec 'l. [#f ('l -> ())]) #f

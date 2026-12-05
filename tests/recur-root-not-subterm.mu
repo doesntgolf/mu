@@ -1,1 +1,1 @@
-recur go(&l <- &#nil) do go(l)
+recur go(&l <- &#nil) do go l

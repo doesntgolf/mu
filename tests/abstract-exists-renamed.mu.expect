@@ -1,1 +1,1 @@
-the fun('a) -> exists t. t('a) <function>
+the 'a -> exists t. t('a) <function>

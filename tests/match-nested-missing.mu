@@ -1,1 +1,1 @@
-#some(#b) [#some(#a) -> #y, #none -> #n]
+#some #b [#some #a -> #y, #none -> #n]

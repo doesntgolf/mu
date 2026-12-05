@@ -32,9 +32,7 @@ type ('e, 'p) node =
   | E of 'e
   | P of 'p
   | T of Annot.t
-  | Entry of string option * ('e, 'p) node (* of a record, named or positional *)
-  | Item of string * ('e, 'p) node (* a named argument, payload field or parameter *)
-  | Using of ('e, 'p) node
+  | Entry of string * ('e, 'p) node (* a record's field *)
   | Rest of ('e, 'p) node option (* `..r` in a record, and `..` in a record pattern *)
   | Clause of 'p * 'e
   | Binding of 'p * 'e (* a let's `p = e`, without the body *)
@@ -79,8 +77,6 @@ let rec strip_node : fragment -> tree = function
   | P p -> P (strip_pat p)
   | T ann -> T ann
   | Entry (name, x) -> Entry (name, strip_node x)
-  | Item (name, x) -> Item (name, strip_node x)
-  | Using x -> Using (strip_node x)
   | Rest x -> Rest (Option.map strip_node x)
   | Clause (p, e) -> Clause (strip_pat p, strip e)
   | Binding (p, e) -> Binding (strip_pat p, strip e)
@@ -88,40 +84,25 @@ let rec strip_node : fragment -> tree = function
   | Declaration (name, ann) -> Declaration (name, ann)
   | Acc (p, e) -> Acc (strip_pat p, strip e)
 
-(* Fields, with None for the name of each positional one *)
-let named fields =
-  let rec go i = function
-    | [] -> []
-    | (name, x) :: rest when name = label i -> (None, x) :: go (i + 1) rest
-    | (name, x) :: rest -> (Some name, x) :: go i rest
-  in
-  go 0 fields
+(* A let or an entry whose value is a function, which is written
+   `let f x = e` or `{.f x = e}` *)
+(* Whether an entry's value is the variable it's named after, which is
+   written as the name alone *)
+let punned s name = function
+  | E e -> (match s.of_expr e with Var v -> v = name && s.comment_of e = None | _ -> false)
+  | P q -> (match s.of_pat q with Var v -> v = name | _ -> false)
+  | _ -> false
 
-(* Fields from positional and named ones, whose names can't repeat *)
-let unnamed items =
-  let rec go i = function
-    | [] -> []
-    | (None, x) :: rest -> (label i, x) :: go (i + 1) rest
-    | (Some name, x) :: rest -> (name, x) :: go i rest
-  in
-  let fields = go 0 items in
-  let names = List.map fst fields in
-  if List.length (List.sort_uniq compare names) < List.length names then
-    invalid_arg "repeated field";
-  fields
-
-(* A let or a named entry whose value is a function, which is written
-   `let f(x) = e` or `{.f(x) = e}` *)
 let sugar s = function
   | Binding (p, e) ->
     begin match s.of_pat p, s.of_expr e with
       | Var _, Function _ -> true
       | _ -> false
     end
-  | Entry (Some _, E e) -> (match s.of_expr e with Function _ -> true | _ -> false)
+  | Entry (_, E e) -> (match s.of_expr e with Function _ -> true | _ -> false)
   | _ -> false
 
-(* Whether a node's [i]th child is a function written `(x) = e` *)
+(* Whether a node's [i]th child is a function written `x = e` *)
 let shows_sugar s node i =
   match node with
   | Binding _ -> i = 1 && sugar s node
@@ -131,29 +112,26 @@ let shows_sugar s node i =
 let rec annotation : Annot.t -> string = function
   | Var name -> "'" ^ name
   | Name name -> name
-  | Record row -> "{" ^ annotation_row row ^ "}"
+  | Tuple items -> "(" ^ String.concat ", " (List.map annotation items) ^ ")"
+  | Record {fields; rest} ->
+    let rest = match rest with Some r -> [".." ^ annotation r] | None -> [] in
+    "{" ^ String.concat ", " (List.map (fun (name, ty) -> name ^ " : " ^ annotation ty) fields @ rest) ^ "}"
   | Variant {fields; rest} ->
     let tag (name, payload) =
       match payload with
-      | Annot.Record {fields = []; rest = None} -> "#" ^ name
-      | Annot.Record row -> "#" ^ name ^ "(" ^ annotation_row row ^ ")"
-      | ty -> "#" ^ name ^ "(" ^ annotation ty ^ ")"
+      | Annot.Tuple [] -> "#" ^ name
+      | ty -> "#" ^ name ^ " " ^ atomic_annotation ty
     in
     let rest = match rest with Some r -> [".." ^ annotation r] | None -> [] in
     "[" ^ String.concat ", " (List.map tag fields @ rest) ^ "]"
-  | Function {inputs; deps; output} ->
-    let deps = match deps with Some d -> ["using " ^ annotation d] | None -> [] in
-    "fun(" ^ String.concat ", " (annotation_items inputs @ deps) ^ ") -> " ^ annotation output
+  | Function (input, output) -> atomic_annotation input ^ " -> " ^ annotation output
   | Rec (name, body) -> "rec '" ^ name ^ ". " ^ annotation body
 
-and annotation_items ({fields; rest} : Annot.row) =
-  List.map (function
-      | None, ty -> annotation ty
-      | Some name, ty -> "." ^ name ^ " : " ^ annotation ty)
-    (named fields)
-  @ (match rest with Some r -> [".." ^ annotation r] | None -> [])
-
-and annotation_row row = String.concat ", " (annotation_items row)
+(* A type where it's a part of what's around it, in parentheses if it would
+   go on past its end *)
+and atomic_annotation = function
+  | Function _ | Rec _ as ty -> "(" ^ annotation ty ^ ")"
+  | ty -> annotation ty
 
 (* A node's concrete syntax: its text, and the nodes within it. A function
    can be [sugared], written `(x) = e`. An expression's comment is a line
@@ -165,46 +143,50 @@ let parts ?(sugared = false) ?(comments = true) s node =
     List.concat (List.mapi (fun i group -> if i = 0 then group else Text sep :: group) groups)
   in
   let parens cond node = if cond then [Text "("; Part node; Text ")"] else [Part node] in
-  let items wrap fields =
-    List.map (function
-        | None, x -> [Part (wrap x)]
-        | Some name, x -> [Part (Item (name, wrap x))])
-      (named fields)
+  (* A comment before an expression is read with it, except before an
+     argument, or what a postfix follows, where it would be on the postfix *)
+  let commented x = comments && s.comment_of x <> None in
+  (* What can be an argument, a payload, or have a field taken, as it is. A
+     literal's notation is in parentheses there, to be clear. *)
+  let atomic x =
+    not (commented x)
+    && match s.of_expr x with
+    | Var _ | Hole | Dep _ | Tuple _ | Record _ | Variant (_, None) | Field _ -> true
+    | Literal n -> n.notation = None || n.inferred
+    | _ -> false
   in
-  let using wrap = function Some x -> [[Part (Using (wrap x))]] | None -> [] in
-  let e x = E x and p x = P x in
-  let function_parts arrow f =
-    match s.of_expr f with
-    | Function {params; deps; body} ->
-      Text "(" :: sep_by ", " (items p params @ using p deps) @ [Text (") " ^ arrow ^ " "); Part (E body)]
-    | _ -> invalid_arg "function_parts"
-  in
-  (* Operands that need parentheses, to be read back the same: what would
-     take in a postfix after it, a match or `using` on the left of a postfix
-     operand of `&` or `the`, which would take it, and a literal before
-     `using`, which would be its notation *)
+  (* What would take in what's after it *)
   let open_ended x =
     match s.of_expr x with
     | Let _ | Function _ | Abstract _ | Alias _ | Recur _ | With _ | Bind _ -> true
     | _ -> false
   in
-  let prefixed x = match s.of_expr x with The _ | Roll _ | Pure _ -> true | _ -> false in
-  (* A field or arguments after `using` would read as part of the notation *)
-  let notated x = match s.of_expr x with Notated _ -> true | _ -> false in
-  (* A comment before what a postfix follows would be on the postfix *)
-  let commented x = comments && s.comment_of x <> None in
-  let rec has_match x =
-    match s.of_expr x with
-    | Match _ | Notated _ -> true
-    | Field (l, _) -> has_match l
-    | Apply {f; _} -> has_match f
+  let postfixed x = match s.of_expr x with Match _ | Notated _ -> true | _ -> false in
+  (* The operand of `&`, `the T` and `pure`, which takes no postfix *)
+  let operand x = parens (open_ended x || postfixed x) (E x) in
+  (* What a match or `using` follows. A literal before `using` would be its
+     notation. *)
+  let postfix_base x =
+    let literal = match s.of_expr x with Literal _ -> true | _ -> false in
+    parens (open_ended x || commented x || literal) (E x)
+  in
+  let atomic_pattern q =
+    match s.of_pat q with
+    | Var _ | Wildcard | Tuple _ | Record _ | Variant (_, None) -> true
+    | Literal n -> n.notation = None || n.inferred
     | _ -> false
   in
   let rec open_pattern q =
     match s.of_pat q with
     | The _ -> true
-    | Roll r -> (match s.of_pat r with Or _ -> false | _ -> open_pattern r)
+    | Roll r -> (match s.of_pat r with Or _ | As _ -> false | _ -> open_pattern r)
     | _ -> false
+  in
+  let params ps = sep_by " " (List.map (fun q -> parens (not (atomic_pattern q)) (P q)) ps) in
+  let function_parts arrow f =
+    match s.of_expr f with
+    | Function {params = ps; body} -> params ps @ [Text (" " ^ arrow ^ " "); Part (E body)]
+    | _ -> invalid_arg "function_parts"
   in
   match node with
   | E x ->
@@ -218,39 +200,34 @@ let parts ?(sugared = false) ?(comments = true) s node =
       | Hole -> [Text "_"]
       | Literal n -> [Text (write_literal n)]
       | Dep name -> [Text ("@" ^ name)]
+      | Tuple items -> Text "(" :: sep_by ", " (List.map (fun x -> [Part (E x)]) items) @ [Text ")"]
       | Record {fields; rest} ->
-        let entries = List.map (fun (name, x) -> [Part (Entry (name, E x))]) (named fields) in
+        let entries = List.map (fun (name, x) -> [Part (Entry (name, E x))]) fields in
         let rest = match rest with Some r -> [[Part (Rest (Some (E r)))]] | None -> [] in
         Text "{" :: sep_by ", " (entries @ rest) @ [Text "}"]
-      | List {items; rest} ->
-        let rest = match rest with Some r -> [[Part (Rest (Some (E r)))]] | None -> [] in
-        Text "[" :: sep_by ", " (List.map (fun x -> [Part (E x)]) items @ rest) @ [Text "]"]
-      | Field (l, name) -> parens (open_ended l || prefixed l || notated l || commented l) (E l) @ [Text ("." ^ name)]
-      | Variant (tag, []) -> [Text ("#" ^ tag)]
-      | Variant (tag, fields) -> Text ("#" ^ tag ^ "(") :: sep_by ", " (items e fields) @ [Text ")"]
+      | Field (l, name) -> parens (not (atomic l)) (E l) @ [Text ("." ^ name)]
+      | Variant (tag, None) -> [Text ("#" ^ tag)]
+      | Variant (tag, Some x) -> Text ("#" ^ tag ^ " ") :: parens (not (atomic x)) (E x)
       | Match (l, clauses) ->
-        parens (open_ended l || commented l) (E l)
+        postfix_base l
         @ Text " [" :: sep_by ", " (List.map (fun (q, b) -> [Part (Clause (q, b))]) clauses) @ [Text "]"]
-      | Function _ when sugared -> function_parts "=" x
-      | Function _ -> Text "fun" :: function_parts "->" x
-      | Apply {f; args; deps} ->
-        let bare = match s.of_expr f with Variant (_, []) -> true | _ -> false in
-        parens (open_ended f || prefixed f || notated f || bare || commented f) (E f)
-        @ Text "(" :: sep_by ", " (items e args @ using e deps) @ [Text ")"]
+      | Function _ when sugared -> Text " " :: function_parts "=" x
+      | Function _ -> Text "fun " :: function_parts "->" x
+      | Apply {f; args} ->
+        (* A tag before arguments would take the first as its payload *)
+        let bare = atomic f && (match s.of_expr f with Variant _ -> false | _ -> true) in
+        parens (not bare) (E f) @ List.concat_map (fun x -> Text " " :: parens (not (atomic x)) (E x)) args
       | Let {pat; defn; body} -> [Text "let "; Part (Binding (pat, defn)); Text " in "; Part (E body)]
-      | Roll r -> Text "&" :: parens (has_match r) (E r)
+      | Roll r -> Text "&" :: operand r
       | Recur {name; root; input; accs; body} ->
         [Text ("recur " ^ name ^ "("); Part (P root); Text " <- "; Part (E input)]
         @ List.concat_map (fun (q, init) -> [Text ", "; Part (Acc (q, init))]) accs
         @ [Text ") do "; Part (E body)]
-      | The (ann, r) -> [Text "the "; Part (T ann); Text " "] @ parens (has_match r) (E r)
-      | Notated (r, (name, fields)) ->
-        let literal = match s.of_expr r with Literal _ -> true | _ -> false in
-        parens (open_ended r || literal || commented r) (E r)
-        @ [Text (" using " ^ String.concat "." (name :: fields))]
+      | The (ann, r) -> [Text "the "; Part (T ann); Text " "] @ operand r
+      | Notated (r, (name, fields)) -> postfix_base r @ [Text (" using " ^ String.concat "." (name :: fields))]
       | With {builder; body} -> [Text "with "; Part (E builder); Text " do "; Part (E body)]
       | Bind {pat; defn; body} -> [Text "let "; Part (Bound (pat, defn)); Text " in "; Part (E body)]
-      | Pure r -> Text "pure " :: parens (has_match r) (E r)
+      | Pure r -> Text "pure " :: operand r
       | Abstract (name, body) -> [Text "abstract "; Part (Declaration (name, None)); Text " in "; Part (E body)]
       | Alias (name, ann, body) -> [Text "type "; Part (Declaration (name, Some ann)); Text " in "; Part (E body)]
     end
@@ -259,12 +236,13 @@ let parts ?(sugared = false) ?(comments = true) s node =
       | Var name -> [Text name]
       | Wildcard -> [Text "_"]
       | Literal n -> [Text (write_literal n)]
+      | Tuple items -> Text "(" :: sep_by ", " (List.map (fun x -> [Part (P x)]) items) @ [Text ")"]
       | Record {fields; rest} ->
-        let entries = List.map (fun (name, x) -> [Part (Entry (name, P x))]) (named fields) in
+        let entries = List.map (fun (name, x) -> [Part (Entry (name, P x))]) fields in
         let rest = if rest then [[Part (Rest None)]] else [] in
         Text "{" :: sep_by ", " (entries @ rest) @ [Text "}"]
-      | Variant (tag, []) -> [Text ("#" ^ tag)]
-      | Variant (tag, fields) -> Text ("#" ^ tag ^ "(") :: sep_by ", " (items p fields) @ [Text ")"]
+      | Variant (tag, None) -> [Text ("#" ^ tag)]
+      | Variant (tag, Some r) -> Text ("#" ^ tag ^ " ") :: parens (not (atomic_pattern r)) (P r)
       | Roll r -> Text "&" :: parens (match s.of_pat r with Or _ | As _ -> true | _ -> false) (P r)
       | The (ann, r) -> [Text "the "; Part (T ann); Text " "; Part (P r)]
       | Or (l, r) ->
@@ -273,10 +251,10 @@ let parts ?(sugared = false) ?(comments = true) s node =
       | As (l, name) -> parens (open_pattern l) (P l) @ [Text (" as " ^ name)]
     end
   | T ann -> [Text (annotation ann)]
-  | Entry (None, x) -> [Part x]
-  | Entry (Some name, x) when sugar s node -> [Text ("." ^ name); Part x]
-  | Entry (Some name, x) | Item (name, x) -> [Text ("." ^ name ^ " = "); Part x]
-  | Using x -> [Text "using "; Part x]
+  | Entry (name, x) when sugar s node -> [Text name; Part x]
+  (* Punned, for what's named after it, which is the whole of the text *)
+  | Entry (name, x) when punned s name x -> [Part x]
+  | Entry (name, x) -> [Text (name ^ " = "); Part x]
   | Rest (Some x) -> [Text ".."; Part x]
   | Rest None -> [Text ".."]
   | Clause (q, b) -> [Part (P q); Text " -> "; Part (E b)]
@@ -291,21 +269,19 @@ let children s node = List.filter_map (function Part n -> Some n | Text _ -> Non
 let form s = function
   | E x ->
     begin match s.of_expr x with
-      | Record _ -> "record" | Field _ -> "field" | Variant _ -> "variant" | Match _ -> "match"
+      | Tuple _ -> "tuple" | Record _ -> "record" | Field _ -> "field" | Variant _ -> "variant" | Match _ -> "match"
       | Function _ -> "fun" | Apply _ -> "apply" | Dep _ -> "dep" | Var _ -> "var" | Let _ -> "let"
       | Roll _ -> "roll" | Recur _ -> "recur" | The _ -> "the" | Abstract _ -> "abstract"
       | Alias _ -> "alias" | Literal _ -> "literal" | With _ -> "with" | Bind _ -> "bind"
-      | Pure _ -> "pure" | Notated _ -> "notated" | List _ -> "list" | Hole -> "hole"
+      | Pure _ -> "pure" | Notated _ -> "notated" | Hole -> "hole"
     end
   | P q ->
     begin match s.of_pat q with
-      | Var _ -> "var" | Wildcard -> "wildcard" | Record _ -> "record" | Variant _ -> "variant"
+      | Var _ -> "var" | Wildcard -> "wildcard" | Tuple _ -> "tuple" | Record _ -> "record" | Variant _ -> "variant"
       | Roll _ -> "roll" | The _ -> "the" | Or _ -> "or" | As _ -> "as" | Literal _ -> "literal"
     end
   | T _ -> "type"
   | Entry _ -> "entry"
-  | Item _ -> "item"
-  | Using _ -> "using"
   | Rest _ -> "rest"
   | Clause _ -> "clause"
   | Binding _ -> "binding"
@@ -313,12 +289,10 @@ let form s = function
   | Declaration _ -> "declaration"
   | Acc _ -> "accumulator"
 
-(* Holes, and wildcards, which are what's missing from a pattern. An entry of
-   a hole is one too, so what's typed in it can name it. *)
-let rec is_hole s = function
+(* Holes, and wildcards, which are what's missing from a pattern *)
+let is_hole s = function
   | E x -> (match s.of_expr x with Hole -> true | _ -> false)
   | P q -> (match s.of_pat q with Wildcard -> true | _ -> false)
-  | Entry (None, x) -> is_hole s x
   | _ -> false
 
 let hole node = is_hole untyped node
@@ -366,7 +340,7 @@ let print_spans ?sugared ?comments s node =
 let print ?sugared s node = fst (print_spans ?sugared s node)
 
 (* Whether the node at a path in the program is a function written
-   `(x) = e`, and that node's syntax and text *)
+   `x = e`, and that node's syntax and text *)
 let sugared root path =
   match split path with
   | Some (parent, i) -> shows_sugar untyped (get untyped root parent) i
@@ -382,26 +356,12 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
   let bad () = invalid_arg "rebuild" in
   let e = function E x -> x | _ -> bad () in
   let p = function P x -> x | _ -> bad () in
-  (* Items, named or positional, then an optional `using` *)
-  let items get cs =
-    let fields cs = unnamed (List.map (function Item (name, x) -> Some name, get x | x -> None, get x) cs) in
-    match List.rev cs with
-    | Using x :: rest -> fields (List.rev rest), Some (get x)
-    | _ -> fields cs, None
-  in
-  let plain get cs = match items get cs with fields, None -> fields | _ -> bad () in
-  let entries get cs = unnamed (List.map (function Entry (name, x) -> name, get x | _ -> bad ()) cs) in
-  let fn cs : (l Expr.untyped, l Pat.untyped) Expr.t =
-    match List.rev cs with
-    | E body :: rest ->
-      let params, deps = items p (List.rev rest) in
-      Function {params; deps; body}
-    | _ -> bad ()
-  in
+  let entries get cs = List.map (function Entry (name, x) -> name, get x | _ -> bad ()) cs in
   match node, children with
   | E x, cs ->
     let shape : (l Expr.untyped, l Pat.untyped) Expr.t =
       match x.expr, cs with
+      | Tuple _, cs -> Tuple (List.map e cs)
       | Record _, cs ->
         let cs, rest =
           match List.rev cs with
@@ -409,21 +369,17 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
           | _ -> cs, None
         in
         Record {fields = entries e cs; rest}
-      | List _, cs ->
-        let cs, rest =
-          match List.rev cs with
-          | Rest (Some r) :: rest -> List.rev rest, Some (e r)
-          | _ -> cs, None
-        in
-        List {items = List.map e cs; rest}
       | Field (_, name), [l] -> Field (e l, name)
-      | Variant (tag, _), cs -> Variant (tag, plain e cs)
+      | Variant (tag, _), [] -> Variant (tag, None)
+      | Variant (tag, _), [x] -> Variant (tag, Some (e x))
       | Match _, l :: cs ->
         Match (e l, List.map (function Clause (q, b) -> q, b | _ -> bad ()) cs)
-      | Function _, cs -> fn cs
-      | Apply _, f :: cs ->
-        let args, deps = items e cs in
-        Apply {f = e f; args; deps}
+      | Function _, cs ->
+        begin match List.rev cs with
+          | E body :: (_ :: _ as params) -> Function {params = List.rev_map p params; body}
+          | _ -> bad ()
+        end
+      | Apply _, f :: (_ :: _ as args) -> Apply {f = e f; args = List.map e args}
       | Let _, [Binding (pat, defn); body] -> Let {pat; defn; body = e body}
       | Roll _, [r] -> Roll (e r)
       | Recur r, P root :: E input :: cs ->
@@ -450,6 +406,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
   | P x, cs ->
     let shape : l Pat.untyped Pat.t =
       match x.pat, cs with
+      | Tuple _, cs -> Tuple (List.map p cs)
       | Record _, cs ->
         let cs, rest =
           match List.rev cs with
@@ -457,7 +414,8 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
           | _ -> cs, false
         in
         Record {fields = entries p cs; rest}
-      | Variant (tag, _), cs -> Variant (tag, plain p cs)
+      | Variant (tag, _), [] -> Variant (tag, None)
+      | Variant (tag, _), [q] -> Variant (tag, Some (p q))
       | Roll _, [r] -> Roll (p r)
       | The _, [T ann; r] -> The (ann, p r)
       | Or _, [l; r] -> Or (p l, p r)
@@ -470,8 +428,6 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
     P {pat = shape; loc}
   | T ann, [] -> T ann
   | Entry (name, _), [x] -> Entry (name, x)
-  | Item (name, _), [x] -> Item (name, x)
-  | Using _, [x] -> Using x
   | Rest (Some _), [x] -> Rest (Some x)
   | Rest None, [] -> Rest None
   | Clause _, [P q; E b] -> Clause (q, b)
@@ -541,24 +497,12 @@ let all_but_last xs = List.take (List.length xs - 1) xs
 (* The frames of lists' items. Around the items are holes. *)
 let list_frame prefix suffix parse standin items = {prefix; suffix; parse; standin; items}
 
-let record_frame = list_frame "{" "}" parse_expr "_" (fun read ->
+let record_frame = list_frame "{" "}" parse_expr "name = _" (fun read ->
     match shape_of read with Some (Record _) -> Some (Some ([], 0), children untyped read) | _ -> None)
 
-let list_items_frame = list_frame "[" "]" parse_expr "_" (fun read ->
-    match shape_of read with Some (List _) -> Some (Some ([], 0), children untyped read) | _ -> None)
-
-let variant_frame = list_frame "#x(" ")" parse_expr "_" (fun read ->
-    match shape_of read with Some (Variant ("x", _)) -> Some (Some ([], 0), children untyped read) | _ -> None)
-
-let params_frame = list_frame "fun(" ") -> _" parse_expr "_" (fun read ->
-    match shape_of read with
-    | Some (Function {body; _}) when hole (E body) -> Some (Some ([], 0), all_but_last (children untyped read))
-    | _ -> None)
-
-let args_frame = list_frame "_(" ")" parse_expr "_" (fun read ->
-    match shape_of read with
-    | Some (Apply {f; _}) when hole (E f) -> Some (Some ([], 1), List.tl (children untyped read))
-    | _ -> None)
+(* A tuple's items, after one more, so that one item is read as one *)
+let tuple_frame = list_frame "(_, " ")" parse_expr "_" (fun read ->
+    match shape_of read with Some (Tuple _) -> Some (Some ([], 1), List.tl (children untyped read)) | _ -> None)
 
 let clauses_frame = list_frame "_ [" "]" parse_expr "_ -> _" (fun read ->
     match shape_of read with
@@ -571,16 +515,14 @@ let accs_frame = list_frame "recur f(_ <- _, " ") do _" parse_expr "_ = _" (fun 
       Some (Some ([], 2), all_but_last (List.drop 2 (children untyped read)))
     | _ -> None)
 
-let pat_record_frame = list_frame "{" "}" parse_pat "_" (fun read ->
+let pat_record_frame = list_frame "{" "}" parse_pat "name = _" (fun read ->
     match pat_shape_of read with Some (Record _) -> Some (Some ([], 0), children untyped read) | _ -> None)
 
-let pat_variant_frame = list_frame "#x(" ")" parse_pat "_" (fun read ->
-    match pat_shape_of read with
-    | Some (Variant ("x", _)) -> Some (Some ([], 0), children untyped read)
-    | _ -> None)
+let pat_tuple_frame = list_frame "(_, " ")" parse_pat "_" (fun read ->
+    match pat_shape_of read with Some (Tuple _) -> Some (Some ([], 1), List.tl (children untyped read)) | _ -> None)
 
-(* A function written `(x) = e`, as a let's *)
-let lambda_frame = list_frame "let f" " in _" parse_expr "(_) = _" (fun read ->
+(* A function written `x = e`, as a let's *)
+let lambda_frame = list_frame "let f " " in _" parse_expr "_ = _" (fun read ->
     match shape_of read, children untyped read with
     | Some (Let {body; _}), [binding; _] when hole (E body) && sugar untyped binding ->
       Some (Some ([0], 1), [List.nth (children untyped binding) 1])
@@ -592,19 +534,20 @@ let list_of (node : tree) =
   match node with
   | E e ->
     begin match e.expr with
+      | Tuple _ -> Some (tuple_frame, 0, 0)
       | Record _ -> Some (record_frame, 0, 0)
-      | List _ -> Some (list_items_frame, 0, 0)
-      | Variant _ -> Some (variant_frame, 0, 0)
-      | Function _ -> Some (params_frame, 0, 1)
-      | Apply _ -> Some (args_frame, 1, 0)
+      (* What's typed for an argument or a parameter is one, as it's
+         written by itself, without the parentheses around it *)
+      | Function _ -> Some (pat_frame, 0, 1)
+      | Apply _ -> Some (expr_frame, 1, 0)
       | Match _ -> Some (clauses_frame, 1, 0)
       | Recur _ -> Some (accs_frame, 2, 1)
       | _ -> None
     end
   | P p ->
     begin match p.pat with
+      | Tuple _ -> Some (pat_tuple_frame, 0, 0)
       | Record _ -> Some (pat_record_frame, 0, 0)
-      | Variant _ -> Some (pat_variant_frame, 0, 0)
       | _ -> None
     end
   | _ -> None
@@ -697,6 +640,7 @@ type replacing = {
   comment : bool; (* whether it's a comment *)
   before : expr; (* the program before, which what's typed is read into as it's typed *)
   mutable view : view; (* where what's typed goes, as it's read so far *)
+  mutable naming : bool; (* whether the word being typed names a field, where nothing's offered *)
   prompt : prompt;
 }
 
@@ -781,13 +725,6 @@ let save st =
         s##setItem storage_key (Js.string (print untyped (root st))))
   with _ -> ()
 
-(* What's typed in place of an entry's value is put in place of the entry,
-   so it can name it *)
-let into root path =
-  match split path with
-  | Some (parent, _) when (match get untyped root parent with Entry (None, _) -> true | _ -> false) -> parent
-  | _ -> path
-
 (* [text], with each `?` in it, outside literals and comments, as the
    variable [name] *)
 let splice text name =
@@ -831,16 +768,15 @@ let rec mentions name (node : tree) =
   | E {expr = Var v; _} | P {pat = Var v; _} when v = name -> true
   | _ -> List.exists (mentions name) (children untyped node)
 
-(* The comment on an expression, or on an entry's or item's value *)
+(* The comment on an expression, or on an entry's value *)
 let rec comment_on : tree -> string option = function
   | E e -> e.comment
-  | Entry (_, x) | Item (_, x) -> comment_on x
+  | Entry (_, x) -> comment_on x
   | _ -> None
 
 let rec set_comment comment : tree -> tree = function
   | E e -> E {e with comment}
   | Entry (name, x) -> Entry (name, set_comment comment x)
-  | Item (name, x) -> Item (name, set_comment comment x)
   | node -> node
 
 (* [node], with [comment] on it if it has none of its own *)
@@ -923,7 +859,7 @@ and read_here ?instead root path ~name text =
     end
   | node ->
     let node = match instead with Some (original, _) -> get untyped root original | None -> node in
-    let old = match node with Entry (_, value) | Item (_, value) -> value | node -> node in
+    let old = match node with Entry (_, value) -> value | node -> node in
     let comment = comment_on node and old = set_comment None old in
     let keep_comment comment item =
       match instead with
@@ -997,44 +933,46 @@ let snippet ?select key insert = {label = insert; insert; select; kind = key}
 
 let expression_forms = [
   snippet "let" "let _ = _ in _" ~select:"_";
-  snippet "fun" "fun(_) -> _" ~select:"_";
+  snippet "fun" "fun _ -> _" ~select:"_";
   snippet "match" "_ [_ -> _]" ~select:"_";
-  snippet "record" "{_}" ~select:"_";
-  snippet "list" "[_]" ~select:"_";
+  snippet "tuple" "(_, _)" ~select:"_";
+  snippet "record" "{name = _}" ~select:"name";
   snippet "tag" "#tag" ~select:"tag";
-  snippet "tag" "#tag(_)" ~select:"tag";
+  snippet "tag" "#tag _" ~select:"tag";
   snippet "roll" "&_" ~select:"_";
   snippet "recur" "recur go(_ <- _) do _" ~select:"go";
-  snippet "the" "the {} _" ~select:"{}";
+  snippet "the" "the () _" ~select:"()";
   snippet "abstract" "abstract T in _" ~select:"T";
-  snippet "type" "type T = {} in _" ~select:"T";
+  snippet "type" "type T = () in _" ~select:"T";
   snippet "with" "with _ do _" ~select:"_";
   snippet "pure" "pure _" ~select:"_";
   snippet "using" "_ using notation" ~select:"notation";
 ]
 
 let pattern_forms = [
-  snippet "record" "{_}" ~select:"_";
+  snippet "tuple" "(_, _)" ~select:"_";
+  snippet "record" "{name = _}" ~select:"name";
   snippet "tag" "#tag" ~select:"tag";
-  snippet "tag" "#tag(_)" ~select:"tag";
+  snippet "tag" "#tag _" ~select:"tag";
   snippet "roll" "&_" ~select:"_";
   snippet "or" "_ or _" ~select:"_";
   snippet "as" "_ as name" ~select:"_";
-  snippet "the" "the {} _" ~select:"{}";
+  snippet "the" "the () _" ~select:"()";
 ]
 
 let type_forms = [
+  snippet "tuple" "()";
   snippet "record" "{}";
   snippet "variant" "[#tag]" ~select:"tag";
-  snippet "fun" "fun({}) -> {}" ~select:"{}";
-  snippet "rec" "rec 'r. [#tag('r)]" ~select:"tag";
+  snippet "fun" "() -> ()" ~select:"()";
+  snippet "rec" "rec 'r. [#tag 'r]" ~select:"tag";
 ]
 
 let line_forms = [
   snippet "let" "let _ = _" ~select:"_";
   snippet "bind" "let _ <- _" ~select:"_";
   snippet "abstract" "abstract T" ~select:"T";
-  snippet "type" "type T = {}" ~select:"T";
+  snippet "type" "type T = ()" ~select:"T";
 ]
 
 (* The expression or pattern at a path, or an entry's or item's value, if
@@ -1042,7 +980,7 @@ let line_forms = [
 let expression_at root path =
   match get untyped root path with
   | E _ | P _ -> Some path
-  | Entry (_, (E _ | P _)) | Item (_, (E _ | P _)) -> Some (path @ [0])
+  | Entry (_, (E _ | P _)) -> Some (path @ [0])
   | _ -> None
 
 (* The type expected of what goes somewhere, if it's known: not if it's
@@ -1067,26 +1005,39 @@ let members kind ty =
 
 let fields_of = members `Record
 
-(* Holes for the fields of a record type, `_` for positional ones and
-   `.name = _` for named ones *)
-let holes_for ty =
-  String.concat ", "
-    (List.mapi (fun i (name, _) -> if name = label i then "_" else "." ^ name ^ " = _") (fields_of ty))
+(* A hole for a value of a type, a tuple's or a record's with holes for its
+   parts, so it can be filled in a part at a time *)
+let hole_for ty =
+  match (Type.prune ty).shape with
+  | Tuple [] -> "()"
+  | Tuple items -> "(" ^ String.concat ", " (List.map (fun _ -> "_") items) ^ ")"
+  | Record _ -> "{" ^ String.concat ", " (List.map (fun (name, _) -> name ^ " = _") (fields_of ty)) ^ "}"
+  | _ -> "_"
 
-(* The forms of the type [expected]: a record with its fields, each of a
-   variant's tags with its payload, a function taking as many inputs as it
-   does, unless it's a pattern, and a recursive type's rolled *)
+(* The inputs of a function type, one after another, as long as each gives
+   a function *)
+let rec inputs_of ty =
+  match (Type.prune ty).shape with
+  | Function fn -> fn.input :: inputs_of fn.output
+  | _ -> []
+
+(* The forms of the type [expected]: a tuple or a record with its parts,
+   each of a variant's tags with its payload, a function taking as many
+   inputs as it does, unless it's a pattern, and a recursive type's
+   rolled *)
 let rec forms_of ~pattern expected =
   let ty = Type.prune expected in
   match ty.shape with
-  | Record _ -> [snippet "record" ("{" ^ holes_for ty ^ "}") ~select:"_"]
+  | Tuple _ -> [snippet "tuple" (hole_for ty) ~select:"_"]
+  | Record _ -> [snippet "record" (hole_for ty) ~select:"_"]
   | Variant _ ->
     List.map (fun (tag, payload) ->
-        match holes_for payload with
-        | "" -> snippet "tag" ("#" ^ tag)
-        | holes -> snippet "tag" ("#" ^ tag ^ "(" ^ holes ^ ")") ~select:"_")
+        match (Type.prune payload).shape with
+        | Tuple [] -> snippet "tag" ("#" ^ tag)
+        | _ -> snippet "tag" ("#" ^ tag ^ " " ^ hole_for payload) ~select:"_")
       (members `Variant ty)
-  | Function fn when not pattern -> [snippet "fun" ("fun(" ^ holes_for fn.inputs ^ ") -> _") ~select:"_"]
+  | Function _ when not pattern ->
+    [snippet "fun" ("fun " ^ String.concat " " (List.map hole_for (inputs_of ty)) ^ " -> _") ~select:"_"]
   | Recurs r ->
     List.map (fun c -> {c with insert = "&" ^ c.insert; label = "&" ^ c.label}) (forms_of ~pattern r.body)
   | _ -> []
@@ -1104,14 +1055,13 @@ let completions root path vars expected =
     | _, Var _ | None, _ -> false
     | Some e, _ -> Type.fits ty e
   in
-  let gives ty = match (Type.prune ty).shape with Function fn -> fits fn.output | _ -> false in
+  let rec gives ty = match (Type.prune ty).shape with Function fn -> fits fn.output || gives fn.output | _ -> false in
   let vars = List.map (fun (name, ty) -> name, Type.instantiate ty) vars in
   let typed ~pattern = Option.fold ~none:[] ~some:(forms_of ~pattern) expected in
   let with_variables forms =
     let variable kind (name, _) = {label = name; insert = name; select = None; kind} in
     let call (name, ty) =
-      let holes = match (Type.prune ty).shape with Function fn -> holes_for fn.inputs | _ -> "" in
-      snippet "call" (name ^ "(" ^ holes ^ ")") ~select:"_"
+      snippet "call" (String.concat " " (name :: List.map hole_for (inputs_of ty))) ~select:"_"
     in
     let from_prelude (name, _) = List.mem_assoc name prelude.vars in
     let kind var = if from_prelude var then "prelude" else "variable" in
@@ -1123,10 +1073,10 @@ let completions root path vars expected =
     @ forms
     @ List.map (variable "prelude") (List.filter from_prelude others)
   in
-  let named = snippet "entry" ".name = _" ~select:"name" in
+  let named = snippet "entry" "name = _" ~select:"name" in
   match get untyped root path with
   | E _ -> with_variables expression_forms
-  | Entry (_, E _) | Item (_, E _) -> with_variables (named :: expression_forms)
+  | Entry (_, E _) -> with_variables (named :: expression_forms)
   | P _ | Entry (_, P _) -> typed ~pattern:true @ pattern_forms
   | T _ -> type_forms
   | Binding _ | Bound _ | Declaration _ -> line_forms
@@ -1230,6 +1180,7 @@ let matching (p : prompt) =
 let options (r : replacing) =
   match r.view with
   | Word {at = After _; _} -> []
+  | _ when r.naming -> []
   | _ -> matching r.prompt
 
 (* Puts what's chosen in what's typed *)
@@ -1272,10 +1223,17 @@ let live (r : replacing) =
   let name = unused r.prompt.text in
   let mark = unused (r.prompt.text ^ " " ^ name) in
   let read text = try read_in root r.path ~name text with Invalid_argument _ | Failure _ | Not_found -> Error "" in
+  let naming = ref false in
   let into () =
     match read (before ^ " " ^ mark ^ " " ^ after) with
     | Ok (root, _, _) ->
       let* at = find_var mark [] root in
+      (* Not where it names a field, punned, which is no hole *)
+      let* () =
+        match Option.map (fun (parent, _) -> get untyped root parent) (split at) with
+        | Some (Entry (name, _)) when name = mark -> naming := true; None
+        | _ -> Some ()
+      in
       let blank = function E _ -> E hole_expr | P _ -> P wildcard | node -> node in
       Some (update root at blank, Into at)
     | Error _ -> None
@@ -1294,11 +1252,11 @@ let live (r : replacing) =
   in
   let found = if word = None then None else match into () with Some found -> Some found | None -> after_node () in
   match found, expression_at root r.path with
-  | Some (E doc, at), _ -> doc, Word {start; stop; at}
+  | Some (E doc, at), _ -> doc, Word {start; stop; at}, false
   | _, Some at ->
     let blank = function E _ -> E hole_expr | P _ -> P wildcard | node -> node in
-    (match update root at blank with E doc -> doc | _ -> r.before), Whole
-  | _ -> r.before, Whole
+    (match update root at blank with E doc -> doc | _ -> r.before), Whole, !naming
+  | _ -> r.before, Whole, !naming
 
 (* Where the hole is that what's typed stands for, if there's one: the word
    being typed's, or what's in place of the node being replaced *)
@@ -1311,8 +1269,9 @@ let input_hole (r : replacing) =
 (* Reads what's typed in place of a node into the program so far, which is
    checked with a hole where the input is *)
 let relive st r =
-  let doc, view = live r in
+  let doc, view, naming = live r in
   r.view <- view;
+  r.naming <- naming;
   st.doc <- doc
 
 (* Starts replacing the selected node, with its text all selected, so typing
@@ -1321,7 +1280,7 @@ let start_replace st =
   match st.anchor with
   | Some _ -> st.message <- "only one row can be replaced at a time"
   | _ ->
-    let path = into (root st) st.cursor in
+    let path = st.cursor in
     let text =
       match get untyped (root st) path with
       | Binding _ | Bound _ | Declaration _ ->
@@ -1333,7 +1292,7 @@ let start_replace st =
     in
     let prompt = prompt ?own:(type_at st.doc path) text in
     prompt.completions <- completions (root st) path [] None;
-    let r = {path; origin = st.cursor; comment = false; before = st.doc; view = Whole; prompt} in
+    let r = {path; origin = st.cursor; comment = false; before = st.doc; view = Whole; naming = false; prompt} in
     st.replacing <- Some r;
     relive st r;
     st.message <- ""
@@ -1343,7 +1302,7 @@ let start_replace st =
 let comment_target root path =
   match get untyped root path with
   | E _ -> Some path
-  | Entry (_, E _) | Item (_, E _) -> Some (path @ [0])
+  | Entry (_, E _) -> Some (path @ [0])
   | Clause _ | Acc _ -> Some (path @ [1])
   | Binding _ | Bound _ | Declaration _ -> Option.map fst (split path)
   | _ -> None
@@ -1355,7 +1314,7 @@ let start_comment st =
   | _, None -> st.message <- "only expressions have comments"
   | _, Some path ->
     let text = Option.value (comment_on (get untyped (root st) path)) ~default:"" in
-    st.replacing <- Some {path; origin = st.cursor; comment = true; before = st.doc; view = Whole; prompt = prompt text};
+    st.replacing <- Some {path; origin = st.cursor; comment = true; before = st.doc; view = Whole; naming = false; prompt = prompt text};
     st.message <- ""
 
 (* Choosing a literal's notation *)
@@ -1422,6 +1381,20 @@ let choice_label = function
    rearranged, and the expression that ends the chain *)
 let is_row = function Entry _ | Clause _ | Binding _ | Bound _ | Declaration _ | Acc _ -> true | _ -> false
 
+(* Whether the node at a path is an item of a list that's an expression or
+   a pattern itself, which is a row too: a tuple's, an argument or a
+   parameter *)
+let is_item root path =
+  match split path with
+  | Some (parent, i) ->
+    let node = get untyped root parent in
+    begin match node, list_of node with
+      | (E {expr = Tuple _ | Apply _ | Function _; _} | P {pat = Tuple _; _}), Some (_, first, trailing) ->
+        first <= i && i < List.length (children untyped node) - trailing
+      | _ -> false
+    end
+  | None -> false
+
 (* Whether the node at a path is a chain's last expression, a row that stays
    last *)
 let last_of_chain root path =
@@ -1432,7 +1405,7 @@ let last_of_chain root path =
 (* The innermost row at or around the cursor *)
 let enclosing_row st =
   let rec go path =
-    if is_row (get untyped (root st) path) || last_of_chain (root st) path then Some path
+    if is_row (get untyped (root st) path) || last_of_chain (root st) path || is_item (root st) path then Some path
     else Option.bind (split path) (fun (parent, _) -> go parent)
   in
   go st.cursor
@@ -1457,6 +1430,10 @@ let chain root path =
 let rows_of root path =
   match chain root path with
   | Some (_, rows) -> rows
+  | None when is_item root path ->
+    let parent, _ = Option.get (split path) in
+    List.filter_map (fun j -> if is_item root (parent @ [j]) then Some (parent @ [j]) else None)
+      (List.init (List.length (children untyped (get untyped root parent))) Fun.id)
   | None ->
     let node = get untyped root path in
     let parent, _ = Option.get (split path) in
@@ -1604,7 +1581,7 @@ let insert_row st after =
             | Binding _ | Bound _ | Declaration _ ->
               if after then Some (update root (parent @ [1]) fresh, parent @ [1; 0])
               else Some (update root parent fresh, parent @ [0])
-            | E _ -> Some (update root path fresh, path @ [0])
+            | E _ when not (is_item root path) -> Some (update root path fresh, path @ [0])
             | _ ->
               let* frame, _, _ = list_of (get untyped root parent) in
               let* row = template frame in
@@ -1620,8 +1597,10 @@ let insert_row st after =
       | None -> st.message <- "can't insert a row here"
       | Some (root, row) ->
         change st root row;
-        Option.iter (fun h -> st.cursor <- h)
-          (List.find_opt (is_prefix row) (holes (E st.doc)));
+        (* An entry's typed whole, so it can be named *)
+        if form untyped (get untyped root row) <> "entry" then
+          Option.iter (fun h -> st.cursor <- h)
+            (List.find_opt (is_prefix row) (holes (E st.doc)));
         start_replace st
 
 (* Replaces the selected node with a hole, or removes it from its list if
@@ -1644,7 +1623,7 @@ let delete st =
     end
   | E _ -> change st (update root path (fun _ -> E hole_expr)) path
   | P _ -> change st (update root path (fun _ -> P wildcard)) path
-  | Item _ | Using _ | Rest _ ->
+  | Rest _ ->
     let parent, i = Option.get (split path) in
     begin match remove root parent i with
       | root -> change st root parent
@@ -1822,8 +1801,7 @@ let line_break node i child =
   | "let" | "bind" | "abstract" | "alias" -> when_ last (Ends_line false)
   | "recur" -> when_ last (Ends_line true)
   | "match" -> when_ (i > 0) (Starts_line true)
-  | "record" | "variant" -> when_ (i > 0) (Starts_line false)
-  | "apply" -> when_ (i > 1) (Starts_line false)
+  | "record" | "tuple" -> when_ (i > 0) (Starts_line false)
   (* Other blocks can start on the same line, and break within *)
   | _ -> when_ (last && List.mem (form typed child) ["let"; "bind"; "abstract"; "alias"]) (Ends_line true)
 
@@ -1839,7 +1817,7 @@ let rec ends_block node =
 let closing_break node =
   match form typed node with
   | "match" -> Some (Starts_line true)
-  | "record" | "variant" | "apply" -> Some (Starts_line false)
+  | "record" | "tuple" -> Some (Starts_line false)
   | _ -> None
 
 let text s = (doc##createTextNode (Js.string s) :> Dom.node Js.t)
@@ -1880,21 +1858,10 @@ let redraw = ref (fun () -> ())
    [returns]. *)
 type slot =
   | Value
-  (* A function's, which can be called with arguments typed in, by [key]:
-     what its body returns, if it's written out and called, and if it isn't,
-     how many more of its calls arguments can be typed in for, one for each
-     function it returns in turn *)
-  | Call of {key : string list; returns : path option; more : int}
-
-(* The key of the arguments typed in for the [n]th call after the first of a
-   function a call returns *)
-let then_key key n = key @ List.init n (fun _ -> "()")
-
-(* How many functions a function returns in turn, by its type *)
-let rec returns_functions ty =
-  match (Type.prune ty).shape with
-  | Function fn -> (match (Type.prune fn.output).shape with Function _ -> 1 + returns_functions fn.output | _ -> 0)
-  | _ -> 0
+  (* A function's, which can be called with arguments typed in, by [key],
+     and what its body returns, if it's written out and called with one
+     for each of its parameters *)
+  | Call of {key : string list; returns : path option}
 
 (* Evaluating the program. Its values are found in order: those bound by
    its top-level lets, then the whole program's, each shown by the path of
@@ -1947,8 +1914,17 @@ let given key = match Hashtbl.find_opt inputs key with Some text -> String.trim 
 
 let is_function ty = match (Type.prune ty).shape with Function _ -> true | _ -> false
 
-(* Where a function's body is among its parts *)
-let body_index params deps = List.length params + Option.fold ~none:0 ~some:(fun _ -> 1) deps
+(* The arguments given to a function, if they're read *)
+let arguments key : (expr list, string) result =
+  match strip (Parsing.parse ("_ " ^ Hashtbl.find inputs key)) with
+  | {expr = Apply {args; _}; _} -> Ok args
+  | _ -> Error "expected arguments"
+  | exception Parsing.Syntax_error {msg; _} -> Error msg
+
+(* Whether a function written out is called with an argument for each of
+   its parameters, so its body is shown, and where it is among its parts *)
+let called key params = match arguments key with Ok args -> List.compare_lengths args params = 0 | Error _ -> false
+let body_index params = List.length params
 
 (* The last expression of a chain of lets *)
 let rec final path (e : path Type.expr) =
@@ -1966,12 +1942,11 @@ let rec layout key depth path (e : path Type.expr) =
     else
       let key = key @ [name] in
       match value.expr with
-      | Function {params; deps; body} when given key ->
-        let body_path = value_path @ [body_index params deps] in
-        (at, (Call {key; returns = Some (final body_path body); more = 0}, depth))
+      | Function {params; body} when given key && called key params ->
+        let body_path = value_path @ [body_index params] in
+        (at, (Call {key; returns = Some (final body_path body)}, depth))
         :: layout key (depth + 1) body_path body
-      | Function _ -> [at, (Call {key; returns = None; more = 0}, depth)]
-      | _ -> [at, (Call {key; returns = None; more = returns_functions ty}, depth)]
+      | _ -> [at, (Call {key; returns = None}, depth)]
   in
   match e.expr with
   | Let {pat; defn; body} ->
@@ -1991,7 +1966,7 @@ let rec layout key depth path (e : path Type.expr) =
 let rec type_layout depth path (e : path Type.expr) =
   let within (value : path Type.expr) value_path =
     match value.expr with
-    | Function {params; deps; body} -> type_layout (depth + 1) (value_path @ [body_index params deps]) body
+    | Function {params; body} -> type_layout (depth + 1) (value_path @ [body_index params]) body
     | _ -> []
   in
   match e.expr with
@@ -2130,13 +2105,6 @@ type scope = {
   real : path -> path;
 }
 
-(* The arguments given to a function, as the fields of a record *)
-let arguments key : (expr, string) result =
-  match strip (Parsing.parse ("{" ^ Hashtbl.find inputs key ^ "}")) with
-  | {expr = Record {rest = None; _}; _} as args -> Ok args
-  | _ -> Error "expected arguments"
-  | exception Parsing.Syntax_error {msg; _} -> Error msg
-
 let evaluation doc (program : path Type.expr) errors =
   let ev = {slots = layout [] 0 [] program; found = []; calls = []; problems = []; rest = None} in
   let found path shown tooltip = ev.found <- (path, (shown, tooltip)) :: ev.found in
@@ -2147,7 +2115,7 @@ let evaluation doc (program : path Type.expr) errors =
     let rec go = function
       | [] -> Runtime.Done []
       | (name, v) :: rest ->
-        let ty = Option.value (List.assoc_opt name types) ~default:(Type.empty ()) in
+        let ty = Option.value (List.assoc_opt name types) ~default:(Type.unit ()) in
         Runtime.after (Runtime.show_spans ~literals:sc.literals ty v) (fun (text, parts, docs) ->
             Runtime.after (go rest) (fun shown_rest -> Done ((Some name, {text; parts; docs}) :: shown_rest)))
     in
@@ -2203,18 +2171,21 @@ let evaluation doc (program : path Type.expr) errors =
   and call sc env whole (value : path Type.expr) value_path at =
     let at = sc.real at in
     match List.assoc_opt at ev.slots with
-    | Some (Call {key; more; _}, _) when given key ->
+    | Some (Call {key; _}, _) when given key ->
       let fail msg = ev.calls <- (at, Error msg) :: ev.calls; Runtime.Done () in
       let report = Option.iter (fun msg -> ev.calls <- (at, Error msg) :: ev.calls) in
       let within prefix p = is_prefix prefix p in
       let moved prefix target p = sc.real (target @ List.drop (List.length prefix) p) in
       begin match arguments key, get untyped (E sc.source) value_path with
         | Error msg, _ -> fail msg
-        | Ok args, E {expr = Function {params; deps; body}; _} ->
-          let body_path = value_path @ [body_index params deps] in
-          let probe : expr =
-            {expr = Let {pat = {pat = Record {fields = params; rest = false}; loc = ()}; defn = args; body}; loc = (); comment = None}
+        | Ok args, E {expr = Function {params; body}; _} when List.compare_lengths args params = 0 ->
+          let body_path = value_path @ [body_index params] in
+          let ((pat, defn) : pat * expr) =
+            match params, args with
+            | [p], [a] -> p, a
+            | _ -> {pat = Tuple params; loc = ()}, {expr = Tuple args; loc = (); comment = None}
           in
+          let probe : expr = {expr = Let {pat; defn; body}; loc = (); comment = None} in
           let real p = if within (whole @ [1]) p then moved (whole @ [1]) body_path p else sc.real p in
           Runtime.after (made sc whole probe real) (fun (sc, node, problem) ->
               report problem;
@@ -2225,18 +2196,9 @@ let evaluation doc (program : path Type.expr) errors =
                     | None -> Done ())
               | _ -> invalid_arg "call")
         | Ok args, E f ->
-          (* Called with those arguments, and then what it returns with
-             those typed in for it, while there are *)
-          let rec more_args n =
-            if n > more || not (given (then_key key n)) then []
-            else match arguments (then_key key n) with Ok args -> args :: more_args (n + 1) | Error _ -> []
-          in
-          let apply (f : expr) (args : expr) : expr =
-            {expr = Apply {f; args = (match args.expr with Record r -> r.fields | _ -> []); deps = None}; loc = (); comment = None}
-          in
-          let others = more_args 1 in
-          let applied = List.fold_left apply (apply f args) others in
-          let at_f = whole @ List.init (List.length others + 1) (fun _ -> 0) in
+          (* Applied to the arguments, and what it returns shown *)
+          let applied : expr = {expr = Apply {f; args}; loc = (); comment = None} in
+          let at_f = whole @ [0] in
           let real p = if within at_f p then moved at_f value_path p else sc.real p in
           Runtime.after (made sc whole applied real) (fun (sc, node, problem) ->
               Runtime.after (Runtime.eval ~cache:sc.cache ~literals:sc.literals env node) (fun returned ->
@@ -2280,6 +2242,10 @@ let run ev =
 (* The elements values are shown in, by path, as last drawn, so they can be
    filled in as they're found: the slot, and what in it shows the value *)
 let slot_elements : (path * (Dom_html.element Js.t * Dom_html.element Js.t)) list ref = ref []
+
+(* Where each slot's value goes, by its path, if it's too wide to be beside
+   the program: under the line it's on *)
+let slot_unders : (path * Dom_html.element Js.t) list ref = ref []
 
 (* What each slot shows, by its path, as it was last drawn *)
 let slot_shown : (path * shown) list ref = ref []
@@ -2414,6 +2380,31 @@ let fill_slot st ev path ((outer, el) : Dom_html.element Js.t * Dom_html.element
   let whole = match st.picked with Some (p, _) -> p = path | None -> false in
   if whole then outer##.classList##add (Js.string "picked") else outer##.classList##remove (Js.string "picked")
 
+(* Values beside the program that are too wide for the room there go under
+   the lines they're on, which is as wide as the program. Those in another's
+   slot, or covered by one, stay where they are. Values only move under, as
+   they're found; drawing again starts them beside the program again. *)
+let place_values () =
+  let program = Dom_html.getElementById "program" and editor = Dom_html.getElementById "editor" in
+  let padding = Js.to_float (Js.parseFloat (Dom_html.window##getComputedStyle program)##.paddingRight) in
+  let right =
+    Js.to_float (program##getBoundingClientRect)##.left +. float program##.clientLeft
+    +. float program##.clientWidth -. padding
+  in
+  let room = right -. Js.to_float (editor##getBoundingClientRect)##.right in
+  ignore (editor##.style##setProperty (Js.string "--room") (Js.string (Printf.sprintf "%gpx" room)) Js.undefined);
+  let has (el : Dom_html.element Js.t) name = Js.to_bool (el##.classList##contains (Js.string name)) in
+  let beside (outer : Dom_html.element Js.t) =
+    Js.Opt.case (Js.Opt.bind outer##.parentNode Dom_html.CoerceTo.element)
+      (fun () -> false) (fun parent -> not (has parent "value" || has parent "under"))
+    && not (has outer "covered")
+  in
+  List.filter (fun (_, ((outer : Dom_html.element Js.t), _)) ->
+      beside outer && Js.to_float (outer##getBoundingClientRect)##.right > right +. 0.5)
+    !slot_elements
+  |> List.iter (fun (path, (outer, _)) ->
+      Option.iter (fun under -> Dom.appendChild under outer) (List.assoc_opt path !slot_unders))
+
 (* Set below, to find the program's values again once arguments change *)
 let arguments_changed = ref (fun () -> ())
 
@@ -2426,36 +2417,38 @@ let argument_inputs : (string list, Dom_html.inputElement Js.t) Hashtbl.t = Hash
    drawn *)
 let argument_paths : (string list, path * int) Hashtbl.t = Hashtbl.create 8
 
-(* Which of the arguments in [text] the caret's in: one named, or else the
-   one after how many come before it *)
+(* Which of the arguments in [text] the caret's in, by how many come before
+   it: a new one, after a space, or else the one it's at the end of *)
 let argument_at text caret =
-  let rec go depth count current = function
-    | {kind = Token (LeftParen | LeftCurly | LeftSquare); _} as l :: rest -> go (depth + 1) count (l :: current) rest
-    | {kind = Token (RightParen | RightCurly | RightSquare); _} as l :: rest -> go (depth - 1) count (l :: current) rest
-    | {kind = Token Comma; _} :: rest when depth = 0 -> go depth (count + 1) [] rest
-    | l :: rest -> go depth count (l :: current) rest
-    | [] ->
-      match List.rev current with
-      | {kind = Token (Field name); _} :: _ -> `Named name
-      | _ -> `Positional count
+  let lexemes = List.filter (fun l -> l.start < caret) (lex text) in
+  let starts = function
+    | Token (Ident _ | Literal _ | Underscore | Dep _ | Tag _ | LeftParen | LeftCurly) | Question | Partial -> true
+    | _ -> false
   in
-  go 0 0 [] (List.filter (fun l -> l.stop <= caret) (lex text))
+  let rec go depth count prev = function
+    | [] -> count
+    | l :: rest ->
+      (* A literal's notation isn't one *)
+      let count = if depth = 0 && starts l.kind && prev <> Some (Token Parsing.Using) then count + 1 else count in
+      let depth =
+        match l.kind with
+        | Token (LeftParen | LeftCurly | LeftSquare) -> depth + 1
+        | Token (RightParen | RightCurly | RightSquare) -> depth - 1
+        | _ -> depth
+      in
+      go depth count (Some l.kind) rest
+  in
+  let count = go 0 0 None lexemes in
+  match List.rev lexemes with
+  | last :: _ when last.stop >= caret -> max 0 (count - 1)
+  | _ -> count
 
 (* What can be chosen to type for the argument the caret's in, ranked by
    the type of the function's parameter for it *)
 let argument_completions a =
-  let params = match Option.map (fun ty -> (Type.prune ty).shape) a.fn_type with Some (Function fn) -> fields_of fn.inputs | _ -> [] in
-  let expected =
-    match argument_at a.typed.text a.typed.caret with
-    | `Named name -> List.assoc_opt name params
-    | `Positional i -> List.assoc_opt (label i) params
-  in
-  let named = List.filter_map (fun (name, _) ->
-      if String.for_all (fun c -> '0' <= c && c <= '9') name then None
-      else Some (snippet "argument" ("." ^ name ^ " = _") ~select:"_"))
-      params
-  in
-  a.typed.completions <- named @ completions (E a.source) a.fn a.typed.scope (Option.bind expected known_type)
+  let inputs = Option.fold ~none:[] ~some:inputs_of a.fn_type in
+  let expected = List.nth_opt inputs (argument_at a.typed.text a.typed.caret) in
+  a.typed.completions <- completions (E a.source) a.fn a.typed.scope (Option.bind expected known_type)
 
 (* A prompt for the arguments for the call at [at], or the [n]th after it
    of what that returns: the variables in scope where the function's
@@ -2570,35 +2563,34 @@ let argument_input st key =
     input
 
 (* Each value is shown in the gutter, level with the line its node starts,
-   and those within calls a little further in. A call's slot has an input
-   for its arguments. *)
+   and those within calls a little further in, or if it's too wide for
+   that, under the line, in the block returned with it. A call's
+   slot has an input for its arguments. *)
 let slot st ev path =
   let el = Dom_html.createSpan doc in
+  let depth d = ignore (el##.style##setProperty (Js.string "--depth") (Js.string (string_of_int d)) Js.undefined) in
   let shown =
     match List.assoc_opt path ev.slots with
-    | Some (Call {key; more; _}, depth) ->
+    | Some (Call {key; _}, d) ->
       el##.className := Js.string "value call";
-      if depth > 0 then el##.style##.marginLeft := Js.string (Printf.sprintf "%dch" (4 + 2 * depth));
-      let name = if List.mem path !merged then "" else List.nth key (List.length key - 1) in
-      Dom.appendChild el (text name);
-      for n = 0 to more do
-        let key = then_key key n in
-        Hashtbl.replace argument_paths key (path, n);
-        Dom.appendChild el (text "(");
-        Dom.appendChild el (argument_input st key);
-        Dom.appendChild el (text ")")
-      done;
+      depth d;
+      if not (List.mem path !merged) then Dom.appendChild el (text (List.nth key (List.length key - 1) ^ " "));
+      Hashtbl.replace argument_paths key (path, 0);
+      Dom.appendChild el (argument_input st key);
       let returned = Dom_html.createSpan doc in
       Dom.appendChild el returned;
       returned
-    | Some (Value, depth) ->
-      if depth > 0 then el##.style##.marginLeft := Js.string (Printf.sprintf "%dch" (4 + 2 * depth));
+    | Some (Value, d) ->
+      depth d;
       el
     | None -> el
   in
   fill_slot st ev path (el, shown);
   slot_elements := (path, (el, shown)) :: !slot_elements;
-  (el :> Dom.node Js.t)
+  let under = Dom_html.createDiv doc in
+  under##.className := Js.string "under";
+  slot_unders := (path, under) :: !slot_unders;
+  (el :> Dom.node Js.t), under
 
 (* A problem's message, and whether it's only a warning *)
 type notice = {message : string; warning : bool}
@@ -2629,6 +2621,9 @@ type context = {
      of a chain, which nothing goes after *)
   mutable rows : (path * (Dom_html.element Js.t * [`Down | `Across | `Last])) list;
   mutable line_comments : (path * Dom_html.element Js.t) list; (* on chains' rows, by the row's path *)
+  (* Where the values on the line being drawn go if they're too wide to be
+     beside it, which go under it, wherever it ends *)
+  mutable unders : Dom_html.element Js.t list;
 }
 
 (* Draws a node, giving [report] its errors and those of the inline nodes
@@ -2664,7 +2659,7 @@ let comment_part st ctx path (node : checked) : Dom_html.element Js.t option =
 let note_line_comment ctx path (node : checked) comment =
   Option.iter (fun el -> if chained typed node then ctx.line_comments <- (path @ [0], el) :: ctx.line_comments) comment
 
-let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment_drawn = false) path
+let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(item = false) ?(comment_drawn = false) path
     (node : checked) : Dom.node Js.t =
   match st.replacing with
   | Some r when not r.comment && (match r.view with Whole -> r.path = path | Word {at = Into at; _} -> at = path | _ -> false) ->
@@ -2687,6 +2682,7 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
       | Entry _ | Clause _ | Binding _ | Bound _ | Declaration _ | Acc _ ->
         ctx.rows <- (path, (el, if down then `Down else `Across)) :: ctx.rows
       | _ when last -> ctx.rows <- (path, (el, `Last)) :: ctx.rows
+      | _ when item -> ctx.rows <- (path, (el, `Across)) :: ctx.rows
       | _ -> ()
     end;
     let here = List.filter_map (fun (p, msg) -> if p = path then Some msg else None) in
@@ -2714,6 +2710,11 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
     let line = ref (el :> Dom.node Js.t) and indented = ref false in
     let pending = ref [] in
     let flush () =
+      List.iter (fun (under : Dom_html.element Js.t) ->
+          if !indented then under##.classList##add (Js.string "indent");
+          Dom.appendChild el under)
+        (List.rev ctx.unders);
+      ctx.unders <- [];
       List.iter (fun notice -> Dom.appendChild el (problem_block !indented notice)) (List.rev !pending);
       pending := []
     in
@@ -2778,7 +2779,7 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
           let last = i = 1 && chained typed node && not (chained typed child) in
           let lead, comment_drawn =
             match child with
-            | Entry (_, x) | Item (_, x) -> comment_part st ctx (p @ [0]) x, true
+            | Entry (_, x) -> comment_part st ctx (p @ [0]) x, true
             | _ when comment_drawn && i = 0 -> None, false
             | _ -> comment_part st ctx p child, false
           in
@@ -2787,8 +2788,19 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
           put ?lead g (List.nth breaks i);
           let down = match child with Binding _ | Bound _ | Declaration _ -> true | Acc _ -> false | _ -> block in
           resume ();
-          if List.mem_assoc p ctx.evaluation.slots then Dom.appendChild !line (slot st ctx.evaluation p);
-          Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) ~down ~last ~comment_drawn p child);
+          if List.mem_assoc p ctx.evaluation.slots then begin
+            let beside, under = slot st ctx.evaluation p in
+            Dom.appendChild !line beside;
+            ctx.unders <- under :: ctx.unders
+          end;
+          let item =
+            match form typed node with
+            | "tuple" -> true
+            | "apply" -> i > 0
+            | "fun" -> i < List.length (children typed node) - 1
+            | _ -> false
+          in
+          Dom.appendChild !line (render st ctx ~report ~sugared:(shows_sugar typed node i) ~down ~last ~item ~comment_drawn p child);
           (* What's being typed after what it ends *)
           if typed_after st p then begin
             ctx.placed <- true;
@@ -2811,7 +2823,8 @@ let rec render st ctx ~report ?sugared ?(down = false) ?(last = false) ?(comment
           Dom.appendChild span (text (" using " ^ String.concat "." (name :: fields)));
           Dom.appendChild !line span)
         (inferred st path node);
-    flush ();
+    (* A block's last line ends with it *)
+    if block then flush ();
     (el :> Dom.node Js.t)
 
 (* The text typed in place of the node being replaced, and its selection,
@@ -2892,7 +2905,10 @@ let rec continue_later st ev =
         let problems = ev.problems in
         run ev;
         if ev.problems != problems then !redraw ()
-        else if not !showing_types then List.iter (fun (path, el) -> fill_slot st ev path el) !slot_elements;
+        else if not !showing_types then begin
+          List.iter (fun (path, el) -> fill_slot st ev path el) !slot_elements;
+          place_values ()
+        end;
         if ev.rest <> None then continue_later st ev
       | _ -> ())
 
@@ -3063,9 +3079,10 @@ and draw_now st =
   in
   editor##.innerHTML := Js.string "";
   slot_elements := [];
+  slot_unders := [];
   slot_shown := [];
   let selected = if shows_cursor st then selection st else [] in
-  let ctx = {evaluation; problems = problems @ values.problems; warnings; selected; placed = false; rows = []; line_comments = []} in
+  let ctx = {evaluation; problems = problems @ values.problems; warnings; selected; placed = false; rows = []; line_comments = []; unders = []} in
   let comment = comment_part st ctx [] root in
   note_line_comment ctx [] root comment;
   Option.iter (Dom.appendChild editor) comment;
@@ -3073,7 +3090,11 @@ and draw_now st =
   let first = Dom_html.createDiv doc in
   first##.className := Js.string "line";
   Dom.appendChild editor first;
-  if List.mem_assoc [] evaluation.slots then Dom.appendChild first (slot st evaluation []);
+  if List.mem_assoc [] evaluation.slots then begin
+    let beside, under = slot st evaluation [] in
+    Dom.appendChild first beside;
+    ctx.unders <- [under]
+  end;
   let pending = ref [] in
   Dom.appendChild first (render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root);
   if typed_after st [] then begin
@@ -3082,6 +3103,7 @@ and draw_now st =
     Dom.appendChild first st.area
   end;
   if st.replacing <> None && not ctx.placed then Dom.appendChild first st.area;
+  List.iter (Dom.appendChild editor) (List.rev ctx.unders);
   List.iter (fun notice -> Dom.appendChild editor (problem_block false notice)) (List.rev !pending);
   (* What a call returns is shown in its slot if its body's last expression
      is on the same line *)
@@ -3103,7 +3125,7 @@ and draw_now st =
             evaluation.slots
         in
         Option.iter (fun path ->
-            Option.iter (fun (parent, _) -> el##.style##.marginLeft := Js.string ""; Dom.appendChild parent el)
+            Option.iter (fun (parent, _) -> Dom.appendChild parent el)
               (List.assoc_opt path !slot_elements))
           call
       | _ -> ())
@@ -3120,6 +3142,7 @@ and draw_now st =
         end
         else top :: tops)
         [] (List.rev !slot_elements));
+  place_values ();
   (* The document picked beside the program, or that the part picked is in
      or has in it, drawn whole under the program, since beside it there's
      only a line *)
@@ -3270,15 +3293,19 @@ let normal_key st key ~shift =
   | _ -> false
 
 let () =
-  let program =
-    let source = Option.value (load ()) ~default:"let id(x) = x in id(#hello)" in
-    try strip (Parsing.parse source) with Parsing.Syntax_error _ -> hole_expr
+  (* A program saved that doesn't read, as in an older syntax, is kept in
+     the message, so it isn't lost *)
+  let program, message =
+    let source = Option.value (load ()) ~default:"let id x = x in id #hello" in
+    try strip (Parsing.parse source), ""
+    with Parsing.Syntax_error {pos; msg; _} ->
+      hole_expr, "The program saved before doesn't read (" ^ Parsing.describe source pos msg ^ "), so here it is:\n" ^ source
   in
   let area = Dom_html.createSpan doc in
   area##.className := Js.string "cell";
   area##setAttribute (Js.string "contenteditable") (Js.string "plaintext-only");
   area##setAttribute (Js.string "spellcheck") (Js.string "false");
-  let st = {doc = program; cursor = []; anchor = None; active = true; picked = None; arguments = None; drawing = false; replacing = None; message = ""; undo = []; area; menu = None} in
+  let st = {doc = program; cursor = []; anchor = None; active = true; picked = None; arguments = None; drawing = false; replacing = None; message; undo = []; area; menu = None} in
   redraw := (fun () -> draw st);
   arguments_changed := (fun () -> analysis := None; draw st);
   let composing ev = Js.to_bool (Js.Unsafe.coerce ev)##.isComposing in
@@ -3322,6 +3349,8 @@ let () =
           draw st;
           Js._false));
   pressed ();
+  (* Which values fit beside the program depends on how wide it is *)
+  Dom_html.window##.onresize := Dom_html.handler (fun _ -> draw st; Js._true);
   let inside = Dom_html.handler (fun ev -> Dom_html.stopPropagation ev; Js._true) in
   area##.onclick := inside;
   area##.ondblclick := inside;

@@ -1,1 +1,1 @@
-let id(x) = x in {id(#a), id({})}
+let id x = x in (id #a, id ())

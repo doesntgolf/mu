@@ -1,1 +1,1 @@
-the rec 'a. [#done, #more(fun() -> 'a), ..] &#more(<function>)
+the rec 'a. [#done, #more (() -> 'a), ..] &#more <function>

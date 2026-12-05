@@ -1,1 +1,1 @@
-fun(the [#a, #b] #a) -> {}
+fun (the [#a, #b] #a) -> ()

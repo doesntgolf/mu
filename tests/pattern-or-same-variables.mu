@@ -1,1 +1,1 @@
-#a [#a or #b(x) -> x]
+#a [#a or #b x -> x]

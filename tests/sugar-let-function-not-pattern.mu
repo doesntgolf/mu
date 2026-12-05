@@ -1,1 +1,1 @@
-let {f}(x) = x in {}
+let (f, g) x = x in ()

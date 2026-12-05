@@ -1,1 +1,1 @@
-the {rec 'a. [#succ('a), #one], rec 'b. [#succ('b), #one], rec 'c. [#succ('c), #one], rec 'd. [#succ('d), #zero], rec 'e. [#succ('e), #one]} {2, 3, 4, 2, &#one}
+the (rec 'a. [#succ 'a, #one], rec 'b. [#succ 'b, #one], rec 'c. [#succ 'c, #one], rec 'd. [#succ 'd, #zero], rec 'e. [#succ 'e, #one]) (2, 3, 4, 2, &#one)

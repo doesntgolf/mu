@@ -1,1 +1,1 @@
-the {[#zero, #one, #more, ..], [#zero, #one, #more, ..], [#zero, #one, #more, ..]} {#zero, #one, #more}
+the ([#zero, #one, #more, ..], [#zero, #one, #more, ..], [#zero, #one, #more, ..]) (#zero, #one, #more)

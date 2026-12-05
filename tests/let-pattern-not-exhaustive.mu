@@ -1,1 +1,1 @@
-let #a = the [#a, #b] #a in {}
+let #a = the [#a, #b] #a in ()

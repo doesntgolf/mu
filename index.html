@@ -20,37 +20,53 @@
     body { margin: 0; background: var(--bg); color: var(--fg);
            font: 15px/1.6 ui-monospace, Menlo, Consolas, monospace; }
     main { max-width: 960px; margin: 0 auto; padding: 32px 16px; }
-    /* The program, at its natural width, with the values beside it */
+    /* The program, at its natural width, with the values beside it, and
+       nothing wider than it */
     #program { overflow-x: auto; padding: 12px 16px; border: 1px solid var(--border);
-               border-radius: 8px; }
+               border-radius: 8px; container-type: inline-size; }
     /* Leaving room for the values, a line too long wraps, between tokens,
        and what's wrapped is further in than a line within it would be. A
        line within another is drawn from where that one starts, rather than
-       where its text wraps to. */
+       where its text wraps to. With too little room for both, the program
+       has it all, and the values go under its lines. */
     #editor { display: inline-block; position: relative; vertical-align: top;
-              max-width: max(40ch, calc(100% - 44ch)); white-space: pre-wrap; overflow-wrap: break-word;
+              max-width: calc(100% - 44ch); white-space: pre-wrap; overflow-wrap: anywhere;
               min-width: 1ch; min-height: 1.6em; }
+    @container (width < 84ch) { #editor { max-width: 100%; } }
     @property --wrap { syntax: "<length>"; inherits: true; initial-value: 0px; }
+    /* The room right of the program, for what's beside it, as last drawn */
+    @property --room { syntax: "<length>"; inherits: true; initial-value: 0px; }
     @property --indent { syntax: "<length>"; inherits: true; initial-value: 0px; }
     /* In the program's characters, even in smaller text, like a problem's */
     #editor { --wrap: 4ch; --indent: 2ch; }
     #editor .line { padding-left: var(--wrap); text-indent: calc(-1 * var(--wrap)); }
     #editor .line.indent { padding-left: calc(var(--wrap) + var(--indent)); }
-    #editor .line :is(.line, .comment, .problem) { margin-left: calc(-1 * var(--wrap)); }
-    #editor .line .problem.indent { margin-left: calc(var(--indent) - var(--wrap)); }
-    #editor :is(.comment, .problem, .value, .cell, .arguments, .menu) { text-indent: 0; }
-    /* Level with the line their node starts on */
-    .value { position: absolute; left: 100%; margin-left: 4ch; max-width: 40ch;
-             overflow: hidden; text-overflow: ellipsis; white-space: pre; color: var(--dim); }
+    #editor .line :is(.line, .comment, .problem, .under) { margin-left: calc(-1 * var(--wrap)); }
+    #editor .line :is(.problem, .under).indent { margin-left: calc(var(--indent) - var(--wrap)); }
+    #editor :is(.comment, .problem, .under, .value, .cell, .arguments, .menu) { text-indent: 0; }
+    /* Level with the line their node starts on, and those within calls a
+       little further in */
+    .value { position: absolute; left: 100%; margin-left: calc(4ch + 2ch * var(--depth, 0)); white-space: pre;
+             color: var(--dim); }
+    /* Or if a value's too wide for that, under the line, in the room the
+       program and what's beside it have, without widening the program. Only
+       its first lines are shown, unless it's picked. */
+    .under { margin: 0 calc(-1 * var(--room)) 2px 0; padding-left: 1ch; border-left: 2px solid var(--border);
+             contain: inline-size; }
+    .under:empty { display: none; }
+    .under.indent { padding-left: 1ch; }
+    .under > .value { position: static; margin-left: 0; white-space: pre-wrap;
+                      overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+    .under > .value.picked { display: block; }
     /* A function's arguments, typed in to call it */
-    .arguments { font: inherit; color: var(--fg); background: transparent; padding: 0;
+    .arguments { max-width: 100%; font: inherit; color: var(--fg); background: transparent; padding: 0;
                  border: none; border-bottom: 1px solid var(--dim); outline: none; }
     .arguments:focus { border-bottom-color: var(--fg); }
     .returned.wrong { color: var(--error); }
     /* A value or type beside the program, or a part of one, picked to look at */
     .part { cursor: default; }
     .part.selected { background: var(--select); color: var(--fg); border-radius: 3px; }
-    .value.picked { max-width: none; z-index: 1; }
+    .value.picked { z-index: 1; }
     /* A type that another on its line already shows */
     .value.covered { display: none; }
     /* A value still being found: dots, from one to three and round again */
@@ -109,9 +125,10 @@
     /* Told only while selected */
     .node.warning { text-decoration: underline wavy var(--warning); text-underline-offset: 3px; }
     /* Under the line with the error, and not widening the program, so the
-       values stay beside it */
-    .problem { width: fit-content; max-width: 70ch; margin: 2px -70ch 4px 0;
-               padding: 1px 8px; border-left: 2px solid var(--error); border-radius: 0 3px 3px 0;
+       values stay beside it, though it can be as wide as the room there */
+    .problem { width: fit-content; max-width: min(70ch, calc(100% + var(--room) - var(--indent)));
+               box-sizing: border-box; margin: 2px -70ch 4px 0; padding: 1px 8px;
+               border-left: 2px solid var(--error); border-radius: 0 3px 3px 0;
                background: var(--error-bg); color: var(--error); font-size: 13px;
                white-space: pre-wrap; }
     .form-hole, .form-wildcard { background: var(--hole); padding: 0 2px; }
@@ -163,7 +180,7 @@
       what it's missing filled in, and checked and run, or choose it from the menu under it, with ↑/↓ and Tab,
       where Tab with nothing typed goes to the next <code>_</code>, and Shift+Tab the one before, and
       typing what's next, like <code>)</code>, <code>-&gt;</code> or <code>in</code>, moves past it, where <code>?</code> stands for what's
-      replaced, as in <code>f(?)</code> or <code>?.x</code>, and in a list, several items, as in
+      replaced, as in <code>f ?</code> or <code>?.x</code>, and in a list, several items, as in
       <code>?, y</code>, and for a line ending in <code>in</code>, lines like it, keyword and all &middot;
       Enter: done, then on to its first hole &middot; nothing typed: delete
       &middot; Esc: leave it as it was

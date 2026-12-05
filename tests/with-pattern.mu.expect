@@ -1,1 +1,1 @@
-the [#none, #some({[#y, ..], [#x, ..]}), ..] #some({#y, #x})
+the [#none, #some ([#y, ..], [#x, ..]), ..] #some (#y, #x)

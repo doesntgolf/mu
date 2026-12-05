@@ -1,1 +1,1 @@
-the rec 'a. [#nil, #cons({}, 'a)] &#cons({}, &#nil)
+the rec 'a. [#nil, #cons ((), 'a)] &#cons ((), &#nil)

@@ -1,2 +1,2 @@
-line 2, column 31: no tag #c
-line 2, column 36: cannot unify fun([#d, ..]) -> * with [#b, ..]
+line 2, column 30: no tag #c
+line 2, column 34: applied to 2 arguments, but it takes 1

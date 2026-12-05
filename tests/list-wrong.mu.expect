@@ -1,2 +1,0 @@
-line 2, column 16: cannot unify rec 'a. [#succ('a), #zero] with [#a, ..]
-line 2, column 28: cannot unify rec 'a. [#cons([#a, ..], 'a), #nil] with [#b, ..]

@@ -1,1 +1,1 @@
-the fun([#p(.a : [#x], .b : [#y, #z])]) -> {} <function>
+the [#p {a : [#x], b : [#y, #z]}] -> () <function>

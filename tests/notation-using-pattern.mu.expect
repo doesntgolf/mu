@@ -1,1 +1,1 @@
-the {[#on, #off, ..], [#zero, #positive, #negative, ..], [#zero, #positive, #negative, ..], [#minus_one, #zero, #one, #other, ..], [#minus_one, #zero, #one, #other, ..]} {#off, #negative, #zero, #other, #minus_one}
+the ([#on, #off, ..], [#zero, #positive, #negative, ..], [#zero, #positive, #negative, ..], [#minus_one, #zero, #one, #other, ..], [#minus_one, #zero, #one, #other, ..]) (#off, #negative, #zero, #other, #minus_one)

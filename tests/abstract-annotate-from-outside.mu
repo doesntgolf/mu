@@ -1,1 +1,1 @@
-abstract t in the fun([#a]) -> t fun(x) -> x
+abstract t in the ([#a] -> t) fun x -> x

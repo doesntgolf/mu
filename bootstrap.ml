@@ -1,24 +1,14 @@
-(* Fields, environments and rows are association lists keyed by name.
-   Positional fields are labelled 1, 2, ... *)
-let label i = string_of_int (i + 1)
-
-let show_fields buf ~sep show fields =
-  List.iteri (fun i (name, x) ->
-      if i <> 0 then
-        Buffer.add_string buf ", ";
-      if not (String.equal name (label i)) then
-        Printf.bprintf buf ".%s %s " name sep;
-      show x)
-    fields
+(* Fields, environments and rows are association lists keyed by name *)
 
 (* Type annotations, as written *)
 module Annot = struct
   type t =
       Var of string (* 'a *)
     | Name of string (* bound by `abstract` *)
+    | Tuple of t list (* (A, B), or () *)
     | Record of row
-    | Variant of row (* each tag's payload is a Record *)
-    | Function of {inputs : row; deps : t option; output : t}
+    | Variant of row (* each tag's payload, () if it has none *)
+    | Function of t * t (* A -> B *)
     | Rec of string * t
 
   and row = {fields : (string * t) list; rest : t option}
@@ -32,7 +22,11 @@ type written =
 
 (* A literal as written, read by the notation a variable holds, or a field
    within it. Without one, it's inferred, and filled in in the typed tree. *)
-type literal = {written : written; mutable notation : (string * string list) option}
+type literal = {
+  written : written;
+  mutable notation : (string * string list) option;
+  mutable inferred : bool; (* whether the notation's inferred, rather than written *)
+}
 
 (* The characters with names, written \name *)
 let char_names = ["newline", 0x0A; "space", 0x20; "tab", 0x09; "return", 0x0D; "backspace", 0x08; "formfeed", 0x0C]
@@ -99,8 +93,9 @@ module Pat = struct
   type 'p t =
       Var of string
     | Wildcard
+    | Tuple of 'p list
     | Record of {fields : (string * 'p) list; rest : bool (* `..` *)}
-    | Variant of string * (string * 'p) list
+    | Variant of string * 'p option (* without a payload, matching () *)
     | Roll of 'p
     | Or of 'p * 'p
     | As of 'p * string (* `p as x` *)
@@ -114,8 +109,9 @@ module Pat = struct
   let map f = function
     | Var name -> Var name
     | Wildcard -> Wildcard
+    | Tuple ps -> Tuple (List.map f ps)
     | Record {fields; rest} -> Record {fields = List.map (fun (name, p) -> name, f p) fields; rest}
-    | Variant (tag, fields) -> Variant (tag, List.map (fun (name, p) -> name, f p) fields)
+    | Variant (tag, p) -> Variant (tag, Option.map f p)
     | Roll p -> Roll (f p)
     | Or (p, q) -> Or (f p, f q)
     | As (p, name) -> As (f p, name)
@@ -124,44 +120,43 @@ module Pat = struct
 
   (* The names a pattern binds, and the variables its notations use, given
      how to see patterns' shapes *)
+  let parts = function
+    | Tuple ps -> ps
+    | Record {fields; _} -> List.map snd fields
+    | Variant (_, p) -> Option.to_list p
+    | Roll q | The (_, q) | As (q, _) -> [q]
+    | Or (q, r) -> [q; r]
+    | Var _ | Wildcard | Literal _ -> []
+
   let rec binds shape p =
     match shape p with
     | Var name -> [name]
-    | Wildcard | Literal _ -> []
-    | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> binds shape q) fields
-    | Roll q | The (_, q) | Or (q, _) -> binds shape q
     | As (q, name) -> binds shape q @ [name]
+    | Or (q, _) -> binds shape q
+    | pat -> List.concat_map (binds shape) (parts pat)
 
   let rec uses shape p =
     match shape p with
     | Literal n -> notation_uses n
-    | Var _ | Wildcard -> []
-    | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> uses shape q) fields
-    | Roll q | The (_, q) | As (q, _) -> uses shape q
-    | Or (q, r) -> uses shape q @ uses shape r
+    | pat -> List.concat_map (uses shape) (parts pat)
 end
 
 (* The shapes of expressions, whose subexpressions are ['e] and patterns
    ['p] *)
 module Expr = struct
   type ('e, 'p) t =
-      Record of {fields : (string * 'e) list; rest : 'e option}
+      Tuple of 'e list (* (a, b), or () *)
+    | Record of {fields : (string * 'e) list; rest : 'e option}
     | Field of 'e * string
 
-    | Variant of string * (string * 'e) list
+    | Variant of string * 'e option (* without a payload, carrying () *)
     | Match of 'e * ('p * 'e) list
 
-    | Function of {
-        params : (string * 'p) list;
-        deps : 'p option;
-        body : 'e
-      }
-    | Apply of {
-        f : 'e;
-        args : (string * 'e) list;
-        deps : 'e option
-      }
-    | Dep of string
+    (* `fun p q -> body`, which is `fun p -> fun q -> body` *)
+    | Function of {params : 'p list; body : 'e}
+    (* `f a b`, which is `(f a) b` *)
+    | Apply of {f : 'e; args : 'e list}
+    | Dep of string (* `@name`, a field of the program's dependencies *)
 
     | Var of string
     | Let of {
@@ -195,9 +190,6 @@ module Expr = struct
     | Alias of string * Annot.t * 'e (* `type T = annotation in e` *)
 
     | Literal of literal
-    (* `[a, b, ..rest]`, a list: a roll of #cons for each item, ending in
-       rest, or else in #nil *)
-    | List of {items : 'e list; rest : 'e option}
     | Hole (* `_` *)
 
   (* Expressions as read, at a location ['loc] of the front end's choosing,
@@ -209,13 +201,13 @@ module Expr = struct
   let map e p =
     let fields f = List.map (fun (name, x) -> name, f x) in
     function
+    | Tuple xs -> Tuple (List.map e xs)
     | Record {fields = fs; rest} -> Record {fields = fields e fs; rest = Option.map e rest}
     | Field (x, name) -> Field (e x, name)
-    | Variant (tag, fs) -> Variant (tag, fields e fs)
+    | Variant (tag, x) -> Variant (tag, Option.map e x)
     | Match (x, clauses) -> Match (e x, List.map (fun (q, x) -> p q, e x) clauses)
-    | Function {params; deps; body} ->
-      Function {params = fields p params; deps = Option.map p deps; body = e body}
-    | Apply {f; args; deps} -> Apply {f = e f; args = fields e args; deps = Option.map e deps}
+    | Function {params; body} -> Function {params = List.map p params; body = e body}
+    | Apply {f; args} -> Apply {f = e f; args = List.map e args}
     | Dep name -> Dep name
     | Var name -> Var name
     | Let {pat; defn; body} -> Let {pat = p pat; defn = e defn; body = e body}
@@ -231,7 +223,6 @@ module Expr = struct
     | Abstract (name, x) -> Abstract (name, e x)
     | Alias (name, ann, x) -> Alias (name, ann, e x)
     | Literal n -> Literal n
-    | List {items; rest} -> List {items = List.map e items; rest = Option.map e rest}
     | Hole -> Hole
 
   (* The variable a `with` binds its builder to, which binds and pures use.
@@ -239,8 +230,8 @@ module Expr = struct
   let builder_name = "with"
 
   (* The variables free in an expression, given how to see the shapes of
-     expressions and patterns, with "@" if it uses dependencies outside any
-     function, and [builder_name] if it binds or pures outside any `with`.
+     expressions and patterns, with "@" if it uses dependencies, and
+     [builder_name] if it binds or pures outside any `with`.
      [each] is given each subexpression's. *)
   let free ?(each = fun _ _ -> ()) shape pat_shape e =
     let union = List.fold_left (List.fold_left (fun acc v -> if List.mem v acc then acc else v :: acc)) [] in
@@ -254,21 +245,19 @@ module Expr = struct
         | Dep _ -> ["@"]
         | Literal n -> notation_uses n
         | Hole -> []
+        | Tuple es -> all es
         | Record {fields; rest} -> all (List.map snd fields @ Option.to_list rest)
-        | List {items; rest} -> all (items @ Option.to_list rest)
         | Field (e, _) | Roll e | The (_, e) | Abstract (_, e) | Alias (_, _, e) -> go e
         | Pure e -> union [[builder_name]; go e]
         | Notated (e, (name, _)) -> union [[name]; go e]
-        | Variant (_, fields) -> all (List.map snd fields)
+        | Variant (_, e) -> all (Option.to_list e)
         | Match (e, clauses) ->
           union (go e :: List.map (fun (p, body) -> union [uses p; without (binds p) (go body)]) clauses)
-        | Function {params; deps; body} ->
-          let ps = List.map snd params @ Option.to_list deps in
-          union (List.map uses ps @ [without ("@" :: List.concat_map binds ps) (go body)])
-        | Apply {f; args; deps} -> all (f :: List.map snd args @ Option.to_list deps)
+        | Function {params; body} ->
+          union (List.map uses params @ [without (List.concat_map binds params) (go body)])
+        | Apply {f; args} -> all (f :: args)
         | Let {pat; defn; body} -> union [uses pat; go defn; without (binds pat) (go body)]
         | With {builder; body} -> union [go builder; without [builder_name] (go body)]
-        (* body is a function's, though it keeps the enclosing dependencies *)
         | Bind {pat; defn; body} -> union [[builder_name]; uses pat; go defn; without (binds pat) (go body)]
         | Recur {name; root; input; accs; body} ->
           let ps = root :: List.map fst accs in
@@ -295,19 +284,18 @@ module Type = struct
      values of the type are shown in it. Earlier ones are preferred, when a
      type has several. *)
   and note =
-    | Decimal (* naturals, rec 'n. [#succ('n), #zero], as numerals *)
-    | Listed (* lists, rec 'l. [#cons('a, 'l), #nil], as [a, b, ...] *)
+    | Decimal (* naturals, rec 'n. [#succ 'n, #zero], as numerals *)
     (* The notation a variable known before running holds, or a field within
        it, which shows values as literals. The variable is the one whose
        type, where it's bound, is [binding]. *)
     | Read of {binding : t; fields : string list}
 
   and shape =
+    | Tuple of t list
     | Record of row
-    | Variant of row (* each tag's payload is a Record *)
+    | Variant of row (* each tag's payload, () if it has none *)
     | Function of {
-        inputs : t;
-        deps : t;
+        input : t;
         exists : abstract list; (* quantified in output, written `exists t.` *)
         output : t
       }
@@ -338,6 +326,7 @@ module Type = struct
     | Index_escapes (* a `recur`'s index, out of it *)
     | Index_passed_in (* a `recur`'s index, in an accumulator or a parameter of its result *)
     | Not_unrolled (* a `recur`'s pattern, which doesn't unroll its input *)
+    | Too_many_arguments of {given : int; takes : int} (* a function applied to more than it takes *)
     | No_builder of string (* a bind or pure, outside any `with`, by the builder's field it uses *)
     | Unknown_type of string
     | Not_positive of string (* a recursive type's variable, where it can't be *)
@@ -389,17 +378,16 @@ module Type = struct
   let generic = max_int
   let counter = ref 0
 
-  (* Notes, each once, with Decimal first and Listed last, so a notation
-     given for a list is preferred to showing it as one *)
+  (* Notes, each once, with Decimal first *)
   let union xs ys =
     let same a b =
       match a, b with
-      | Decimal, Decimal | Listed, Listed -> true
+      | Decimal, Decimal -> true
       | Read a, Read b -> a.binding == b.binding && a.fields = b.fields
       | _ -> false
     in
     let all = List.fold_left (fun acc y -> if List.exists (same y) acc then acc else acc @ [y]) [] (xs @ ys) in
-    let rank = function Decimal -> 0 | Read _ -> 1 | Listed -> 2 in
+    let rank = function Decimal -> 0 | Read _ -> 1 in
     List.stable_sort (fun a b -> Int.compare (rank a) (rank b)) all
 
   let notes ?(level = !level) set = ref (Notations {set = union [] set; level})
@@ -424,16 +412,17 @@ module Type = struct
     incr counter;
     {name; id = !counter; fun_level = !fun_level; repr}
 
+  let tuple items = make (Tuple items)
   let record ?rest fields = make (Record {fields; rest})
   let variant ?rest fields = make (Variant {fields; rest})
-  let func ?(exists = []) inputs deps output = make (Function {inputs; deps; exists; output})
+  let func ?(exists = []) input output = make (Function {input; exists; output})
   let rigid name repr = make (Rigid {abs = abstract name repr; view = repr})
   let error problem = make (Error problem)
-  let empty () = record []
+  let unit () = tuple []
 
   (* A recursive type, whose body is made given the type itself *)
   let recursive ?notations index body =
-    let r = {body = empty (); index} in
+    let r = {body = unit (); index} in
     let ty = make ?notations (Recurs r) in
     r.body <- body ty;
     ty
@@ -471,10 +460,11 @@ module Type = struct
       let ty = prune ty in
       f ty;
       match ty.shape with
+      | Tuple items -> List.iter go items
       | Record r | Variant r ->
         List.iter (fun (_, ty) -> go ty) r.fields;
         Option.iter go r.rest
-      | Function fn -> go fn.inputs; go fn.deps; go fn.output
+      | Function fn -> go fn.input; go fn.output
       | Recurs r when not (List.memq r !recs) ->
         recs := r :: !recs;
         go r.index;
@@ -499,9 +489,10 @@ module Type = struct
       | Var ({contents = Unbound {level; _}} as v), _ when level = generic ->
         if not (List.mem_assq v !found) then
           found := !found @ [v, b]
+      | Tuple t1, Tuple t2 when List.compare_lengths t1 t2 = 0 -> List.iter2 go t1 t2
       | Record r1, Record r2 | Variant r1, Variant r2 ->
         List.iter (fun (name, a) -> Option.iter (go a) (List.assoc_opt name r2.fields)) r1.fields
-      | Function f1, Function f2 -> go f1.inputs f2.inputs; go f1.deps f2.deps; go f1.output f2.output
+      | Function f1, Function f2 -> go f1.input f2.input; go f1.output f2.output
       | Recurs r1, Recurs r2 when not (List.memq r1 !recs) ->
         recs := r1 :: !recs;
         go r1.index r2.index;
@@ -568,9 +559,18 @@ module Type = struct
             Buffer.add_char buf ')'
         end
 
+      | Tuple items ->
+        Buffer.add_char buf '(';
+        List.iteri (fun i ty -> if i <> 0 then Buffer.add_string buf ", "; go ty) items;
+        Buffer.add_char buf ')'
+
       | Record r ->
         Buffer.add_char buf '{';
-        row `Record (show_fields buf ~sep:":" go) r;
+        row `Record (List.iteri (fun i (name, ty) ->
+            if i <> 0 then Buffer.add_string buf ", ";
+            Printf.bprintf buf "%s : " name;
+            go ty))
+          r;
         Buffer.add_char buf '}'
 
       | Variant r ->
@@ -580,31 +580,14 @@ module Type = struct
               Buffer.add_string buf ", ";
             Printf.bprintf buf "#%s" tag;
             match (prune payload).shape with
-            | Record {fields = []; rest = None} -> ()
-            | Record r ->
-              Buffer.add_char buf '(';
-              row `Record (show_fields buf ~sep:":" go) r;
-              Buffer.add_char buf ')'
-            | _ -> go payload))
+            | Tuple [] -> ()
+            | _ -> Buffer.add_char buf ' '; atom payload))
           r;
         Buffer.add_char buf ']'
 
       | Function fn ->
-        Buffer.add_string buf "fun(";
-        let start = Buffer.length buf in
-        begin match (prune fn.inputs).shape with
-          | Record r -> row `Record (show_fields buf ~sep:":" go) r
-          | _ -> go fn.inputs
-        end;
-        begin match (prune fn.deps).shape with
-          | Var _ | Record {fields = []; rest = None} -> ()
-          | _ ->
-            if Buffer.length buf > start then
-              Buffer.add_string buf ", ";
-            Buffer.add_string buf "using ";
-            go fn.deps
-        end;
-        Buffer.add_string buf ") -> ";
+        atom fn.input;
+        Buffer.add_string buf " -> ";
         if fn.exists <> [] then
           Printf.bprintf buf "exists %s. "
             (String.concat ", " (List.map (fun abs -> abs.name) fn.exists));
@@ -624,6 +607,19 @@ module Type = struct
           end;
           Printf.bprintf buf "%s. " name;
           go r.body
+
+    (* A type where it's a part of what's around it, like a parameter or a
+       payload, in parentheses if it would go on past its end *)
+    and atom ty =
+      let open_ended =
+        match (prune ty).shape with
+        | Function _ -> true
+        | Recurs r -> not (List.mem_assq r !recs)
+        | _ -> false
+      in
+      if open_ended then Buffer.add_char buf '(';
+      go ty;
+      if open_ended then Buffer.add_char buf ')'
 
     and row kind show_items r =
       let fields, rest = flatten kind r in
@@ -673,6 +669,8 @@ module Type = struct
     | Index_escapes -> "recursion index escapes"
     | Index_passed_in -> "recursion index can't be passed back in, through an accumulator or a parameter of the result"
     | Not_unrolled -> "a `recur`'s pattern must unroll its input, as in `&p`"
+    | Too_many_arguments {given; takes} ->
+      Printf.sprintf "applied to %d argument%s, but it takes %d" given (if given = 1 then "" else "s") takes
     | No_builder field ->
       (if String.equal field "bind" then "`let p <- e`" else "`pure`") ^ " must be within a `with`, which gives its builder"
     | Unknown_type name -> "unknown type " ^ name
@@ -700,7 +698,8 @@ module Type = struct
       match ty.shape with
       | Record r -> like (Record (row r))
       | Variant r -> like (Variant (row r))
-      | Function fn -> like (Function {fn with inputs = go fn.inputs; deps = go fn.deps; output = go fn.output})
+      | Tuple items -> like (Tuple (List.map go items))
+      | Function fn -> like (Function {fn with input = go fn.input; output = go fn.output})
       | Recurs r ->
         begin match List.assq_opt r !recs with
           | Some copy -> copy
@@ -794,9 +793,10 @@ module Type = struct
       match (prune ty).shape with
       | Rigid r when r.abs == abs -> not positive
       | Rigid r -> mentions [abs] r.view
+      | Tuple items -> List.exists (go positive) items
       | Record r | Variant r ->
         List.exists (fun (_, ty) -> go positive ty) r.fields || Option.fold ~none:false ~some:(go positive) r.rest
-      | Function fn -> go (not positive) fn.inputs || go (not positive) fn.deps || go positive fn.output
+      | Function fn -> go (not positive) fn.input || go positive fn.output
       | Recurs r when not (List.exists (fun (r', p) -> r' == r && p = positive) !seen) ->
         seen := (r, positive) :: !seen;
         go positive r.index || go positive r.body
@@ -840,12 +840,12 @@ module Type = struct
       match (prune ty).shape with
       | Var v when v == var ->
         if not (guarded && positive) then raise (Fail "infinite type")
+      | Tuple items -> List.iter (go guarded positive) items
       | Record r | Variant r ->
         List.iter (fun (_, ty) -> go guarded positive ty) r.fields;
         Option.iter (go guarded positive) r.rest
       | Function fn ->
-        go guarded false fn.inputs;
-        go guarded false fn.deps;
+        go guarded false fn.input;
         go guarded positive fn.output
       | Recurs r when not (List.exists (fun (r', p) -> r' == r && p = positive) !seen) ->
         seen := (r, positive) :: !seen;
@@ -906,13 +906,13 @@ module Type = struct
       | shapes ->
         merge a.notes b.notes;
         match shapes with
+        | Tuple t1, Tuple t2 when List.compare_lengths t1 t2 = 0 -> List.iter2 go t1 t2
         | Record r1, Record r2 -> rows `Record r1 r2
         | Variant r1, Variant r2 -> rows `Variant r1 r2
         | Function f1, Function f2 ->
           if List.compare_lengths f1.exists f2.exists <> 0 then
             raise (Fail "functions with different numbers of existential types");
-          go f1.inputs f2.inputs;
-          go f1.deps f2.deps;
+          go f1.input f2.input;
           (* Existentials match up to renaming *)
           let outer = !renamed and outer_binders = !binders in
           if not (List.for_all (fun abs -> List.memq abs f2.exists) f1.exists) then
@@ -1046,20 +1046,16 @@ module Type = struct
   let rec bound (p : _ pat) =
     match p.pat with
     | Var name -> [name, p.ty]
-    | Wildcard | Literal _ -> []
-    | Record {fields; _} | Variant (_, fields) -> List.concat_map (fun (_, q) -> bound q) fields
-    | Roll q | The (_, q) | Or (q, _) -> bound q
     | As (q, name) -> bound q @ [name, p.ty]
+    | Or (q, _) -> bound q
+    | pat -> List.concat_map bound (Pat.parts pat)
 
   (* Whether patterns have literals, which are only known once they're read *)
   let unread (pats : _ pat list) =
     let rec has (p : _ pat) =
       match p.pat with
       | Literal _ -> true
-      | Var _ | Wildcard -> false
-      | Record {fields; _} | Variant (_, fields) -> List.exists (fun (_, q) -> has q) fields
-      | Roll q | The (_, q) | As (q, _) -> has q
-      | Or (q, r) -> has q || has r
+      | pat -> List.exists has (Pat.parts pat)
     in
     List.exists has pats
 
@@ -1077,7 +1073,7 @@ module Type = struct
      is done, so no more rows can be closed. *)
   let exhaustive ?read (pats : _ pat list) =
     (* A wildcard in place of a pattern *)
-    let wild (p : _ pat) = {p with pat = Wildcard; ty = empty ()} in
+    let wild (p : _ pat) = {p with pat = Wildcard; ty = unit ()} in
     let rec row_type ty =
       match (prune ty).shape with
       | Rigid r -> row_type r.view (* under `the t`, matching t's underlying type *)
@@ -1090,10 +1086,10 @@ module Type = struct
         [] fieldss
     in
     let show_fields names ws =
-      String.concat ", " (List.mapi (fun i (name, w) ->
-          if String.equal name (label i) then w else "." ^ name ^ " = " ^ w)
-          (List.combine names ws))
+      String.concat ", " (List.map (fun (name, w) -> name ^ " = " ^ w) (List.combine names ws))
     in
+    (* A value as a payload, in parentheses if it's more than one part *)
+    let atom w = if String.contains w ' ' && w.[0] <> '(' && w.[0] <> '{' || w.[0] = '&' then "(" ^ w ^ ")" else w in
     (* Finds a value, as text, that no row matches, treating the open variant
        rows [closed] picks as closed, and collecting the open rows into [found] *)
     let found = ref [] in
@@ -1138,6 +1134,11 @@ module Type = struct
           specialize 1 (function {pat = Roll p; _} -> Some [p] | _ -> None)
             (fun ws -> "&" ^ List.hd ws)
 
+        | Some {pat = Tuple ps; _} ->
+          specialize (List.length ps)
+            (function {pat = Tuple ps; _} -> Some ps | _ -> None)
+            (fun ws -> "(" ^ String.concat ", " ws ^ ")")
+
         | Some {pat = Record _; _} ->
           let names = names (List.filter_map (function
               | {pat = Record {fields; _}; _} -> Some fields
@@ -1158,22 +1159,16 @@ module Type = struct
               heads
           in
           let case (tag, payload) =
-            let fieldss = List.filter_map (function
-                | {pat = Variant (tag', fields); _} when tag' = tag -> Some fields
-                | _ -> None)
-                heads
-            in
-            let names = names fieldss in
-            specialize (List.length names)
+            specialize 1
               (function
-                | {pat = Variant (tag', fields); _} as p when tag' = tag -> Some (fields_of p names fields)
+                | {pat = Variant (tag', q); _} as p when tag' = tag -> Some [Option.value q ~default:(wild p)]
                 | _ -> None)
               (fun ws ->
                  let tag = "#" ^ tag in
                  match ws, (prune payload).shape with
-                 | [], Record {fields = []; rest = None} -> tag
-                 | [], _ -> tag ^ "(..)"
-                 | ws, _ -> tag ^ "(" ^ show_fields names ws ^ ")")
+                 | _, Tuple [] -> tag
+                 | w :: _, _ -> tag ^ " " ^ atom w
+                 | [], _ -> tag)
           in
           let complete = not open_ && List.for_all (fun (tag, _) -> List.mem tag seen) tags in
           let default () = go closed (n - 1) (List.filter_map (function
@@ -1204,7 +1199,7 @@ module Type = struct
   type 'loc scope = {
     vars : (string * t) list;
     types : (string * t) list; (* names bound by `abstract` and `type` *)
-    deps : t; (* dependencies of the innermost function *)
+    deps : t; (* the program's dependencies *)
     consts : string list; (* the variables known before running *)
     report : 'loc -> error -> unit;
     (* Given each hole and wildcard's location, the variables in scope there,
@@ -1266,58 +1261,52 @@ module Type = struct
       ty
 
   let tagged tag payload =
-    variant [tag, record payload] ~rest:(fresh ())
+    variant [tag, payload] ~rest:(fresh ())
 
   (* The naturals, in decimal notation *)
   let natural () =
-    recursive ~notations:[Decimal] (empty ()) (fun nat -> variant ["succ", record [label 0, nat]; "zero", empty ()])
+    recursive ~notations:[Decimal] (unit ()) (fun nat -> variant ["succ", nat; "zero", unit ()])
 
   (* Bytes, as their bits, most significant first *)
   let byte () =
-    let bit () = variant ["0", empty (); "1", empty ()] in
-    record (List.init 8 (fun i -> label i, bit ()))
+    let bit () = variant ["0", unit (); "1", unit ()] in
+    tuple (List.init 8 (fun _ -> bit ()))
 
   (* Lists of [item] *)
-  let list ?notations item =
-    recursive ?notations (empty ()) (fun l -> variant ["cons", record [label 0, item; label 1, l]; "nil", empty ()])
+  let list item =
+    recursive (unit ()) (fun l -> variant ["cons", tuple [item; l]; "nil", unit ()])
 
   (* A literal as a notation is given it, and gives it back: a numeral's
      sign and magnitude, a character's code point, or a string's bytes *)
-  let numeral () =
-    let magnitude () = record [label 0, natural ()] in
-    ["plus", magnitude (); "minus", magnitude ()]
-  let character () = ["char", record [label 0, natural ()]]
-  let string () = ["string", record [label 0, list (byte ())]]
+  let numeral () = ["plus", natural (); "minus", natural ()]
+  let character () = ["char", natural ()]
+  let string () = ["string", list (byte ())]
   let given = function Number _ -> numeral () | Char _ -> character () | String _ -> string ()
 
   (* A document, which a notation can show a value as but not read: a list
      of blocks, of inline text. Text is bytes. *)
   let document () =
-    let text () = record [label 0, list (byte ())] in
-    let inline = recursive (empty ()) (fun i ->
-        variant ["text", text (); "emph", record [label 0, list i]; "strong", record [label 0, list i];
-                 "code", text (); "link", record [label 0, list (byte ()); label 1, list i]])
+    let text () = list (byte ()) in
+    let inline = recursive (unit ()) (fun i ->
+        variant ["text", text (); "emph", list i; "strong", list i;
+                 "code", text (); "link", tuple [list (byte ()); list i]])
     in
-    let block = recursive (empty ()) (fun b ->
-        variant ["para", record [label 0, list inline];
-                 "heading", record [label 0, natural (); label 1, list inline];
-                 "items", record [label 0, list b]; "code", text ()])
+    let block = recursive (unit ()) (fun b ->
+        variant ["para", list inline; "heading", tuple [natural (); list inline];
+                 "items", list b; "code", text ()])
     in
-    ["doc", record [label 0, list block]]
+    ["doc", list block]
 
   (* How a notation shows values of type [ty], as any literal, or as a
      document *)
   let shows ty =
-    func (record [label 0, ty]) (empty ()) (variant (numeral () @ character () @ string () @ document ()))
+    func ty (variant (numeral () @ character () @ string () @ document ()))
 
   (* A notation for values of type [ty]: how it reads literals like
      [written], as [ty] or something else that says why not, and how it
      shows values, as any literal. It may read other literals too. *)
   let notation written ty =
-    let read =
-      func (record [label 0, variant (given written) ~rest:(fresh ())]) (empty ())
-        (variant ["ok", record [label 0, ty]] ~rest:(fresh ()))
-    in
+    let read = func (variant (given written) ~rest:(fresh ())) (variant ["ok", ty] ~rest:(fresh ())) in
     record ["read", read; "show", shows ty] ~rest:(fresh ())
 
   (* A type with the note of the notation [binding] holds, or a field within
@@ -1335,7 +1324,7 @@ module Type = struct
   (* The type of literals like [written] in a notation, and the problem with
      it, if any *)
   let notated written binding fields =
-    let reads given = record ["read", func (record [label 0, given]) (empty ()) (fresh ())] ~rest:(fresh ()) in
+    let reads given = record ["read", func given (fresh ())] ~rest:(fresh ()) in
     noted binding fields (fun ty held ->
         if fits (reads (fresh ())) held && not (fits (reads (variant (given written) ~rest:(fresh ()))) held)
         then Some (Not_read written)
@@ -1362,8 +1351,8 @@ module Type = struct
      check it. *)
   let notations_for known written ty =
     let wanted =
-      record ["read", func (record [label 0, variant (given written) ~rest:(fresh ())]) (empty ())
-                        (variant ["ok", record [label 0, ty]] ~rest:(fresh ()))] ~rest:(fresh ())
+      record ["read", func (variant (given written) ~rest:(fresh ())) (variant ["ok", ty] ~rest:(fresh ()))]
+        ~rest:(fresh ())
     in
     let rec within depth name fields ty =
       match row_of `Record ty with
@@ -1401,6 +1390,7 @@ module Type = struct
         match notations_for n.known n.literal.written n.ty with
         | [name, fields] ->
           n.literal.notation <- Some (name, fields);
+          n.literal.inferred <- true;
           let ty, problem = notated n.literal.written (List.assoc name n.known) fields in
           Option.iter (report n.at) (first problem (fun () -> expect n.ty ty));
           Some (List.rev_append before after)
@@ -1449,13 +1439,12 @@ module Type = struct
           | Some ty -> instantiate ty
           | None -> problem (Unknown_type name)
         end
+      | Tuple items -> tuple (List.map (go binders) items)
       | Record r -> make (Record (row binders r))
       | Variant r -> make (Variant (row binders r))
-      | Function {inputs; deps; output} ->
+      | Function (input, output) ->
         let params = List.map (fun (name, _) -> name, None) binders in
-        let inputs = row params inputs in
-        let deps = Option.fold deps ~none:(empty ()) ~some:(go params) in
-        func (make (Record inputs)) deps (go binders output)
+        func (go params input) (go binders output)
       | Rec (name, body) -> recursive (fresh ()) (fun ty -> go ((name, Some ty) :: binders) body)
     and row binders ({fields; rest} : Annot.row) =
       let fields = List.map (fun (name, ty) -> name, go binders ty) fields in
@@ -1516,6 +1505,12 @@ module Type = struct
 
     | Wildcard -> hole scope p.loc expected; node Wildcard expected None
 
+    | Tuple items ->
+      let slots = List.map (fun _ -> fresh ()) items in
+      let ty = tuple slots in
+      let items, problem = against expected ty (fun () -> List.map2 (pattern scope binds) slots items) in
+      node (Tuple items) ty problem
+
     (* With `..`, it matches records with more fields *)
     | Record {fields; rest} ->
       let slots = slots fields in
@@ -1523,11 +1518,11 @@ module Type = struct
       let fields, problem = against expected ty (fun () -> each (pattern scope binds) fields slots) in
       node (Record {fields; rest}) ty problem
 
-    | Variant (tag, fields) ->
-      let slots = slots fields in
-      let ty = tagged tag slots in
-      let fields, problem = against expected ty (fun () -> each (pattern scope binds) fields slots) in
-      node (Variant (tag, fields)) ty problem
+    | Variant (tag, q) ->
+      let payload = if q = None then unit () else fresh () in
+      let ty = tagged tag payload in
+      let q, problem = against expected ty (fun () -> Option.map (pattern scope binds payload) q) in
+      node (Variant (tag, q)) ty problem
 
     | Roll q ->
       begin match layer with
@@ -1587,16 +1582,6 @@ module Type = struct
       let ty, problem = literal scope e.loc n in
       node (Literal n) ty (found expected ty problem)
 
-    (* A list literal's type takes note of it, so lists of the type are shown
-       as lists *)
-    | List {items; rest} ->
-      let item = fresh () in
-      let ty = list ~notations:[Listed] item in
-      let mismatch = expect expected ty in
-      let items = List.map (check scope item) items in
-      let rest = Option.map (check scope ty) rest in
-      node (List {items; rest}) ty mismatch
-
     | Dep name ->
       let ty = fresh () in
       let record = record [name, ty] ~rest:(fresh ()) in
@@ -1608,19 +1593,31 @@ module Type = struct
       let record = record [name, ty] ~rest:(fresh ()) in
       node (Field (left, name)) ty (found expected ty (expect record left.ty))
 
-    (* The arguments are checked against the function's parameters *)
-    | Apply {f; args; deps} ->
+    (* Each argument is checked against the parameter of the function the
+       ones before it give *)
+    | Apply {f; args} ->
       let f = check scope (fresh ()) f in
-      let slots = slots args in
-      let deps_ty = if deps = None then empty () else fresh () in
-      let output = fresh () in
-      let shape = func (record slots) deps_ty output in
-      let (args, deps), problem =
-        against shape (open_exists f.ty) (fun () ->
-            let args = each (check scope) args slots in
-            args, Option.map (check scope deps_ty) deps)
+      let rec apply i fn problem = function
+        | [] -> [], fn, problem
+        | arg :: rest ->
+          let fn = open_exists fn in
+          let input = fresh () and output = fresh () in
+          let too_many =
+            match (prune fn).shape with
+            | Var _ | Function _ | Error _ -> None
+            | _ when i > 0 -> Some (Too_many_arguments {given = List.length args; takes = i})
+            | _ -> None
+          in
+          let arg, mismatch =
+            match too_many with
+            | Some _ -> check scope input arg, too_many
+            | None -> against (func input output) fn (fun () -> check scope input arg)
+          in
+          let args, output, problem = apply (i + 1) output (first problem (fun () -> mismatch)) rest in
+          arg :: args, output, problem
       in
-      node (Apply {f; args; deps}) output (found expected output problem)
+      let args, output, problem = apply 0 f.ty None args in
+      node (Apply {f; args}) output (found expected output problem)
 
     (* Each clause's pattern is checked before its body, so its variables'
        types are known there.
@@ -1645,7 +1642,7 @@ module Type = struct
           let problem =
             if exists = [] then expect expected output
             else
-              let thunk = func (record []) (empty ()) output ~exists in
+              let thunk = func (unit ()) output ~exists in
               match !joined with
               | None -> joined := Some (thunk, i); None
               | Some (first, _) -> expect first thunk
@@ -1665,6 +1662,12 @@ module Type = struct
       in
       node (Match (left, clauses)) expected (exhaustive (List.map fst clauses))
 
+    | Tuple items ->
+      let slots = List.map (fun _ -> fresh ()) items in
+      let ty = tuple slots in
+      let items, problem = against expected ty (fun () -> List.map2 (check scope) slots items) in
+      node (Tuple items) ty problem
+
     | Record {fields; rest} ->
       let slots = slots fields in
       let tail = Option.map (fun _ -> fresh ()) rest in
@@ -1676,15 +1679,15 @@ module Type = struct
       in
       node (Record {fields; rest}) ty problem
 
-    | Variant (tag, fields) ->
-      let slots = slots fields in
-      let ty = tagged tag slots in
-      let fields, problem = against expected ty (fun () -> each (check scope) fields slots) in
-      node (Variant (tag, fields)) ty problem
+    | Variant (tag, x) ->
+      let payload = if x = None then unit () else fresh () in
+      let ty = tagged tag payload in
+      let x, problem = against expected ty (fun () -> Option.map (check scope payload) x) in
+      node (Variant (tag, x)) ty problem
 
     | Roll x ->
       let body = fresh () in
-      let ty = recursive (empty ()) (fun _ -> body) in
+      let ty = recursive (unit ()) (fun _ -> body) in
       let x, problem = against expected ty (fun () -> check scope body x) in
       node (Roll x) ty problem
 
@@ -1733,9 +1736,9 @@ module Type = struct
       let x = check scope ty x in
       node (Notated (x, (name, fields))) ty (found expected ty problem)
 
-    | Function {params; deps; body} ->
-      let (params, deps, body), ty, problem = lambda scope expected e.loc params deps body in
-      node (Function {params; deps; body}) ty problem
+    | Function {params; body} ->
+      let (params, body), ty, problem = lambda scope expected params body in
+      node (Function {params; body}) ty problem
 
     (* body is checked with the builder bound like a let's, so each bind and
        pure instantiates its type *)
@@ -1748,19 +1751,15 @@ module Type = struct
       let body = check (within scope ~const:false [Expr.builder_name, ty]) expected body in
       node (With {builder; body}) expected None
 
-    (* `let p <- e in body` is checked as builder.bind(e, fun(p) -> body),
-       except that body keeps the enclosing function's dependencies *)
+    (* `let p <- e in body` is checked as builder.bind e (fun p -> body) *)
     | Bind {pat; defn; body} ->
       let bind, problem = builder scope "bind" in
       let defn_ty = fresh () and rest = fresh () and output = fresh () in
-      let shape = func (record [label 0, defn_ty; label 1, rest]) (empty ()) output in
+      let shape = func defn_ty (func rest output) in
       let ((defn, pat, body), continuation), mismatch =
         against shape bind (fun () ->
             let defn = check scope defn_ty defn in
-            let exhaustive_of params _ = exhaustive [List.assoc (label 0) params] in
-            let (params, _, body), ty, problem =
-              lambda ~keeps_deps:true ~exhaustive_of scope rest e.loc [label 0, pat] None body
-            in
+            let (params, body), ty, problem = lambda scope rest [pat] body in
             (* The builder may run it more than once, each time with its
                own abstract types *)
             let problem =
@@ -1768,16 +1767,16 @@ module Type = struct
               | Function {exists = abs :: _; _} -> Some (Escapes_bind abs.name)
               | _ -> problem
             in
-            (defn, List.assoc (label 0) params, body), problem)
+            (defn, List.hd params, body), problem)
       in
       let problem = first problem (fun () -> first mismatch (fun () -> continuation)) in
       node (Bind {pat; defn; body}) output (found expected output problem)
 
-    (* `pure e` is checked as builder.pure(e) *)
+    (* `pure e` is checked as builder.pure e *)
     | Pure x ->
       let pure, problem = builder scope "pure" in
       let arg = fresh () and output = fresh () in
-      let shape = func (record [label 0, arg]) (empty ()) output in
+      let shape = func arg output in
       let x, mismatch = against shape pure (fun () -> check scope arg x) in
       node (Pure x) output (found expected output (first problem (fun () -> mismatch)))
 
@@ -1791,7 +1790,7 @@ module Type = struct
        outside its `&`, is e itself, at e's own type.
 
        The accumulators are parameters of the result, as if body were
-       `fun(acc, ...) -> body`, so the index can't be passed back in,
+       `fun acc ... -> body`, so the index can't be passed back in,
        through them or any other parameter of the result: the next
        iteration, or whoever applies the result, would take what it's given
        as its own subterms. That's checked by the index's polarity in the
@@ -1832,14 +1831,15 @@ module Type = struct
           accs
       in
       let acc_tys = List.map fst accs and accs = List.map snd accs in
-      let index = abstract "recur" (empty ()) in
-      let layer = recursive (make (Rigid {abs = index; view = empty ()})) (fun _ -> root_ty) in
+      let index = abstract "recur" (unit ()) in
+      let layer = recursive (make (Rigid {abs = index; view = unit ()})) (fun _ -> root_ty) in
       let output = fresh () in
-      let continue_ty = func (record (List.mapi (fun i ty -> label i, ty) (layer :: acc_tys))) (empty ()) output in
+      let curried inputs = List.fold_right func inputs output in
+      let continue_ty = curried (layer :: acc_tys) in
       let counter = !counter in (* abstract types made after this are made within *)
       let body = check (within scope ~const:false (!binds @ [name, continue_ty])) output body in
       decr fun_level;
-      let result = func (record (List.mapi (fun i ty -> label i, ty) acc_tys)) (empty ()) output in
+      let result = curried acc_tys in
       let problem =
         if index.fun_level < level then Some Index_escapes
         else if negative index result then Some Index_passed_in
@@ -1864,49 +1864,42 @@ module Type = struct
       open_exists field, problem
 
   (* A function's parameters and body, and its type, and the problem with
-     it, if any: that it isn't the type expected, among others.
+     it, if any: that it isn't the type expected, among others. Each
+     parameter after the first is a function's within it.
 
-     The parameters and body are checked against a refreshed copy of the
+     The parameter and body are checked against a refreshed copy of the
      function type expected, unless it has existential types, which the
      body determines. They're copies so that the function's own abstract
      types aren't unified with variables from outside it, which would make
-     them the outside's (see [occurs]) rather than existential. The body
-     sees the function's dependencies, unless it [keeps_deps] of the
-     enclosing function. [exhaustive_of] checks the parameters, given their
-     record type, as a pattern for the whole record by default. *)
-  and lambda ?(keeps_deps = false) ?exhaustive_of scope expected loc params deps body =
+     them the outside's (see [occurs]) rather than existential. *)
+  and lambda ?(bound = []) scope expected params body =
+    let param, params = match params with p :: ps -> p, ps | [] -> invalid_arg "lambda" in
     incr fun_level;
-    let inputs, deps_ty, output =
+    let input, output =
       match (prune expected).shape with
       | Function fn when fn.exists = [] ->
         let copy = refresh () in
-        copy fn.inputs, copy fn.deps, copy fn.output
-      | _ -> fresh (), fresh (), fresh ()
+        copy fn.input, copy fn.output
+      | _ -> fresh (), fresh ()
     in
-    let binds = ref [] in
-    let slots = slots params in
-    let fields = record slots in
-    let params, _ = against inputs fields (fun () -> each (pattern scope binds) params slots) in
-    let problem =
-      match exhaustive_of with
-      | Some exhaustive_of -> exhaustive_of params fields
-      | None -> exhaustive [{pat = Record {fields = params; rest = false}; ty = fields; loc}]
+    (* What the parameters before it bind, it can't *)
+    let binds = ref bound in
+    let param = pattern scope binds input param in
+    let problem = exhaustive [param] in
+    let inner = within scope ~const:false (List.take (List.length !binds - List.length bound) !binds) in
+    let (params, body), within_problem =
+      match params with
+      | [] -> ([], check inner output body), None
+      | _ ->
+        let (params, body), _, problem = lambda ~bound:!binds inner output params body in
+        (params, body), problem
     in
-    let deps = Option.map (fun p ->
-        let p = pattern scope binds deps_ty p in
-        pmark scope p (exhaustive [p]))
-        deps
-    in
-    let inner = within scope ~const:false !binds in
-    let body = check (if keeps_deps then inner else {inner with deps = deps_ty}) output body in
     decr fun_level;
     let exists = existentials output in
-    let escapes =
-      if mentions exists fields || mentions exists deps_ty then Some Escapes_parameter
-      else None
-    in
-    let ty = func fields deps_ty output ~exists in
-    (params, deps, body), ty, found expected ty (first problem (fun () -> escapes))
+    let escapes = if mentions exists input then Some Escapes_parameter else None in
+    let ty = func input output ~exists in
+    let problem = first problem (fun () -> first within_problem (fun () -> escapes)) in
+    (param :: params, body), ty, found expected ty problem
 
   (* The problems with patterns that have literals, once
      [read] gives the patterns they're read as, where checking would have
@@ -1922,10 +1915,7 @@ module Type = struct
       begin match e.expr with
         | Match (_, clauses) -> check e.ty e.loc (List.map fst clauses)
         | Let {pat; _} -> check pat.ty pat.loc [pat]
-        | Function {params; deps; _} ->
-          let ty = record (List.map (fun (name, (p : _ pat)) -> name, p.ty) params) in
-          check e.ty e.loc [{pat = Record {fields = params; rest = false}; ty; loc = e.loc}];
-          Option.iter (fun (p : _ pat) -> check p.ty p.loc [p]) deps
+        | Function {params; _} -> List.iter (fun (p : _ pat) -> check e.ty e.loc [p]) params
         | Recur {root; accs; _} -> List.iter (fun (p : _ pat) -> check p.ty p.loc [p]) (root :: List.map fst accs)
         | Bind {pat; _} -> check e.ty e.loc [pat]
         | _ -> ()
@@ -1940,7 +1930,7 @@ module Type = struct
     level := 0;
     fun_level := 0;
     let inferred = ref [] in
-    let scope = {vars; types = []; deps = empty (); consts = List.map fst vars; report; holes; inferred} in
+    let scope = {vars; types = []; deps = record []; consts = List.map fst vars; report; holes; inferred} in
     let e = check scope (fresh ()) e in
     infer report (List.rev !inferred);
     decr level;
@@ -2026,7 +2016,7 @@ module Parsing = struct
     | Tag sym -> "#" ^ sym
     | TypeVar sym -> "'" ^ sym
     | Dep sym -> "@" ^ sym
-    | Literal written -> write_literal {written; notation = None}
+    | Literal written -> write_literal {written; notation = None; inferred = false}
     | Comment -> "a comment"
     | EOF -> "end of input"
 
@@ -2277,89 +2267,85 @@ module Parsing = struct
       match tokenize pos with
       | Using, next ->
         let notation, pos = notation next in
-        {written; notation = Some notation}, pos
-      | _ -> {written; notation = None}, pos
+        {written; notation = Some notation; inferred = false}, pos
+      | _ -> {written; notation = None; inferred = false}, pos
     in
 
-    (* Comma separated, up to [closer]: positional items, `.name <sep> item`,
-       `.name(params) <sep> body` given [func], `..rest`, and `using item` *)
-    let sequence ?func ?rest ?using ~sep item closer pos =
-      let rec aux i fields tail deps pos =
-        let i, fields, tail, deps, pos =
-          match tokenize pos, rest, using with
-          | (Field name, next), _, _ ->
-            if List.mem_assoc name fields then
-              fail pos "duplicate field";
-            let x, pos =
-              match tokenize next, func with
-              | (LeftParen, _), Some func -> func next
-              | _ -> item (expect sep next)
-            in
-            i, (name, x) :: fields, tail, deps, pos
-          | (DotDot, next), Some rest, _ ->
+    (* Comma separated, up to [closer], each read by [item], and `..rest`
+       given [rest] *)
+    let items ?rest item closer pos =
+      let rec aux acc tail pos =
+        let acc, tail, pos =
+          match tokenize pos, rest with
+          | (DotDot, next), Some rest ->
             let x, pos = rest next in
-            i, fields, Some x, deps, pos
-          | (Using, next), _, Some using ->
-            let x, pos = using next in
-            i, fields, tail, Some x, pos
+            acc, Some x, pos
           | _ ->
             let x, pos = item pos in
-            i+1, (label i, x) :: fields, tail, deps, pos
+            x :: acc, tail, pos
         in
         match tokenize pos with
-        | Comma, next -> aux i fields tail deps next
-        | token, next when token = closer -> List.rev fields, tail, deps, next
+        | Comma, next -> aux acc tail next
+        | token, next when token = closer -> List.rev acc, tail, next
         | _ -> unexpected ~expected:(string_of_token closer) pos
       in
       match tokenize pos with
-      | token, next when token = closer -> [], None, None, next
-      | _ -> aux 0 [] None None pos
+      | token, next when token = closer -> [], None, next
+      | _ -> aux [] None pos
     in
 
-    let payload item pos =
+    (* A record's fields, `name <sep> item`, `name params <sep> body` given
+       [func], or `name` alone given [pun], for what's named after it, up to
+       [closer] *)
+    let fields ?func ?pun ?rest ~sep item closer pos =
+      let field pos =
+        let start = skip input pos in
+        (* A keyword can name a field, like a builder's `pure`, but not a
+           variable to pun *)
+        let named name next ~keyword =
+          (* or the end, so a name typed so far is read as a pun *)
+          let ends = match tokenize next with (Comma | EOF), _ -> true | token, _ -> token = closer in
+          let x, pos =
+            match func, pun with
+            | Some (starts, func), _ when starts next -> func next
+            | _, Some pun when ends && not keyword -> pun name start next
+            | _ -> item (expect sep next)
+          in
+          (name, x), pos
+        in
+        match tokenize pos with
+        | Ident name, next -> named name next ~keyword:false
+        | (Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or | As as token), next ->
+          named (string_of_token token) next ~keyword:true
+        | Comment, _ -> unexpected pos
+        | _ -> fail pos "a record's fields are named, like {x = a}, and a tuple's items are in parentheses"
+      in
+      let fields, tail, next = items ?rest field closer pos in
+      List.iteri (fun i (name, _) ->
+          if List.mem_assoc name (List.take i fields) then fail pos ("field ." ^ name ^ " is given twice"))
+        fields;
+      fields, tail, next
+    in
+
+    (* What's in parentheses, from after the opening one: (), (x), which is
+       x, or (x, y, ...), a tuple of them *)
+    let parenthesized item tuple pos start =
       match tokenize pos with
-      | LeftParen, next ->
-        let fields, _, _, pos = sequence ~sep:Equal item RightParen next in
-        fields, pos
-      | _ -> [], pos
+      | RightParen, next -> tuple [] start next
+      | _ ->
+        let x, pos = item pos in
+        match tokenize pos with
+        | RightParen, next -> x, next
+        | Comma, next ->
+          let xs, _, next = items item RightParen next in
+          tuple (x :: xs) start next
+        | _ -> unexpected ~expected:")" pos
     in
 
+    (* Types: `rec 'a. T` and functions, `A -> B`, which go on as far as
+       they can, and the rest, which are atomic *)
     let rec type_expr pos =
       match tokenize pos with
-      | TypeVar name, next -> Annot.Var name, next
-      | Ident name, next -> Annot.Name name, next
-
-      | LeftParen, next ->
-        let inner, pos = type_expr next in
-        inner, expect RightParen pos
-
-      | LeftCurly, next ->
-        let fields, rest, _, pos = sequence ~rest:type_expr ~sep:Colon type_expr RightCurly next in
-        Annot.Record {fields; rest}, pos
-
-      | LeftSquare, next ->
-        let tag pos =
-          match tokenize pos with
-          | Tag name, next ->
-            let fields, rest, _, pos =
-              match tokenize next with
-              | LeftParen, next -> sequence ~rest:type_expr ~sep:Colon type_expr RightParen next
-              | _ -> [], None, None, next
-            in
-            (name, Annot.Record {fields; rest}), pos
-          | _ -> unexpected pos
-        in
-        let tags, rest, _, pos = sequence ~rest:type_expr ~sep:Colon tag RightSquare next in
-        Annot.Variant {fields = List.map snd tags; rest}, pos
-
-      | Fun, next ->
-        let fields, rest, deps, pos =
-          sequence ~rest:type_expr ~using:type_expr ~sep:Colon type_expr RightParen
-            (expect LeftParen next)
-        in
-        let output, pos = type_expr (expect Arrow pos) in
-        Annot.Function {inputs = {fields; rest}; deps; output}, pos
-
       | Rec, next ->
         begin match tokenize next with
           | TypeVar name, next ->
@@ -2367,6 +2353,41 @@ module Parsing = struct
             Annot.Rec (name, body), pos
           | _ -> unexpected next
         end
+      | _ ->
+        let input, pos = atomic_type pos in
+        match tokenize pos with
+        | Arrow, next ->
+          let output, pos = type_expr next in
+          Annot.Function (input, output), pos
+        | _ -> input, pos
+
+    and starts_type pos =
+      match tokenize pos with
+      | (TypeVar _ | Ident _ | LeftParen | LeftCurly | LeftSquare), _ -> true
+      | _ -> false
+
+    and atomic_type pos =
+      match tokenize pos with
+      | TypeVar name, next -> Annot.Var name, next
+      | Ident name, next -> Annot.Name name, next
+
+      | LeftParen, next -> parenthesized type_expr (fun items _ next -> Annot.Tuple items, next) next pos
+
+      | LeftCurly, next ->
+        let fields, rest, pos = fields ~rest:type_expr ~sep:Colon type_expr RightCurly next in
+        Annot.Record {fields; rest}, pos
+
+      | LeftSquare, next ->
+        let tag pos =
+          match tokenize pos with
+          | Tag name, next when starts_type next ->
+            let payload, pos = atomic_type next in
+            (name, payload), pos
+          | Tag name, next -> (name, Annot.Tuple []), next
+          | _ -> unexpected pos
+        in
+        let tags, rest, pos = items ~rest:type_expr tag RightSquare next in
+        Annot.Variant {fields = tags; rest}, pos
 
       | _ -> unexpected pos
     in
@@ -2375,6 +2396,13 @@ module Parsing = struct
        to be filled in, as it's read whole. *)
     let annotation pos =
       try type_expr pos with Syntax_error e -> raise (Syntax_error {e with expected = None})
+    in
+
+    (* Whether an atomic pattern starts at [pos] *)
+    let starts_pattern pos =
+      match tokenize pos with
+      | (Ident _ | Underscore | Literal _ | LeftParen | LeftCurly | Tag _), _ -> true
+      | _ -> false
     in
 
     (* `as` binds looser than `or`, so `p or q as x` names either *)
@@ -2396,12 +2424,31 @@ module Parsing = struct
 
     and or_pattern pos =
       let start = skip input pos in
-      let p, pos = atomic_pattern pos in
+      let p, pos = tagged_pattern pos in
       match tokenize pos with
       | Or, next ->
         let q, next = or_pattern next in
         pnode (Pat.Or (p, q)) start next
       | _ -> p, pos
+
+    (* A tag and its payload, `&` and what it unrolls, and `the T p` *)
+    and tagged_pattern pos =
+      let start = skip input pos in
+      match tokenize pos with
+      | Tag tag, next when starts_pattern next ->
+        let q, pos = atomic_pattern next in
+        pnode (Pat.Variant (tag, Some q)) start pos
+
+      | Ampersand, next ->
+        let p, pos = tagged_pattern next in
+        pnode (Pat.Roll p) start pos
+
+      | The, next ->
+        let ty, pos = annotation next in
+        let p, next = pattern pos in
+        pnode (Pat.The (ty, p)) start next
+
+      | _ -> atomic_pattern pos
 
     and atomic_pattern pos =
       let start = skip input pos in
@@ -2412,126 +2459,96 @@ module Parsing = struct
         let n, next = literal written next in
         pnode (Pat.Literal n) start next
 
-      | LeftParen, next ->
-        let p, pos = pattern next in
-        p, expect RightParen pos
+      | LeftParen, next -> parenthesized pattern (fun ps -> pnode (Pat.Tuple ps)) next start
 
       | LeftCurly, next ->
-        let fields, rest, _, pos =
-          sequence ~rest:(fun pos -> (), pos) ~sep:Equal pattern RightCurly next
-        in
+        let pun name start stop = pnode (Pat.Var name) start stop in
+        let fields, rest, pos = fields ~pun ~rest:(fun pos -> (), pos) ~sep:Equal pattern RightCurly next in
         pnode (Pat.Record {fields; rest = rest <> None}) start pos
 
-      | Tag tag, next ->
-        let fields, pos = payload pattern next in
-        pnode (Pat.Variant (tag, fields)) start pos
-
-      | Ampersand, next ->
-        let p, pos = atomic_pattern next in
-        pnode (Pat.Roll p) start pos
-
-      | The, next ->
-        let ty, pos = annotation next in
-        let p, next = pattern pos in
-        pnode (Pat.The (ty, p)) start next
+      | Tag tag, next -> pnode (Pat.Variant (tag, None)) start next
 
       | _ -> unexpected ~expected:"_" pos
+    in
+
+    (* Whether an atomic expression starts at [pos], which can be an
+       argument *)
+    let starts_argument pos =
+      match tokenize pos with
+      | (Ident _ | Underscore | Literal _ | Dep _ | LeftParen | LeftCurly | Tag _), _ -> true
+      | _ -> false
     in
 
     (* An expression, after the comment on it, if any *)
     let rec expr pos =
       let comment, pos = comment pos in
       let start = skip input pos in
-      let e, pos = atomic_expr pos in
-      commented comment (compound_expr start e pos)
+      let e, pos = application pos in
+      commented comment (postfix start e pos)
 
-    (* The operand of `&`, `the T` and `pure` takes field accesses and
-       applications, but not a match or `using`, so `&e [clauses]` matches on
-       `&e` *)
+    (* The operand of `&`, `the T` and `pure` takes applications, but not a
+       match or `using`, so `&e [clauses]` matches on `&e` *)
     and operand pos =
       let comment, pos = comment pos in
-      let start = skip input pos in
-      let e, pos = atomic_expr pos in
-      commented comment (compound_expr ~matches:false start e pos)
+      commented comment (application pos)
 
-    (* Field accesses, applications, matches and `using` on [left], which
-       begins at [start] *)
-    and compound_expr ?(matches = true) start left pos =
-      let continue ?(matches = matches) (e, next) = compound_expr ~matches start e next in
+    (* Matches and `using` on [left], which begins at [start] *)
+    and postfix start left pos =
       match tokenize pos with
-      | Field name, next -> continue (enode (Expr.Field (left, name)) start next)
-
-      | LeftParen, next ->
-        let args, _, deps, next = sequence ~using:expr ~sep:Equal expr RightParen next in
-        continue (enode (Expr.Apply {f = left; args; deps}) start next)
-
-      | LeftSquare, next when matches ->
+      | LeftSquare, next ->
         let clause pos =
           let pat, pos = pattern pos in
           let body, next = expr (expect Arrow pos) in
           (pat, body), next
         in
-        let clauses, _, _, next = sequence ~sep:Equal clause RightSquare next in
-        continue ~matches:true (enode (Expr.Match (left, List.map snd clauses)) start next)
+        let clauses, _, next = items clause RightSquare next in
+        postfix start (fst (enode (Expr.Match (left, clauses)) start next)) next
 
-      | Using, next when matches ->
+      | Using, next ->
         let notation, next = notation next in
-        continue (enode (Expr.Notated (left, notation)) start next)
+        postfix start (fst (enode (Expr.Notated (left, notation)) start next)) next
 
       | _ -> left, pos
 
-    and atomic_expr pos =
+    (* What's applied to arguments, and them, or a form that takes what's
+       after it *)
+    and application pos =
       let start = skip input pos in
       match tokenize pos with
-      | Ident name, next -> enode (Expr.Var name) start next
-      | Underscore, next -> enode Expr.Hole start next
-      | Literal written, next ->
-        let n, next = literal written next in
-        enode (Expr.Literal n) start next
-      | Dep name, next -> enode (Expr.Dep name) start next
+      | Tag tag, next when starts_argument next ->
+        let payload, pos = argument next in
+        let e, pos = enode (Expr.Variant (tag, Some payload)) start pos in
+        if starts_argument pos then fail pos "a tag has one payload, so several go in a tuple, like #t (a, b)";
+        e, pos
 
-      | LeftParen, next ->
-        let e, pos = expr next in
-        e, expect RightParen pos
+      | Ampersand, next ->
+        let e, next = operand next in
+        enode (Expr.Roll e) start next
+
+      | The, next ->
+        let ty, pos = annotation next in
+        let e, next = operand pos in
+        enode (Expr.The (ty, e)) start next
+
+      | Pure, next ->
+        let e, next = operand next in
+        enode (Expr.Pure e) start next
 
       | Let, next ->
+        let sugar = match tokenize next with Ident _, after -> starts_pattern after | _ -> false in
         let pat, pos = pattern next in
-        begin match pat.pat, tokenize pos with
-          | _, (LeftArrow, next) ->
+        begin match tokenize pos with
+          | LeftArrow, next when not sugar ->
             let defn, next = expr next in
             let body, next = expr (expect In next) in
             enode (Expr.Bind {pat; defn; body}) start next
-          | shape, token ->
-            let defn, next =
-              match shape, token with
-              | Pat.Var _, (LeftParen, _) -> lambda Equal pos (* `let f(x) = e` *)
-              | _ -> expr (expect Equal pos)
-            in
+          | _ ->
+            let defn, next = if sugar then lambda Equal pos else expr (expect Equal pos) in
             let body, next = expr (expect In next) in
             enode (Expr.Let {pat; defn; body}) start next
         end
 
       | Fun, next -> lambda ~start Arrow next
-
-      | LeftCurly, next ->
-        let fields, rest, _, next =
-          sequence ~func:(lambda Equal) ~rest:expr ~sep:Equal expr RightCurly next
-        in
-        enode (Expr.Record {fields; rest}) start next
-
-      | Tag tag, next ->
-        let fields, next = payload expr next in
-        enode (Expr.Variant (tag, fields)) start next
-
-      | LeftSquare, next ->
-        let items, rest, _, stop = sequence ~rest:expr ~sep:Equal expr RightSquare next in
-        if List.exists Fun.id (List.mapi (fun i (name, _) -> name <> label i) items) then
-          fail next "a list's items can't be named";
-        enode (Expr.List {items = List.map snd items; rest}) start stop
-
-      | Ampersand, next ->
-        let e, next = operand next in
-        enode (Expr.Roll e) start next
 
       | Recur, next ->
         begin match tokenize next with
@@ -2543,10 +2560,6 @@ module Parsing = struct
         let builder, pos = expr next in
         let body, next = expr (expect Do pos) in
         enode (Expr.With {builder; body}) start next
-
-      | Pure, next ->
-        let e, next = operand next in
-        enode (Expr.Pure e) start next
 
       | Abstract, next ->
         begin match tokenize next with
@@ -2565,24 +2578,69 @@ module Parsing = struct
           | _ -> unexpected next
         end
 
-      | The, next ->
-        let ty, pos = annotation next in
-        let e, next = operand pos in
-        enode (Expr.The (ty, e)) start next
+      | _ ->
+        let f, pos = argument pos in
+        let rec args acc pos =
+          if starts_argument pos then
+            let arg, pos = argument pos in
+            args (arg :: acc) pos
+          else List.rev acc, pos
+        in
+        match args [] pos with
+        | [], _ -> f, pos
+        | args, next -> enode (Expr.Apply {f; args}) start next
+
+    (* An atomic expression, and field accesses on it *)
+    and argument pos =
+      let start = skip input pos in
+      let rec fields e pos =
+        match tokenize pos with
+        | Field name, next ->
+          let e, next = enode (Expr.Field (e, name)) start next in
+          fields e next
+        | _ -> e, pos
+      in
+      let e, pos = atomic_expr pos in
+      fields e pos
+
+    and atomic_expr pos =
+      let start = skip input pos in
+      match tokenize pos with
+      | Ident name, next -> enode (Expr.Var name) start next
+      | Underscore, next -> enode Expr.Hole start next
+      | Literal written, next ->
+        let n, next = literal written next in
+        enode (Expr.Literal n) start next
+      | Dep name, next -> enode (Expr.Dep name) start next
+      | Tag tag, next -> enode (Expr.Variant (tag, None)) start next
+
+      | LeftParen, next -> parenthesized expr (fun es -> enode (Expr.Tuple es)) next start
+
+      | LeftCurly, next ->
+        let fields, rest, next =
+          let pun name start stop = enode (Expr.Var name) start stop in
+          fields ~func:(starts_pattern, lambda Equal) ~pun ~rest:expr ~sep:Equal expr RightCurly next
+        in
+        enode (Expr.Record {fields; rest}) start next
 
       | _ -> unexpected ~expected:"_" pos
 
-    (* `(params) <arrow> body`: [arrow] is `->` after `fun`, and `=` in the
-       sugar `let f(x) = e` and `{.f(x) = e}`, where the function is located
+    (* `params <arrow> body`: [arrow] is `->` after `fun`, and `=` in the
+       sugar `let f x = e` and `{.f x = e}`, where the function is located
        from its parameters *)
     and lambda ?start arrow pos =
       let params_start = skip input pos in
-      let params, _, deps, pos =
-        sequence ~using:pattern ~sep:Equal pattern RightParen (expect LeftParen pos)
+      let rec params acc pos =
+        if starts_pattern pos then
+          let p, pos = atomic_pattern pos in
+          params (p :: acc) pos
+        else if acc = [] then unexpected ~expected:"_" pos
+        else List.rev acc, pos
       in
+      let params, pos = params [] pos in
       let body, next = expr (expect arrow pos) in
       let start = Option.value start ~default:params_start in
-      enode (Expr.Function {params; deps; body}) start next
+      enode (Expr.Function {params; body}) start next
 
     (* `recur name(p <- e, acc = init, ...) do body` *)
     and recur name start pos =
@@ -2714,49 +2772,49 @@ end = struct
     | Paused rest -> Paused (fun () -> after (rest ()) f)
 
   type value =
-      Record of (string * value) list
-    | Variant of string * (string * value) list
-    (* A function, given its caller's dependencies, its arguments, and what
-       to do with what it returns *)
-    | Closure of (value -> (string * value) list -> (value -> value result) -> value result)
-    | Native of ((string * value) list -> (value -> value result) -> value result)
+      Tuple of value list
+    | Record of (string * value) list
+    | Variant of string * value
+    (* A function, given its argument, and what to do with what it returns *)
+    | Function of (value -> (value -> value result) -> value result)
     | Roll of value
-    (* The natural [n], &#succ(...&#zero), as a machine integer *)
+    (* The natural [n], &#succ (...&#zero), as a machine integer *)
     | Nat of int
-    (* The byte [n], its eight bits {#0, #1, ...}, most significant first, as
+    (* The byte [n], its eight bits (#0, #1, ...), most significant first, as
        a machine integer *)
     | Byte of int
     | Hole
+
+  let unit = Tuple []
 
   (* Raised when evaluation needs to know more about a hole than that it is
      one, making the expression being evaluated a hole too *)
   exception Indeterminate
 
-  (* The current function's dependencies are bound under a name that no
-     variable can have *)
+  (* The program's dependencies are bound under a name that no variable can
+     have *)
   let deps_name = "@"
 
   (* A natural's outer roll and tag, or a byte's bits, so it can be taken
      apart *)
   let unfold = function
-    | Nat 0 -> Roll (Variant ("zero", []))
-    | Nat n -> Roll (Variant ("succ", [label 0, Nat (n - 1)]))
-    | Byte n -> Record (List.init 8 (fun i -> label i, Variant (string_of_int ((n lsr (7 - i)) land 1), [])))
+    | Nat 0 -> Roll (Variant ("zero", unit))
+    | Nat n -> Roll (Variant ("succ", Nat (n - 1)))
+    | Byte n -> Tuple (List.init 8 (fun i -> Variant (string_of_int ((n lsr (7 - i)) land 1), unit)))
     | value -> value
 
-  (* A record, which is a byte if it's eight bits *)
-  let record values =
+  (* A tuple, which is a byte if it's eight bits *)
+  let tuple values =
     let rec bits i n = function
-      | [] -> if i = 8 then Byte n else Record values
-      | (name, Variant (("0" | "1") as bit, [])) :: values when name = label i ->
-        bits (i + 1) (2 * n + int_of_string bit) values
-      | _ -> Record values
+      | [] -> if i = 8 then Byte n else Tuple values
+      | Variant (("0" | "1") as bit, Tuple []) :: values -> bits (i + 1) (2 * n + int_of_string bit) values
+      | _ -> Tuple values
     in
     bits 0 0 values
 
   (* A roll, which is a natural if it's the successor of one *)
   let roll = function
-    | Variant ("succ", [name, Nat n]) when name = label 0 && n < max_int -> Nat (n + 1)
+    | Variant ("succ", Nat n) when n < max_int -> Nat (n + 1)
     | value -> Roll value
 
   (* Programs are well typed, except where marked as erroneous, which
@@ -2764,9 +2822,14 @@ end = struct
      are assertions. Patterns are exhaustive too, except where a problem is
      found with them once literals are read, and a value no pattern matches
      is a hole as well. *)
-  let rec fields_of = function
+  let fields_of = function
     | Record fields -> fields
-    | Byte _ as value -> fields_of (unfold value)
+    | Hole -> raise Indeterminate
+    | _ -> assert false
+
+  let rec items_of = function
+    | Tuple items -> items
+    | Byte _ as value -> items_of (unfold value)
     | Hole -> raise Indeterminate
     | _ -> assert false
 
@@ -2775,12 +2838,10 @@ end = struct
   let field value name =
     try List.assoc name (fields_of value) with Indeterminate -> Hole
 
-  (* Calls a function, with no dependencies *)
-  let call f args =
-    let k value = Done value in
+  (* Calls a function *)
+  let call f arg =
     match f with
-    | Closure f -> f (Record []) args k
-    | Native f -> f args k
+    | Function f -> f arg (fun value -> Done value)
     | _ -> Done Hole
 
   type 'loc literals = {
@@ -2797,8 +2858,8 @@ end = struct
   let natural value =
     let rec count n = function
       | Nat m -> Some (n + m)
-      | Roll (Variant ("zero", [])) -> Some n
-      | Roll (Variant ("succ", [_, value])) -> count (n + 1) value
+      | Roll (Variant ("zero", _)) -> Some n
+      | Roll (Variant ("succ", value)) -> count (n + 1) value
       | _ -> None
     in
     count 0 value
@@ -2807,16 +2868,15 @@ end = struct
   let digits value = Option.map string_of_int (natural value)
 
   (* A list's items, if it's all there *)
-  let rec items_of = function
-    | Roll (Variant ("nil", [])) -> Some []
-    | Roll (Variant ("cons", fields)) ->
-      Option.map (fun items -> List.assoc (label 0) fields :: items) (items_of (List.assoc (label 1) fields))
+  let rec list_of = function
+    | Roll (Variant ("nil", _)) -> Some []
+    | Roll (Variant ("cons", Tuple [item; rest])) -> Option.map (fun items -> item :: items) (list_of rest)
     | _ -> None
 
   (* A list of bytes, as a string, if it's all there *)
   let bytes_of value =
-    let byte value = match record (fields_of value) with Byte n -> Some (Char.chr n) | _ -> None in
-    match items_of value with
+    let byte value = match tuple (items_of value) with Byte n -> Some (Char.chr n) | _ -> None in
+    match list_of value with
     | Some items ->
       (try
          let chars = List.map byte items in
@@ -2832,38 +2892,38 @@ end = struct
      inlines are each rolled. *)
   let document value =
     let ( let* ) = Option.bind in
-    let list f value = Option.bind (items_of value) (every (function Roll x -> f x | _ -> None)) in
+    let list f value = Option.bind (list_of value) (every (function Roll x -> f x | _ -> None)) in
     let rec inline = function
-      | Variant ("text", [_, s]) -> Option.map (fun s -> Doc.Text s) (bytes_of s)
-      | Variant ("emph", [_, xs]) -> Option.map (fun xs -> Doc.Emph xs) (list inline xs)
-      | Variant ("strong", [_, xs]) -> Option.map (fun xs -> Doc.Strong xs) (list inline xs)
-      | Variant ("code", [_, s]) -> Option.map (fun s -> Doc.Code s) (bytes_of s)
-      | Variant ("link", fields) ->
-        let* url = bytes_of (List.assoc (label 0) fields) in
-        let* xs = list inline (List.assoc (label 1) fields) in
+      | Variant ("text", s) -> Option.map (fun s -> Doc.Text s) (bytes_of s)
+      | Variant ("emph", xs) -> Option.map (fun xs -> Doc.Emph xs) (list inline xs)
+      | Variant ("strong", xs) -> Option.map (fun xs -> Doc.Strong xs) (list inline xs)
+      | Variant ("code", s) -> Option.map (fun s -> Doc.Code s) (bytes_of s)
+      | Variant ("link", Tuple [url; xs]) ->
+        let* url = bytes_of url in
+        let* xs = list inline xs in
         Some (Doc.Link (url, xs))
       | _ -> None
     in
     let rec block = function
-      | Variant ("para", [_, xs]) -> Option.map (fun xs -> Doc.Para xs) (list inline xs)
-      | Variant ("heading", fields) ->
-        let* level = natural (List.assoc (label 0) fields) in
-        let* xs = list inline (List.assoc (label 1) fields) in
+      | Variant ("para", xs) -> Option.map (fun xs -> Doc.Para xs) (list inline xs)
+      | Variant ("heading", Tuple [level; xs]) ->
+        let* level = natural level in
+        let* xs = list inline xs in
         Some (Doc.Heading (max 1 (min 6 level), xs))
-      | Variant ("items", [_, blocks]) -> Option.map (fun blocks -> Doc.Items blocks) (list block blocks)
-      | Variant ("code", [_, s]) -> Option.map (fun s -> Doc.Code_block s) (bytes_of s)
+      | Variant ("items", blocks) -> Option.map (fun blocks -> Doc.Items blocks) (list block blocks)
+      | Variant ("code", s) -> Option.map (fun s -> Doc.Code_block s) (bytes_of s)
       | _ -> None
     in
     match value with
-    | Variant ("doc", [_, blocks]) -> list block blocks
+    | Variant ("doc", blocks) -> list block blocks
     | _ -> None
 
   (* A literal, as a notation gives it, as it's written *)
   let written = function
-    | Variant ("plus", [_, m]) -> digits m
-    | Variant ("minus", [_, m]) -> Option.map (( ^ ) "-") (digits m)
-    | Variant ("char", [_, c]) -> Option.map write_char (Option.bind (natural c) (fun c -> if is_char c then Some c else None))
-    | Variant ("string", [_, bytes]) -> Option.map write_string (bytes_of bytes)
+    | Variant ("plus", m) -> digits m
+    | Variant ("minus", m) -> Option.map (( ^ ) "-") (digits m)
+    | Variant ("char", c) -> Option.map write_char (Option.bind (natural c) (fun c -> if is_char c then Some c else None))
+    | Variant ("string", bytes) -> Option.map write_string (bytes_of bytes)
     | _ -> None
 
   (* Each part is shown in the most preferred of its type's notations that
@@ -2881,60 +2941,41 @@ end = struct
       | Rigid r -> let under, notations = look r.view in under, Type.notations ty @ notations
       | _ -> ty, Type.notations ty
     in
+    (* Types not known are shown as a type with no parts *)
+    let unknown = Type.unit () in
     let fields_of kind ty =
       match Type.row_of kind (fst (look ty)) with
       | Some r -> fst (Type.flatten kind r)
       | None -> []
     in
-    (* Types not known are shown as a type with no parts *)
-    let typed fields values =
-      List.map (fun (name, value) ->
-          name, (Option.value (List.assoc_opt name fields) ~default:(Type.empty ()), value))
-        values
+    let items_of ty n =
+      match (fst (look ty)).shape with
+      | Tuple items when List.length items = n -> items
+      | _ -> List.init n (fun _ -> unknown)
     in
     (* How to show the value, of type [ty], at [path], in the first of
        [notes] it can be written in *)
-    let rec notate path ty value = function
+    let rec notate path value = function
       | [] -> Done None
       | note :: notes ->
         let text s () = add s; Done () in
         let shown =
           match (note : Type.note) with
           | Decimal -> Done (Option.map text (digits value))
-          | Listed -> Done (Option.map (fun items () -> listed ty items) (items_of value))
           | Read {binding; fields} ->
             match List.assq_opt binding literals.bindings with
             | Some notation ->
               after (notation ()) (fun notation ->
                   let show = field (List.fold_left field notation fields) "show" in
-                  after (call show [label 0, value]) (fun native ->
+                  after (call show value) (fun native ->
                       match document native with
                       | Some blocks -> Done (Some (fun () -> docs := (path, blocks) :: !docs; text (Doc.text blocks) ()))
                       | None -> Done (Option.map text (written native))))
             | None -> Done None
         in
-        after shown (function None -> notate path ty value notes | shown -> Done shown)
-    (* A list's items, each a part, of the type its #cons holds *)
-    and listed ty items =
-      let item =
-        match (fst (look ty)).shape with
-        | Recurs r ->
-          Option.bind (List.assoc_opt "cons" (fields_of `Variant r.body)) (fun payload ->
-              List.assoc_opt (label 0) (fields_of `Record payload))
-        | _ -> None
-      in
-      let item = Option.value item ~default:(Type.empty ()) in
-      let rec go i = function
-        | [] -> Done ()
-        | value :: values ->
-          if i <> 0 then add ", ";
-          after (aux item value) (fun () -> go (i + 1) values)
-      in
-      add "[";
-      after (go 0 items) (fun () -> add "]"; Done ())
+        after shown (function None -> notate path value notes | shown -> Done shown)
     (* Each value is a part of the one it's within, numbered in order *)
     and aux ty value =
-
       let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
       let outer = !within and start = Buffer.length buf in
       within := Some (path, ref 0);
@@ -2942,42 +2983,62 @@ end = struct
           within := outer;
           spans := (path, (start, Buffer.length buf)) :: !spans;
           Done ())
+    (* A part that's a payload, in parentheses if it's more than one, like
+       a tag and its own payload, or a roll *)
+    and atom ty value =
+      let start = Buffer.length buf and before = !spans in
+      after (aux ty value) (fun () ->
+          let shown = Buffer.sub buf start (Buffer.length buf - start) in
+          if shown <> "" && (shown.[0] = '&' || shown.[0] = '#' && String.contains shown ' ') then begin
+            Buffer.truncate buf start;
+            add ("(" ^ shown ^ ")");
+            let shift (path, (a, b)) = path, (a + 1, b + 1) in
+            spans := List.map shift (List.take (List.length !spans - List.length before) !spans) @ before
+          end;
+          Done ())
     and shape ty value =
       let abstract = match (Type.prune ty).shape with Rigid {abs; _} -> Some abs.name | _ -> None in
       let path = match !within with Some (path, _) -> path | None -> [] in
       let ty, notes = look ty in
-      after (match value with Hole -> Done None | _ -> notate path ty value notes) (function
+      after (match value with Hole -> Done None | _ -> notate path value notes) (function
           | Some show -> show ()
           | None ->
             match value with
             | Hole -> add "_"; Done ()
             (* Abstract, unless it has a notation *)
             | _ when Option.is_some abstract -> add ("<" ^ Option.get abstract ^ ">"); Done ()
+            | Tuple values ->
+              add "(";
+              after (parts (List.combine (items_of ty (List.length values)) values)) (fun () -> add ")"; Done ())
             | Record values ->
+              let types = fields_of `Record ty in
               add "{";
-              after (parts (typed (fields_of `Record ty) values)) (fun () -> add "}"; Done ())
-            | Variant (tag, []) -> add ("#" ^ tag); Done ()
-            | Variant (tag, values) ->
-              let payload = Option.value (List.assoc_opt tag (fields_of `Variant ty)) ~default:(Type.empty ()) in
-              add ("#" ^ tag ^ "(");
-              after (parts (typed (fields_of `Record payload) values)) (fun () -> add ")"; Done ())
-            | Closure _ | Native _ -> add "<function>"; Done ()
+              after (parts ~names:(List.map fst values)
+                       (List.map (fun (name, value) ->
+                            Option.value (List.assoc_opt name types) ~default:unknown, value)
+                           values))
+                (fun () -> add "}"; Done ())
+            | Variant (tag, Tuple []) -> add ("#" ^ tag); Done ()
+            | Variant (tag, payload) ->
+              add ("#" ^ tag ^ " ");
+              atom (Option.value (List.assoc_opt tag (fields_of `Variant ty)) ~default:unknown) payload
+            | Function _ -> add "<function>"; Done ()
             | Nat _ when (match ty.shape with Recurs _ -> true | _ -> false) -> shape ty (unfold value)
             | Nat n -> add (string_of_int n); Done () (* a numeral, of a type not known *)
             | Byte _ -> shape ty (unfold value)
             | Roll value ->
               add "&";
-              aux (match ty.shape with Recurs r -> r.body | _ -> Type.empty ()) value)
-    (* Fields, positional ones without their names *)
-    and parts fields =
+              aux (match ty.shape with Recurs r -> r.body | _ -> unknown) value)
+    (* A tuple's items, or a record's fields, with their [names] *)
+    and parts ?names values =
       let rec go i = function
         | [] -> Done ()
-        | (name, (ty, value)) :: fields ->
+        | (ty, value) :: values ->
           if i <> 0 then add ", ";
-          if not (String.equal name (label i)) then add ("." ^ name ^ " = ");
-          after (aux ty value) (fun () -> go (i + 1) fields)
+          Option.iter (fun names -> add (List.nth names i ^ " = ")) names;
+          after (aux ty value) (fun () -> go (i + 1) values)
       in
-      go 0 fields
+      go 0 values
     in
     after (aux ty value) (fun () -> Done (Buffer.contents buf, !spans, !docs))
 
@@ -2989,8 +3050,9 @@ end = struct
       a == b
       || (decr budget; !budget > 0)
          && match a, b with
+         | Tuple xs, Tuple ys -> List.compare_lengths xs ys = 0 && List.for_all2 go xs ys
          | Record xs, Record ys -> fields xs ys
-         | Variant (s, xs), Variant (t, ys) -> String.equal s t && fields xs ys
+         | Variant (s, x), Variant (t, y) -> String.equal s t && go x y
          | Roll x, Roll y -> go x y
          | Nat m, Nat n | Byte m, Byte n -> m = n
          | Byte _, _ | _, Byte _ -> go (unfold a) (unfold b)
@@ -3009,10 +3071,11 @@ end = struct
     | _ when Type.is_error p.ty -> raise Indeterminate
     | Pat.Var name, _ -> Some ((name, value) :: env)
     | Pat.Wildcard, _ -> Some env
+    | Pat.Tuple ps, Tuple values -> bind_all patterns env (List.combine ps values)
     | Pat.Record {fields = ps; _}, Record values -> bind_fields patterns env ps values
-    | Pat.Variant (tag, ps), Variant (tag', values) when String.equal tag tag' ->
-      bind_fields patterns env ps values
-    | Pat.Roll _, Nat _ | Pat.Record _, Byte _ -> bind patterns env p (unfold value)
+    | Pat.Variant (tag, q), Variant (tag', payload) when String.equal tag tag' ->
+      Option.fold q ~none:(Some env) ~some:(fun q -> bind patterns env q payload)
+    | Pat.Roll _, Nat _ | Pat.Tuple _, Byte _ -> bind patterns env p (unfold value)
     | Pat.Roll p, Roll value -> bind patterns env p value
     | Pat.The (_, p), _ -> bind patterns env p value
     | Pat.As (p, name), _ -> Option.map (fun env -> (name, value) :: env) (bind patterns env p value)
@@ -3026,15 +3089,17 @@ end = struct
         | None -> bind patterns env q value
         | found -> found
       end
+    | Pat.Tuple ps, Hole -> bind_all patterns env (List.map (fun p -> p, Hole) ps)
     | Pat.Record {fields = ps; _}, Hole -> bind_fields patterns env ps (List.map (fun (name, _) -> name, Hole) ps)
     | Pat.Roll p, Hole -> bind patterns env p Hole
     | Pat.Variant _, Hole -> raise Indeterminate
     | _ -> None
 
+  and bind_all patterns env pairs =
+    List.fold_left (fun env (p, value) -> Option.bind env (fun env -> bind patterns env p value)) (Some env) pairs
+
   and bind_fields patterns env ps values =
-    List.fold_left (fun env (name, p) ->
-        Option.bind env (fun env -> bind patterns env p (List.assoc name values)))
-      (Some env) ps
+    bind_all patterns env (List.map (fun (name, p) -> p, List.assoc name values) ps)
 
   (* What a pattern binds, which must match *)
   let matched = function
@@ -3066,11 +3131,22 @@ end = struct
       if Type.is_error node.ty then return k Hole else step literals (eval literals) env node k
     end
 
-  (* Evaluates fields in order, each with [part] *)
-  and fields part env es k =
+  (* Evaluates expressions in order, each with [part] *)
+  and all part env es k =
     match es with
     | [] -> return k []
-    | (name, e) :: es -> part env e (fun value -> fields part env es (fun values -> return k ((name, value) :: values)))
+    | e :: es -> part env e (fun value -> all part env es (fun values -> return k (value :: values)))
+
+  (* Evaluates fields in order, each with [part] *)
+  and fields part env es k =
+    all part env (List.map snd es) (fun values -> return k (List.combine (List.map fst es) values))
+
+  (* Applies [f] to each of [args] in turn *)
+  and apply f args k =
+    match f, args with
+    | _, [] -> return k f
+    | Function f, arg :: args -> f arg (fun f -> apply f args k)
+    | _ -> return k Hole
 
   (* The value of [f], or a hole if it needs to know more about one *)
   and known f k =
@@ -3090,13 +3166,16 @@ end = struct
             part env e (fun rest ->
                 known (fun () ->
                     let more = List.filter (fun (name, _) -> not (List.mem_assoc name values)) (fields_of rest) in
-                    record (values @ more))
+                    Record (values @ more))
                   k)
-          | None -> return k (record values))
+          | None -> return k (Record values))
+
+    | Expr.Tuple es -> all part env es (fun values -> return k (tuple values))
 
     | Expr.Field (e, name) -> part env e (fun r -> known (fun () -> List.assoc name (fields_of r)) k)
 
-    | Expr.Variant (tag, es) -> fields part env es (fun values -> return k (Variant (tag, values)))
+    | Expr.Variant (tag, None) -> return k (Variant (tag, unit))
+    | Expr.Variant (tag, Some e) -> part env e (fun value -> return k (Variant (tag, value)))
 
     | Expr.Match (e, clauses) ->
       part env e (fun value ->
@@ -3107,29 +3186,28 @@ end = struct
           | Some (env, body) -> part env body k
           | None | exception Indeterminate -> return k Hole)
 
-    | Expr.Function {params; deps = pattern; body} ->
-      return k (Closure (fun deps args k ->
-          match
-            let inner = matched (bind_fields literals.patterns ((deps_name, deps) :: env) params args) in
-            match pattern with Some p -> matched (bind literals.patterns inner p deps) | None -> inner
-          with
-          | inner -> eval literals inner body k
-          | exception Indeterminate -> return k Hole))
+    (* A function of each parameter in turn, the last giving the body *)
+    | Expr.Function {params; body} ->
+      let rec curried env params k =
+        match params with
+        | [] -> eval literals env body k
+        | p :: params ->
+          return k (Function (fun arg k ->
+              match matched (bind literals.patterns env p arg) with
+              | env -> curried env params k
+              | exception Indeterminate -> return k Hole))
+      in
+      curried env params k
 
-    | Expr.Apply {f; args; deps} ->
-      part env f (fun f ->
-          fields part env args (fun args ->
-              match f with
-              | Native f -> f args k
-              | Hole -> return k Hole
-              | Closure f ->
-                begin match deps with
-                  | Some e -> part env e (fun deps -> f deps args k)
-                  | None -> f (Record []) args k
-                end
-              | _ -> assert false))
+    (* The arguments are evaluated before any is applied *)
+    | Expr.Apply {f; args} -> part env f (fun f -> all part env args (fun args -> apply f args k))
 
-    | Expr.Dep name -> known (fun () -> List.assoc name (fields_of (List.assoc deps_name env))) k
+    | Expr.Dep name ->
+      known (fun () ->
+          match List.assoc_opt deps_name env with
+          | Some deps -> List.assoc name (fields_of deps)
+          | None -> raise Indeterminate)
+        k
 
     | Expr.Var name -> return k (List.assoc name env)
 
@@ -3143,65 +3221,48 @@ end = struct
 
     | Expr.The (_, e) | Expr.Notated (e, _) | Expr.Abstract (_, e) | Expr.Alias (_, _, e) -> part env e k
 
-    (* Unlike a closure, keeps the enclosing function's dependencies *)
+    (* [name] takes a subterm of e, or e itself, which root matches, then
+       the accumulators *)
     | Expr.Recur {name; root; input; accs; body} ->
-      let accs = List.mapi (fun i (p, init) -> label (i + 1), p, init) accs in
-      (* The first argument is a subterm of e, or e itself, which root matches *)
       let rec loop args k =
-        let env = (name, Native loop) :: env in
-        match
-          let env = matched (bind literals.patterns env root (List.assoc (label 0) args)) in
-          matched (bind_fields literals.patterns env (List.map (fun (name, p, _) -> name, p) accs) args)
-        with
+        let env = (name, curried (1 + List.length accs) loop) :: env in
+        match matched (bind_all literals.patterns env (List.combine (root :: List.map fst accs) args)) with
         | env -> eval literals env body k
         | exception Indeterminate -> return k Hole
       in
-      part env input (fun input ->
-          fields part env (List.map (fun (name, _, init) -> name, init) accs) (fun inits ->
-              loop ((label 0, input) :: inits) k))
+      part env input (fun input -> all part env (List.map snd accs) (fun inits -> loop (input :: inits) k))
 
     | Expr.With {builder; body} ->
       part env builder (fun builder -> part ((Expr.builder_name, builder) :: env) body k)
 
-    (* The rest is a closure that keeps the enclosing function's
-       dependencies *)
     | Expr.Bind {pat; defn; body} ->
       part env defn (fun value ->
-          let rest = Native (fun args k ->
-              match bind literals.patterns env pat (List.assoc (label 0) args) with
+          let rest = Function (fun arg k ->
+              match bind literals.patterns env pat arg with
               | Some env -> eval literals env body k
               | None | exception Indeterminate -> return k Hole)
           in
-          use env "bind" [label 0, value; label 1, rest] k)
+          use env "bind" [value; rest] k)
 
-    | Expr.Pure e -> part env e (fun value -> use env "pure" [label 0, value] k)
+    | Expr.Pure e -> part env e (fun value -> use env "pure" [value] k)
 
     | Expr.Literal _ ->
       return k (Option.value (Hashtbl.find_opt literals.values node.loc) ~default:Hole)
 
-    | Expr.List {items; rest} ->
-      let rec go items k =
-        match items with
-        | [] ->
-          begin match rest with
-            | Some rest -> part env rest k
-            | None -> return k (Roll (Variant ("nil", [])))
-          end
-        | item :: items ->
-          part env item (fun item ->
-              go items (fun rest -> return k (Roll (Variant ("cons", [label 0, item; label 1, rest])))))
-      in
-      go items k
-
     | Expr.Hole -> return k Hole
 
-  (* Applies the field [name] of the innermost `with`'s builder to [args],
-     without dependencies *)
+  (* Applies the field [name] of the innermost `with`'s builder to [args] *)
   and use env name args k =
-    known (fun () -> List.assoc name (fields_of (List.assoc Expr.builder_name env))) (function
-        | Native f -> f args k
-        | Closure f -> f (Record []) args k
-        | _ -> return k Hole)
+    known (fun () -> List.assoc name (fields_of (List.assoc Expr.builder_name env))) (fun f -> apply f args k)
+
+  (* A function of [n] arguments in turn, which gives them to [f] *)
+  and curried n f =
+    let rec go n got =
+      Function (fun arg k ->
+          if n = 1 then f (List.rev (arg :: got)) k
+          else return k (go (n - 1) (arg :: got)))
+    in
+    go n []
 
   (* Evaluates a node outside any function, through [cache] *)
   let rec outside literals cache env (node : _ Type.expr) =
@@ -3232,17 +3293,18 @@ end = struct
     let ty = under ty in
     let node pat = {Type.pat; ty; loc} in
     let fields_of kind ty = match Type.row_of kind ty with Some r -> fst (Type.flatten kind r) | None -> [] in
-    let part types (name, value) =
-      name, pattern_of loc (Option.value (List.assoc_opt name types) ~default:(Type.empty ())) value
-    in
+    let typed types name = Option.value (List.assoc_opt name types) ~default:(Type.unit ()) in
     match value with
     | Nat _ | Byte _ -> pattern_of loc ty (unfold value)
-    | Roll value -> node (Roll (pattern_of loc (match ty.shape with Recurs r -> r.body | _ -> Type.empty ()) value))
-    | Record values -> node (Record {fields = List.map (part (fields_of `Record ty)) values; rest = false})
-    | Variant (tag, values) ->
-      let payload = Option.value (List.assoc_opt tag (fields_of `Variant ty)) ~default:(Type.empty ()) in
-      node (Variant (tag, List.map (part (fields_of `Record payload)) values))
-    | Closure _ | Native _ -> raise Unmatchable
+    | Roll value -> node (Roll (pattern_of loc (match ty.shape with Recurs r -> r.body | _ -> Type.unit ()) value))
+    | Tuple values ->
+      let types = match ty.shape with Tuple types when List.compare_lengths types values = 0 -> types | _ -> List.map (fun _ -> Type.unit ()) values in
+      node (Tuple (List.map2 (pattern_of loc) types values))
+    | Record values ->
+      let types = fields_of `Record ty in
+      node (Record {fields = List.map (fun (name, value) -> name, pattern_of loc (typed types name) value) values; rest = false})
+    | Variant (tag, payload) -> node (Variant (tag, Some (pattern_of loc (typed (fields_of `Variant ty) tag) payload)))
+    | Function _ -> raise Unmatchable
     | Hole -> raise Indeterminate
 
   (* Reading is a pass of its own, before evaluation. It goes through the
@@ -3276,16 +3338,16 @@ end = struct
         after ((List.assoc name known) ()) (fun notation ->
             let given =
               match n.written with
-              | Number {minus; magnitude} -> Variant ((if minus then "minus" else "plus"), [label 0, Nat magnitude])
-              | Char c -> Variant ("char", [label 0, Nat c])
+              | Number {minus; magnitude} -> Variant ((if minus then "minus" else "plus"), Nat magnitude)
+              | Char c -> Variant ("char", Nat c)
               | String s ->
-                let cons byte rest = Roll (Variant ("cons", [label 0, Byte (Char.code byte); label 1, rest])) in
-                Variant ("string", [label 0, String.fold_right cons s (Roll (Variant ("nil", [])))])
+                let cons byte rest = Roll (Variant ("cons", Tuple [Byte (Char.code byte); rest])) in
+                Variant ("string", String.fold_right cons s (Roll (Variant ("nil", unit))))
             in
-            after (call (field (List.fold_left field notation fields) "read") [label 0, given]) (function
-                | Variant ("ok", [_, value]) -> f value; Done ()
+            after (call (field (List.fold_left field notation fields) "read") given) (function
+                | Variant ("ok", value) -> f value; Done ()
                 | Hole -> Done () (* which isn't known *)
-                | value -> after (show (Type.empty ()) value) (fun shown -> problem loc (Type.Unreadable shown); Done ())))
+                | value -> after (show (Type.unit ()) value) (fun shown -> problem loc (Type.Unreadable shown); Done ())))
       | _ -> Done ()
     in
     let rec pattern known (p : _ Type.pat) =
@@ -3296,10 +3358,7 @@ end = struct
             | q -> Hashtbl.replace literals.patterns p.loc q
             | exception Unmatchable -> problem p.loc Type.Unmatchable
             | exception Indeterminate -> ())
-      | Var _ | Wildcard -> Done ()
-      | Record {fields; _} | Variant (_, fields) -> each (pattern known) (List.map snd fields)
-      | Roll q | The (_, q) | As (q, _) -> pattern known q
-      | Or (q, r) -> each (pattern known) [q; r]
+      | pat -> each (pattern known) (Pat.parts pat)
     in
     let rec go known (e : _ Type.expr) =
       match e.expr with
@@ -3337,20 +3396,19 @@ end = struct
             each (fun (p, body) ->
                 after (pattern known p) (fun () -> go (without (Pat.binds pat_shape p) known) body))
               clauses)
-      | Function {params; deps; body} ->
-        let ps = List.map snd params @ Option.to_list deps in
-        after (each (pattern known) ps) (fun () ->
-            go (without (List.concat_map (Pat.binds pat_shape) ps) known) body)
+      | Function {params; body} ->
+        after (each (pattern known) params) (fun () ->
+            go (without (List.concat_map (Pat.binds pat_shape) params) known) body)
       | Recur {name; root; input; accs; body} ->
         after (go known input) (fun () ->
             after (each (fun (_, init) -> go known init) accs) (fun () ->
                 let ps = root :: List.map fst accs in
                 after (each (pattern known) ps) (fun () ->
                     go (without (name :: List.concat_map (Pat.binds pat_shape) ps) known) body)))
+      | Tuple es -> each (go known) es
       | Record {fields; rest} -> each (go known) (List.map snd fields @ Option.to_list rest)
-      | List {items; rest} -> each (go known) (items @ Option.to_list rest)
-      | Variant (_, fields) -> each (go known) (List.map snd fields)
-      | Apply {f; args; deps} -> each (go known) (f :: List.map snd args @ Option.to_list deps)
+      | Variant (_, e) -> each (go known) (Option.to_list e)
+      | Apply {f; args} -> each (go known) (f :: args)
       | With {builder; body} -> after (go known builder) (fun () -> go known body)
       | Bind {pat; defn; body} ->
         after (go known defn) (fun () ->
