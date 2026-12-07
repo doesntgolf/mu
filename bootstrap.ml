@@ -2727,9 +2727,18 @@ module Runtime : sig
      [literals] if they're ones variables hold, and the spans of its parts:
      the values within it, by where they are within each other, numbered in
      order, and the parts shown as documents, which are written as text too *)
-  val show_spans :
-    ?literals:'loc literals -> Type.t -> value ->
-    (string * (int list * (int * int)) list * (int list * Doc.block list) list) result
+  (* The way into a value to one within it: a tuple's item, of so many, a
+     record's field, a tag's payload, or what's rolled *)
+  type step = Item of int * int | Field_of of string | Payload of string | Unrolled
+  (* A value shown, with the spans of its parts, the documents, and the
+     functions within it, by part, with the way to each and its type *)
+  type shown = {
+    text : string;
+    spans : (int list * (int * int)) list;
+    docs : (int list * Doc.block list) list;
+    fns : (int list * (step list * Type.t)) list;
+  }
+  val show_spans : ?literals:'loc literals -> Type.t -> value -> shown result
   val show : ?literals:'loc literals -> Type.t -> value -> string result
   (* Whether two values are the same, as far as can be told cheaply: those
      with no functions in them if they're equal within a budget of steps,
@@ -2926,13 +2935,22 @@ end = struct
     | Variant ("string", bytes) -> Option.map write_string (bytes_of bytes)
     | _ -> None
 
+  type step = Item of int * int | Field_of of string | Payload of string | Unrolled
+
+  type shown = {
+    text : string;
+    spans : (int list * (int * int)) list;
+    docs : (int list * Doc.block list) list;
+    fns : (int list * (step list * Type.t)) list;
+  }
+
   (* Each part is shown in the most preferred of its type's notations that
      it can be written in, or else plainly. A notation that a variable holds
      shows it by its .show, with [literals]' bindings. *)
   let show_spans ?(literals = unread ()) ty value =
     let buf = Buffer.create 32 in
     let add = Buffer.add_string buf in
-    let spans = ref [] and within = ref None and docs = ref [] in
+    let spans = ref [] and within = ref None and docs = ref [] and fns = ref [] in
     (* A type, through abstract types to their underlying ones, which the
        values have, and the notations of each on the way *)
     let rec look ty =
@@ -2974,20 +2992,21 @@ end = struct
             | None -> Done None
         in
         after shown (function None -> notate path value notes | shown -> Done shown)
-    (* Each value is a part of the one it's within, numbered in order *)
-    and aux ty value =
+    (* Each value is a part of the one it's within, numbered in order, and
+       [steps] are the way to it, last first *)
+    and aux steps ty value =
       let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
       let outer = !within and start = Buffer.length buf in
       within := Some (path, ref 0);
-      after (shape ty value) (fun () ->
+      after (shape steps ty value) (fun () ->
           within := outer;
           spans := (path, (start, Buffer.length buf)) :: !spans;
           Done ())
     (* A part that's a payload, in parentheses if it's more than one, like
        a tag and its own payload, or a roll *)
-    and atom ty value =
+    and atom steps ty value =
       let start = Buffer.length buf and before = !spans in
-      after (aux ty value) (fun () ->
+      after (aux steps ty value) (fun () ->
           let shown = Buffer.sub buf start (Buffer.length buf - start) in
           if shown <> "" && (shown.[0] = '&' || shown.[0] = '#' && String.contains shown ' ') then begin
             Buffer.truncate buf start;
@@ -2996,7 +3015,7 @@ end = struct
             spans := List.map shift (List.take (List.length !spans - List.length before) !spans) @ before
           end;
           Done ())
-    and shape ty value =
+    and shape steps ty value =
       let abstract = match (Type.prune ty).shape with Rigid {abs; _} -> Some abs.name | _ -> None in
       let path = match !within with Some (path, _) -> path | None -> [] in
       let ty, notes = look ty in
@@ -3009,40 +3028,42 @@ end = struct
             | _ when Option.is_some abstract -> add ("<" ^ Option.get abstract ^ ">"); Done ()
             | Tuple values ->
               add "(";
-              after (parts (List.combine (items_of ty (List.length values)) values)) (fun () -> add ")"; Done ())
+              let n = List.length values in
+              after (parts (List.mapi (fun i item -> Item (i, n) :: steps, item)
+                              (List.combine (items_of ty n) values))) (fun () -> add ")"; Done ())
             | Record values ->
               let types = fields_of `Record ty in
               add "{";
               after (parts ~names:(List.map fst values)
                        (List.map (fun (name, value) ->
-                            Option.value (List.assoc_opt name types) ~default:unknown, value)
+                            Field_of name :: steps, (Option.value (List.assoc_opt name types) ~default:unknown, value))
                            values))
                 (fun () -> add "}"; Done ())
             | Variant (tag, Tuple []) -> add ("#" ^ tag); Done ()
             | Variant (tag, payload) ->
               add ("#" ^ tag ^ " ");
-              atom (Option.value (List.assoc_opt tag (fields_of `Variant ty)) ~default:unknown) payload
-            | Function _ -> add "<function>"; Done ()
-            | Nat _ when (match ty.shape with Recurs _ -> true | _ -> false) -> shape ty (unfold value)
+              atom (Payload tag :: steps) (Option.value (List.assoc_opt tag (fields_of `Variant ty)) ~default:unknown) payload
+            | Function _ -> fns := (path, (List.rev steps, ty)) :: !fns; add "<function>"; Done ()
+            | Nat _ when (match ty.shape with Recurs _ -> true | _ -> false) -> shape steps ty (unfold value)
             | Nat n -> add (string_of_int n); Done () (* a numeral, of a type not known *)
-            | Byte _ -> shape ty (unfold value)
+            | Byte _ -> shape steps ty (unfold value)
             | Roll value ->
               add "&";
-              aux (match ty.shape with Recurs r -> r.body | _ -> unknown) value)
+              aux (Unrolled :: steps) (match ty.shape with Recurs r -> r.body | _ -> unknown) value)
     (* A tuple's items, or a record's fields, with their [names] *)
     and parts ?names values =
       let rec go i = function
         | [] -> Done ()
-        | (ty, value) :: values ->
+        | (steps, (ty, value)) :: values ->
           if i <> 0 then add ", ";
           Option.iter (fun names -> add (List.nth names i ^ " = ")) names;
-          after (aux ty value) (fun () -> go (i + 1) values)
+          after (aux steps ty value) (fun () -> go (i + 1) values)
       in
       go 0 values
     in
-    after (aux ty value) (fun () -> Done (Buffer.contents buf, !spans, !docs))
+    after (aux [] ty value) (fun () -> Done {text = Buffer.contents buf; spans = !spans; docs = !docs; fns = !fns})
 
-  let show ?literals ty value = after (show_spans ?literals ty value) (fun (text, _, _) -> Done text)
+  let show ?literals ty value = after (show_spans ?literals ty value) (fun shown -> Done shown.text)
 
   let same a b =
     let budget = ref 1000 in

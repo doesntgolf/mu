@@ -556,5 +556,10 @@ using doc
 ```
 
 Beside the program, a document is drawn on its line with its blocks run together, and
-when it's picked, or a part of what it's in, it's drawn whole under the program. A
-document with a hole in it isn't drawn, and is shown as what it's made of.
+when it's picked, or a part of what it's in, it's drawn whole under the program. The
+Value tab shows the whole program's type and value, with the documents in it drawn whole. A
+document with a hole in it isn't drawn, and is shown as what it's made of. A function,
+wherever it is in a value, is shown as an input for its arguments, followed by what it
+returns once they're typed in. Beside the program, the arguments can use what's in scope
+there; the Value tab shows the value as it's seen from outside the program, so there,
+they can only use the prelude.
