@@ -654,6 +654,9 @@ type replacing = {
   before : expr; (* the program before, which what's typed is read into as it's typed *)
   mutable view : view; (* where what's typed goes, as it's read so far *)
   mutable naming : bool; (* whether the word being typed names a field, where nothing's offered *)
+  (* The nodes in what's typed in parentheses not closed yet, which are
+     drawn in them, once for each, though they might not be needed *)
+  mutable grouped : path list;
   prompt : prompt;
 }
 
@@ -1304,6 +1307,37 @@ let rec find_var name path (node : tree) =
   | E {expr = Var v; _} | P {pat = Var v; _} when v = name -> Some path
   | _ -> List.find_map Fun.id (List.mapi (fun i child -> find_var name (path @ [i]) child) (children untyped node))
 
+(* The nodes [text] has in grouping parentheses it doesn't close, once for
+   each, given the spans in it of what it's read as: what starts after each,
+   as far as it goes. Parentheses a node starts with, like a tuple's, and a
+   `recur`'s, aren't grouping ones. *)
+let unclosed text found =
+  let tokens = Array.of_list (lex text) in
+  let opens = ref [] in
+  Array.iteri (fun i l ->
+      match l.kind with
+      | Token LeftParen ->
+        let recur = i >= 2 && tokens.(i - 2).kind = Token Recur in
+        if not recur then opens := i :: !opens
+      | Token RightParen -> (match !opens with _ :: rest -> opens := rest | [] -> ())
+      | _ -> ())
+    tokens;
+  List.filter_map (fun i ->
+      let o = tokens.(i).start in
+      let rec first j = if j < Array.length tokens && tokens.(j).kind = Token LeftParen then first (j + 1) else j in
+      let j = first (i + 1) in
+      if j >= Array.length tokens || List.exists (fun (_, (a, _)) -> a = o) found then None
+      else
+        let a = tokens.(j).start in
+        List.fold_left (fun best (path, (a', b)) ->
+            match best with
+            | _ when a' <> a -> best
+            | Some (path', b') when b' > b || b' = b && List.compare_lengths path' path <= 0 -> best
+            | _ -> Some (path, b))
+          None found
+        |> Option.map fst)
+    !opens
+
 (* The program as what's typed in place of the node at [r.path] makes it so
    far, and where what's being typed goes in it. The word being typed,
    around the selection, stands for a hole, if what's typed reads with one
@@ -1319,10 +1353,12 @@ let live (r : replacing) =
   let name = unused r.prompt.text in
   let mark = unused (r.prompt.text ^ " " ^ name) in
   let read text = try read_in root r.path ~name text with Invalid_argument _ | Failure _ | Not_found -> Error "" in
-  let naming = ref false in
+  let naming = ref false and grouped = ref [] in
   let into () =
-    match read (before ^ " " ^ mark ^ " " ^ after) with
-    | Ok (root, _, _) ->
+    let text = before ^ " " ^ mark ^ " " ^ after in
+    match read text with
+    | Ok (root, _, found) ->
+      grouped := unclosed text found;
       let* at = find_var mark [] root in
       (* Not where it names a field, punned, which is no hole *)
       let* () =
@@ -1341,6 +1377,7 @@ let live (r : replacing) =
     else
       match read (before ^ after) with
       | Ok (root, _, found) ->
+        grouped := unclosed (before ^ after) found;
         let stop = String.length (splice ended name) in
         let* at, _ = List.find_opt (fun (_, (_, s)) -> s = stop) found in
         Some (root, After at)
@@ -1348,11 +1385,11 @@ let live (r : replacing) =
   in
   let found = if word = None then None else match into () with Some found -> Some found | None -> after_node () in
   match found, expression_at root r.path with
-  | Some (E doc, at), _ -> doc, Word {start; stop; at}, false
+  | Some (E doc, at), _ -> doc, Word {start; stop; at}, false, !grouped
   | _, Some at ->
     let blank = function E _ -> E hole_expr | P _ -> P wildcard | node -> node in
-    (match update root at blank with E doc -> doc | _ -> r.before), Whole, !naming
-  | _ -> r.before, Whole, !naming
+    (match update root at blank with E doc -> doc | _ -> r.before), Whole, !naming, []
+  | _ -> r.before, Whole, !naming, []
 
 (* Where the hole is that what's typed stands for, if there's one: the word
    being typed's, or what's in place of the node being replaced *)
@@ -1365,9 +1402,10 @@ let input_hole (r : replacing) =
 (* Reads what's typed in place of a node into the program so far, which is
    checked with a hole where the input is *)
 let relive st r =
-  let doc, view, naming = live r in
+  let doc, view, naming, grouped = live r in
   r.view <- view;
   r.naming <- naming;
+  r.grouped <- grouped;
   st.doc <- doc
 
 (* Starts replacing the selected node, with its text all selected, so typing
@@ -1389,7 +1427,7 @@ let start_replace st =
     in
     let prompt = prompt ?own:(type_at st.doc path) text in
     prompt.completions <- completions (root st) path [] None;
-    let r = {path; origin = st.cursor; comment = false; before = st.doc; view = Whole; naming = false; prompt} in
+    let r = {path; origin = st.cursor; comment = false; before = st.doc; view = Whole; naming = false; grouped = []; prompt} in
     st.replacing <- Some r;
     relive st r;
     st.message <- ""
@@ -1411,7 +1449,7 @@ let start_comment st =
   | _, None -> st.message <- "only expressions have comments"
   | _, Some path ->
     let text = Option.value (comment_on (get untyped (root st) path)) ~default:"" in
-    st.replacing <- Some {path; origin = st.cursor; comment = true; before = st.doc; view = Whole; naming = false; prompt = prompt text};
+    st.replacing <- Some {path; origin = st.cursor; comment = true; before = st.doc; view = Whole; naming = false; grouped = []; prompt = prompt text};
     st.message <- ""
 
 (* Choosing a literal's notation *)
@@ -1928,6 +1966,17 @@ let text s = (doc##createTextNode (Js.string s) :> Dom.node Js.t)
 
 (* Text as it's shown, with arrows drawn as arrows rather than as they're
    typed. Text being typed is as typed. *)
+(* How many columns text takes up, with its arrows shown as one *)
+let columns s =
+  let n = String.length s in
+  let rec go i k =
+    if i >= n then k
+    else match s.[i], if i + 1 < n then s.[i + 1] else ' ' with
+      | '-', '>' | '<', '-' -> go (i + 2) (k + 1)
+      | _ -> go (i + 1) (k + 1)
+  in
+  go 0 0
+
 let arrows s =
   let buf = Buffer.create (String.length s) in
   let n = String.length s in
@@ -2110,8 +2159,10 @@ let rec type_layout depth path (e : path Type.expr) =
    slot outside any function is shown together with those within it, so a
    type variable has the same name in each. A type that's an error isn't
    shown, and nor are the [hidden] slots', which have none, so a variable
-   that appears once in those shown is shown as one. *)
-let type_items ?(hidden = []) program =
+   that appears once in those shown is shown as one. A type too long for
+   the columns [width] gives its slot, by its path and depth, after its
+   name, is laid out on more than one line. *)
+let type_items ?(hidden = []) ?(width = fun _ _ -> max_int) program =
   let rec groups = function
     | [] -> []
     | slot :: rest ->
@@ -2120,9 +2171,10 @@ let type_items ?(hidden = []) program =
   in
   let show group =
     let shown_at path ty = not (List.mem path hidden || Type.is_error (Type.prune ty)) in
-    let tys = List.concat_map (fun ((path, _), bound) -> List.filter_map (fun (_, ty) ->
-        if shown_at path ty then Some ty else None) bound) group in
-    let shown = ref (Type.show_all_spans tys) in
+    let tys = List.concat_map (fun ((path, (_, depth)), bound) -> List.filter_map (fun (name, ty) ->
+        let named = match name with Some n -> String.length n + 3 | None -> 2 in
+        if shown_at path ty then Some (ty, width path depth - named) else None) bound) group in
+    let shown = ref (Type.show_all_spans ~measure:columns ~widths:(List.map snd tys) (List.map fst tys)) in
     List.map (fun ((path, (_, depth)), bound) ->
         let each (name, ty) =
           if not (shown_at path ty) then None
@@ -2135,8 +2187,21 @@ let type_items ?(hidden = []) program =
   in
   List.concat_map show (groups (type_layout 0 [] program))
 
+(* [s], with each of its lines after the first [col] columns further in *)
+let further col s =
+  if col = 0 || not (String.contains s.text '\n') then s
+  else
+    let shift o =
+      let k = ref 0 in
+      String.iteri (fun i c -> if i < o && c = '\n' then incr k) s.text;
+      o + col * !k
+    in
+    {s with text = String.concat ("\n" ^ String.make col ' ') (String.split_on_char '\n' s.text);
+            parts = List.map (fun (p, (a, b)) -> p, (shift a, shift b)) s.parts}
+
 (* Pieces of text one after another, where those shown are each a part,
-   numbered in order, and the whole is one too. One shown alone is itself. *)
+   numbered in order, and the whole is one too. One shown alone is itself.
+   One shown on more than one line has its lines lined up with its first. *)
 let concat = function
   | [`Shown s] -> s
   | pieces ->
@@ -2145,6 +2210,9 @@ let concat = function
     List.iter (function
         | `Text t -> Buffer.add_string buf t
         | `Shown s ->
+          let line = Buffer.contents buf in
+          let line = match String.rindex_opt line '\n' with Some i -> String.sub line (i + 1) (String.length line - i - 1) | None -> line in
+          let s = further (columns line) s in
           let n = Buffer.length buf in
           Buffer.add_string buf s.text;
           let whole = if List.mem_assoc [] s.parts then [] else [[], (0, String.length s.text)] in
@@ -2165,12 +2233,20 @@ let combined types values =
     | [] -> List.map (fun (name, v) -> name, None, Some v) values
     | _ -> List.map (fun (name, ty) -> name, Some ty, List.assoc_opt name values) types
   in
+  (* A type on more than one line has the value on a line after it, with
+     the `=` under the `:` *)
   let item (name, ty, value) =
     let named = name <> None in
+    let equals =
+      match ty with
+      | Some t when String.contains t.text '\n' ->
+        "\n" ^ String.make (Option.fold ~none:0 ~some:(fun n -> columns n + 1) name) ' ' ^ "= "
+      | _ -> " = "
+    in
     concat (Option.to_list (Option.map (fun n -> `Text n) name)
             @ (match ty with Some t -> [`Text (if named then " : " else ": "); `Shown t] | None -> [])
             @ (match value with
-                | Some v -> (if named || ty <> None then [`Text " = "] else []) @ [`Shown v]
+                | Some v -> (if named || ty <> None then [`Text equals] else []) @ [`Shown v]
                 | None -> []))
   in
   listed ~sep:"" (List.map (fun i -> None, item i) items)
@@ -2607,13 +2683,37 @@ let draw_document blocks =
    the lines they're on, which is as wide as the program. Those in another's
    slot, or covered by one, stay where they are. Values only move under, as
    they're found; drawing again starts them beside the program again. *)
-let place_values () =
-  let program = Dom_html.getElementById "program" and editor = Dom_html.getElementById "editor" in
+(* Where the room for the program and what's beside it ends *)
+let program_right () =
+  let program = Dom_html.getElementById "program" in
   let padding = Js.to_float (Js.parseFloat (Dom_html.window##getComputedStyle program)##.paddingRight) in
-  let right =
-    Js.to_float (program##getBoundingClientRect)##.left +. float program##.clientLeft
-    +. float program##.clientWidth -. padding
-  in
+  Js.to_float (program##getBoundingClientRect)##.left +. float program##.clientLeft
+  +. float program##.clientWidth -. padding
+
+(* How many columns a type has beside the program, after a slot's margin
+   at a depth, and under a line, in the program's characters. With too few
+   beside it, a value goes under, so it has those. *)
+let slot_widths () =
+  let editor = Dom_html.getElementById "editor" in
+  let probe = Dom_html.createSpan doc in
+  Dom.appendChild probe (text (String.make 10 '0'));
+  Dom.appendChild editor probe;
+  let ch = Js.to_float (probe##getBoundingClientRect)##.width /. 10. in
+  Dom.removeChild editor probe;
+  let box = editor##getBoundingClientRect and right = program_right () in
+  let columns px = if ch > 0. then int_of_float (px /. ch) else max_int in
+  let under = columns (right -. Js.to_float box##.left) - 4 in
+  let room = columns (right -. Js.to_float box##.right) in
+  (fun depth -> let beside = room - 5 - 2 * depth in if beside < 30 then under else beside), under
+
+(* Moves values beside the program that don't fit there under their lines:
+   those too wide, and those on more than one line that run into the next
+   one down. Returns where they are. The program is made as tall as those
+   left beside it, which can go on past its last line. *)
+let place_values () =
+  let editor = Dom_html.getElementById "editor" in
+  editor##.style##.minHeight := Js.string "";
+  let right = program_right () in
   let room = right -. Js.to_float (editor##getBoundingClientRect)##.right in
   ignore (editor##.style##setProperty (Js.string "--room") (Js.string (Printf.sprintf "%gpx" room)) Js.undefined);
   let has (el : Dom_html.element Js.t) name = Js.to_bool (el##.classList##contains (Js.string name)) in
@@ -2622,11 +2722,35 @@ let place_values () =
       (fun () -> false) (fun parent -> not (has parent "value" || has parent "under"))
     && not (has outer "covered")
   in
-  List.filter (fun (_, ((outer : Dom_html.element Js.t), _)) ->
-      beside outer && Js.to_float (outer##getBoundingClientRect)##.right > right +. 0.5)
-    !slot_elements
-  |> List.iter (fun (path, (outer, _)) ->
-      Option.iter (fun under -> Dom.appendChild under outer) (List.assoc_opt path !slot_unders))
+  let besides =
+    List.filter_map (fun (path, ((outer : Dom_html.element Js.t), _)) ->
+        if beside outer then Some (path, outer, outer##getBoundingClientRect) else None)
+      !slot_elements
+    |> List.sort (fun (_, _, a) (_, _, b) -> Float.compare (Js.to_float a##.top) (Js.to_float b##.top))
+  in
+  let rec moved = function
+    | (path, _, box) :: rest ->
+      let wide = Js.to_float box##.right > right +. 0.5 in
+      (* By more than an input sticking out of its line *)
+      let runs_into = List.exists (fun (_, _, below) ->
+          Js.to_float below##.top > Js.to_float box##.top +. 0.5
+          && Js.to_float below##.top < Js.to_float box##.bottom -. 4.) rest in
+      (if wide || runs_into then [path] else []) @ moved rest
+    | [] -> []
+  in
+  let moved = moved besides in
+  List.iter (fun path ->
+      Option.iter (fun under ->
+          Option.iter (fun (outer, _) -> Dom.appendChild under outer) (List.assoc_opt path !slot_elements))
+        (List.assoc_opt path !slot_unders))
+    moved;
+  let top = Js.to_float (editor##getBoundingClientRect)##.top in
+  let bottom = List.fold_left (fun bottom (path, (outer : Dom_html.element Js.t), _) ->
+      if List.mem path moved then bottom else Float.max bottom (Js.to_float (outer##getBoundingClientRect)##.bottom))
+      top besides
+  in
+  editor##.style##.minHeight := Js.string (Printf.sprintf "%gpx" (bottom -. top));
+  moved
 
 (* Set below, to find the program's values again once arguments change *)
 let arguments_changed = ref (fun () -> ())
@@ -3036,6 +3160,30 @@ let on_click st path (el : Dom_html.element Js.t) =
   el##.onclick := Dom_html.handler (fun ev -> select ev; !redraw (); Js._false);
   el##.ondblclick := Dom_html.handler (fun ev -> select ev; start_replace st; !redraw (); Js._false)
 
+(* How many times the node at [path] is in parentheses typed and not
+   closed yet *)
+let grouped st path =
+  match st.replacing with
+  | Some r -> List.length (List.filter (( = ) path) r.grouped)
+  | None -> 0
+
+(* A node's [drawn] parts, with its parts in parentheses typed and not
+   closed yet in them, unless they're in them anyway *)
+let parenthesized st path drawn =
+  let rec go i before = function
+    | Part child :: rest ->
+      let anyway =
+        String.ends_with ~suffix:"(" before
+        && match rest with Text t :: _ -> String.starts_with ~prefix:")" t | _ -> false
+      in
+      let n = grouped st (path @ [i]) - if anyway then 1 else 0 in
+      List.init (max 0 n) (fun _ -> Text "(") @ Part child :: List.init (max 0 n) (fun _ -> Text ")")
+      @ go (i + 1) "" rest
+    | (Text t as x) :: rest -> x :: go i t rest
+    | [] -> []
+  in
+  go 0 "" drawn
+
 (* Draws a node. A chain's line is drawn with its [keywords], before and
    after it, so they're the row's, and the rest of a chain, which [continues]
    it, is drawn as its rows alone, rather than as a node of its own, which
@@ -3157,6 +3305,7 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
       | [Text before; Part line; Text after; Part rest] when chained typed node -> [Part line; Part rest], Some (before, trim_end after)
       | drawn -> drawn, None
     in
+    let drawn = parenthesized st path drawn in
     ignore (List.fold_left (fun i -> function
         | Text t -> Buffer.add_string gap t; i
         | Part child ->
@@ -3306,7 +3455,17 @@ let draw_result st (a : analysis) =
   | Value_tab ->
     let ev = a.evaluation in
     if Type.is_error (Type.prune a.program.ty) then note "The program's type isn't known."
-    else Dom.appendChild (add "type") (text (arrows (": " ^ Type.show a.program.ty)));
+    else begin
+      (* Laid out in the pane's columns, after the `: ` *)
+      let el = add "type" and probe = Dom_html.createSpan doc in
+      Dom.appendChild probe (text "0000000000");
+      Dom.appendChild el probe;
+      let ch = Js.to_float (probe##getBoundingClientRect)##.width /. 10. in
+      let width = if ch > 0. then int_of_float (float el##.clientWidth /. ch) - 2 else max_int in
+      let shown, _ = List.hd (Type.show_all_spans ~measure:columns ~widths:[width] [a.program.ty]) in
+      el##.innerHTML := Js.string "";
+      Dom.appendChild el (text (arrows (": " ^ String.concat "\n  " (String.split_on_char '\n' shown))))
+    end;
     begin match ev.outside with
       | Some shown -> ignore (draw_parts st (add "shown") (called ev (after_text "= " shown)))
       | None when ev.rest <> None -> Dom.appendChild (add "note pending") (text "Evaluating")
@@ -3333,7 +3492,7 @@ let rec continue_later st ev =
           st.drawing <- true;
           Fun.protect ~finally:(fun () -> st.drawing <- false) (fun () ->
               List.iter (fun (path, el) -> fill_slot st ev path el) !slot_elements;
-              place_values ();
+              ignore (place_values ());
               if !tab = Value_tab then draw_result st a;
               refocus focused)
         end;
@@ -3544,7 +3703,10 @@ and draw_now st =
     ctx.unders <- [under]
   end;
   let pending = ref [] in
+  let around c = if grouped st [] > 0 then Dom.appendChild first (code (String.make (grouped st []) c)) in
+  around '(';
   Dom.appendChild first (render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root);
+  around ')';
   if typed_after st [] then begin
     ctx.placed <- true;
     Dom.appendChild first (text " ");
@@ -3590,11 +3752,22 @@ and draw_now st =
       end
       else top :: tops)
       [] (List.rev !slot_elements));
-  (* The types are named by those shown *)
-  evaluation.types <-
-    List.map (fun (path, (_, items)) -> path, items) (type_items ~hidden:(!covered @ !merged) program);
+  (* The types are named by those shown, and laid out in the room beside
+     the program, or under it, for those that go there *)
+  let beside, under = slot_widths () in
+  let types moved =
+    evaluation.types <-
+      List.map (fun (path, (_, items)) -> path, items)
+        (type_items ~hidden:(!covered @ !merged) program
+           ~width:(fun path depth -> if List.mem path moved then under else beside depth))
+  in
+  types [];
   List.iter (fun (path, els) -> fill_slot st evaluation path els) !slot_elements;
-  place_values ();
+  let moved = place_values () in
+  if moved <> [] then begin
+    types moved;
+    List.iter (fun path -> Option.iter (fill_slot st evaluation path) (List.assoc_opt path !slot_elements)) moved
+  end;
   (* The document picked beside the program, or that the part picked is in
      or has in it, drawn whole under the program, since beside it there's
      only a line *)

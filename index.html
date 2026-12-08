@@ -72,7 +72,7 @@
     #editor { display: inline-block; position: relative; vertical-align: top;
               max-width: calc(100% - 44ch); white-space: pre-wrap; overflow-wrap: anywhere;
               min-width: 1ch; min-height: 1.6em; }
-    @container (width < 84ch) { #editor { max-width: 100%; } }
+    @container (width < 84ch) { #editor { max-width: 100%; } .cell { max-width: 100cqw; } }
     @property --wrap { syntax: "<length>"; inherits: true; initial-value: 0px; }
     /* The room right of the program, for what's beside it, as last drawn */
     @property --room { syntax: "<length>"; inherits: true; initial-value: 0px; }
@@ -178,8 +178,12 @@
     .indent { padding-left: 2ch; }
     .problem.indent { margin-left: 2ch; padding-left: 8px; }
     .problem.warning { border-left-color: var(--warning); background: var(--warning-bg); color: var(--warning); }
-    /* The text typed in place of a node, which grows as it's typed */
-    .cell { display: inline-block; min-width: 1ch; vertical-align: top; white-space: pre-wrap;
+    /* The text typed in place of a node, which grows as it's typed. It's as
+       wide as its text, rather than its line's box, which is narrower than
+       its first line by the indent of what wraps, up to the room the
+       program has. */
+    .cell { display: inline-block; width: max-content; max-width: calc(100cqw - 44ch);
+            min-width: 1ch; vertical-align: top; white-space: pre-wrap;
             outline: none; border-radius: 3px; background: var(--hover);
             box-shadow: inset 0 -1px var(--dim); }
     #output { white-space: pre-wrap; background: var(--panel); padding: 6px 12px;

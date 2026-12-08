@@ -536,13 +536,64 @@ module Type = struct
     go abs.repr view;
     List.map snd !found
 
+  (* A type shown as a stream of text, with groups that are drawn on one
+     line if they fit, or else broken, a part to a line, lined up under
+     where the group starts, and the spans of the parts *)
+  type layout =
+    | Text of string
+    | Open
+    | Close
+    (* What separates parts, [flat] within a line, or [broken], after a line
+       break if [newline] *)
+    | Sep of {flat : string; broken : string; newline : bool}
+    | Start of int list
+    | Stop of int list
+
+  (* The text of [items] laid out in [width] columns, each text taking up
+     the columns [measure] says, and the spans of their parts. What doesn't
+     fit, even broken, goes past it. *)
+  let lay_out ?(measure = String.length) width items =
+    let items = Array.of_list items in
+    let n = Array.length items in
+    (* Each group's width on one line *)
+    let flat = Array.make n 0 in
+    let opens = ref [] in
+    Array.iteri (fun i item ->
+        let len = match item with Text t -> measure t | Sep {flat; _} -> measure flat | _ -> 0 in
+        List.iter (fun o -> flat.(o) <- flat.(o) + len) !opens;
+        match item with
+        | Open -> opens := i :: !opens
+        | Close -> opens := List.tl !opens
+        | _ -> ())
+      items;
+    let buf = Buffer.create 64 and spans = ref [] and starts = ref [] in
+    let col = ref 0 and groups = ref [] in
+    let add t = Buffer.add_string buf t; col := !col + measure t in
+    Array.iteri (fun i item ->
+        match item, !groups with
+        | Text t, _ -> add t
+        | Open, _ -> groups := (flat.(i) > width - !col, !col) :: !groups
+        | Close, _ -> groups := List.tl !groups
+        | Sep {broken; newline; _}, (true, indent) :: _ ->
+          if newline then begin Buffer.add_char buf '\n'; col := 0; add (String.make indent ' ') end;
+          add broken
+        | Sep {flat; _}, _ -> add flat
+        | Start path, _ -> starts := (path, Buffer.length buf) :: !starts
+        | Stop path, _ -> spans := (path, (List.assoc path !starts, Buffer.length buf)) :: !spans)
+      items;
+    Buffer.contents buf, !spans
+
   (* A variable that appears once is shown as `*`, or a row variable as
      nothing after `..`, since its name would say nothing. So the variables
      are counted first, then shown. Types shown all together share their
      variables' names, and a variable appears once if it does in all of
-     them. Each comes with the spans of its parts, by their paths. *)
-  let show_all_spans tys =
-    let buf = Buffer.create 32 in
+     them. Each comes with the spans of its parts, by their paths, and is
+     laid out in its width in [widths], if it has one, as [measure]
+     measures text. *)
+  let show_all_spans ?measure ?(widths = []) tys =
+    let items = ref [] in
+    let emit item = items := item :: !items in
+    let add t = emit (Text t) in
     let count = ref 0 and vars = ref [] and recs = ref [] in
     let uses = ref [] and counting = ref true in
     let next () =
@@ -551,24 +602,41 @@ module Type = struct
       if n < 26 then Printf.sprintf "'%c" (Char.chr (97 + n))
       else Printf.sprintf "'t%i" n
     in
+    (* Parts between brackets, which broken go a part to a line, each after
+       the separator, with the closing bracket on a line of its own *)
+    let bracketed opening closing each parts =
+      if parts = [] then add (opening ^ closing)
+      else begin
+        emit Open;
+        add opening;
+        emit (Sep {flat = ""; broken = " "; newline = false});
+        List.iteri (fun i part ->
+            if i <> 0 then emit (Sep {flat = ", "; broken = ", "; newline = true});
+            each part)
+          parts;
+        emit (Sep {flat = ""; broken = ""; newline = true});
+        add closing;
+        emit Close
+      end
+    in
     (* Each type within one shown is a part of the one it's shown within,
        numbered in order, with its span *)
-    let spans = ref [] and within = ref None in
+    let within = ref None in
     let rec go ty =
       let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
-      let outer = !within and start = Buffer.length buf in
+      let outer = !within in
       within := Some (path, ref 0);
+      emit (Start path);
       shape ty;
-      within := outer;
-      if not !counting then spans := (path, (start, Buffer.length buf)) :: !spans
+      emit (Stop path);
+      within := outer
 
     and shape ty =
       match (prune ty).shape with
       | Var {contents = Unbound {id; _}} when !counting ->
         let n = Option.value (List.assoc_opt id !uses) ~default:0 in
         uses := (id, n + 1) :: List.remove_assoc id !uses
-      | Var {contents = Unbound {id; _}} when List.assoc_opt id !uses = Some 1 ->
-        Buffer.add_char buf '*'
+      | Var {contents = Unbound {id; _}} when List.assoc_opt id !uses = Some 1 -> add "*"
       | Var {contents = Unbound {id; _}} ->
         let name =
           match List.assoc_opt id !vars with
@@ -578,65 +646,73 @@ module Type = struct
             vars := (id, name) :: !vars;
             name
         in
-        Buffer.add_string buf name
+        add name
       | Var {contents = Link _} -> assert false
-      | Error _ -> Buffer.add_string buf "<error>"
+      | Error _ -> add "<error>"
 
       | Rigid {abs; view} ->
-        Buffer.add_string buf abs.name;
+        add abs.name;
         begin match args abs view with
           | [] -> ()
           | args ->
-            Buffer.add_char buf '(';
-            List.iteri (fun i ty -> if i <> 0 then Buffer.add_string buf ", "; go ty) args;
-            Buffer.add_char buf ')'
+            add "(";
+            List.iteri (fun i ty -> if i <> 0 then add ", "; go ty) args;
+            add ")"
         end
 
-      | Tuple items ->
-        Buffer.add_char buf '(';
-        List.iteri (fun i ty -> if i <> 0 then Buffer.add_string buf ", "; go ty) items;
-        Buffer.add_char buf ')'
+      | Tuple items -> bracketed "(" ")" go items
 
       | Record r ->
-        Buffer.add_char buf '{';
-        row `Record Fun.id (fun name ty -> Printf.bprintf buf "%s : " name; go ty) r;
-        Buffer.add_char buf '}'
+        row `Record "{" "}" Fun.id (fun name ty -> add (name ^ " : "); go ty) r
 
       | Variant r ->
-        Buffer.add_char buf '[';
-        row `Variant (fun tag -> "#" ^ tag) (fun tag payload ->
-            Printf.bprintf buf "#%s" tag;
+        row `Variant "[" "]" (fun tag -> "#" ^ tag) (fun tag payload ->
+            add ("#" ^ tag);
             match (prune payload).shape with
             | Tuple [] -> ()
-            | _ -> Buffer.add_char buf ' '; atom payload)
-          r;
-        Buffer.add_char buf ']'
+            | _ -> add " "; atom payload)
+          r
 
       (* Only within a row, but shown alone where they're why rows don't unify *)
       | Present ty -> go ty
-      | Absent -> Buffer.add_string buf "absent"
+      | Absent -> add "absent"
 
-      | Function fn ->
-        atom fn.input;
-        Buffer.add_string buf " -> ";
-        if fn.exists <> [] then
-          Printf.bprintf buf "exists %s. "
-            (String.concat ", " (List.map (fun abs -> abs.name) fn.exists));
-        go fn.output
+      (* A function's parameters and its result, broken a step to a line *)
+      | Function {input; exists; output} ->
+        emit Open;
+        let rec steps input exists output =
+          atom input;
+          emit (Sep {flat = " -> "; broken = "-> "; newline = true});
+          if exists <> [] then
+            add (Printf.sprintf "exists %s. " (String.concat ", " (List.map (fun abs -> abs.name) exists)));
+          match (prune output).shape with
+          | Function fn when exists = [] ->
+            (* The rest is a part of its own, though it's on these lines *)
+            let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
+            let outer = !within in
+            within := Some (path, ref 0);
+            emit (Start path);
+            steps fn.input fn.exists fn.output;
+            emit (Stop path);
+            within := outer
+          | _ -> go output
+        in
+        steps input exists output;
+        emit Close
 
       | Recurs r ->
         match List.assq_opt r !recs with
-        | Some name -> Buffer.add_string buf name
+        | Some name -> add name
         | None ->
           let cyclic = contains (function Recurs r' -> r' == r | _ -> false) r.body in
           let name = if cyclic then next () else "_" in
           recs := (r, name) :: !recs;
-          Buffer.add_string buf "rec ";
+          add "rec ";
           begin match (prune r.index).shape with
-            | Rigid {abs; _} -> Printf.bprintf buf "[%s] " abs.name
+            | Rigid {abs; _} -> add (Printf.sprintf "[%s] " abs.name)
             | _ -> ()
           end;
-          Printf.bprintf buf "%s. " name;
+          add (Printf.sprintf "%s. " name);
           go r.body
 
     (* A type where it's a part of what's around it, like a parameter or a
@@ -648,15 +724,16 @@ module Type = struct
         | Recurs r -> not (List.mem_assq r !recs)
         | _ -> false
       in
-      if open_ended then Buffer.add_char buf '(';
+      if open_ended then add "(";
       go ty;
-      if open_ended then Buffer.add_char buf ')'
+      if open_ended then add ")"
 
-    (* A row's fields, each shown by [present] if it's present, as `-name` if
-       it's absent, or as `name?` if it's a flag, with the flag's name after
-       if it appears more than once. Without a rest, those absent aren't
-       shown, since those not listed are absent too. *)
-    and row kind label present r =
+    (* A row's fields, between brackets, each shown by [present] if it's
+       present, as `-name` if it's absent, or as `name?` if it's a flag,
+       with the flag's name after if it appears more than once. Without a
+       rest, those absent aren't shown, since those not listed are absent
+       too. *)
+    and row kind opening closing label present r =
       let fields, rest = flatten kind r in
       let fields =
         List.fold_left (fun acc (name, field) ->
@@ -664,30 +741,34 @@ module Type = struct
             if List.mem_assoc name acc || absent then acc else acc @ [name, field])
           [] fields
       in
-      List.iteri (fun i (name, field) ->
-          if i <> 0 then Buffer.add_string buf ", ";
-          match (prune field).shape with
-          | Present ty -> present name ty
-          | Absent -> Printf.bprintf buf "-%s" (label name)
-          | Var {contents = Unbound {id; _}} ->
-            Printf.bprintf buf "%s?" (label name);
-            if !counting || List.assoc_opt id !uses <> Some 1 then shape field
-          | _ -> Printf.bprintf buf "%s : " (label name); go field)
-        fields;
-      Option.iter (fun rest ->
-          if fields <> [] then
-            Buffer.add_string buf ", ";
-          Buffer.add_string buf "..";
-          match rest.shape with
-          | Var {contents = Unbound {id; _}} when not !counting && List.assoc_opt id !uses = Some 1 -> ()
-          | _ -> go rest)
-        rest
+      let field (name, field) =
+        match (prune field).shape with
+        | Present ty -> present name ty
+        | Absent -> add ("-" ^ label name)
+        | Var {contents = Unbound {id; _}} ->
+          add (label name ^ "?");
+          if !counting || List.assoc_opt id !uses <> Some 1 then shape field
+        | _ -> add (label name ^ " : "); go field
+      in
+      let tail rest =
+        add "..";
+        match rest.shape with
+        | Var {contents = Unbound {id; _}} when not !counting && List.assoc_opt id !uses = Some 1 -> ()
+        | _ -> go rest
+      in
+      bracketed opening closing (function `Field f -> field f | `Rest r -> tail r)
+        (List.map (fun f -> `Field f) fields @ List.map (fun r -> `Rest r) (Option.to_list rest))
     in
     List.iter (fun ty -> recs := []; go ty) tys;
     counting := false;
     count := 0;
     vars := [];
-    List.map (fun ty -> Buffer.clear buf; recs := []; spans := []; go ty; Buffer.contents buf, !spans) tys
+    List.mapi (fun i ty ->
+        items := [];
+        recs := [];
+        go ty;
+        lay_out ?measure (Option.value (List.nth_opt widths i) ~default:max_int) (List.rev !items))
+      tys
 
   let show_all tys = List.map fst (show_all_spans tys)
   let show ty = List.hd (show_all [ty])
