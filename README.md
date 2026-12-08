@@ -53,7 +53,9 @@ flags: each is present, with a type, or absent, or a flag - a variable for eithe
 row doesn't list are its row variable's, or absent if it has none, so `{x : 'a}` has
 nothing but `x`. An absent field is written `-x`, or `-#tag`, and a flag `x?` or `#tag?`,
 with the flag's name after if it appears more than once, as in `#tag?'p`; a flag is the
-same kind of variable as a type's, but a variable can't be both. So `{x = c, ..r}` takes
+same kind of variable as a type's, but a variable can't be both. A flag that appears once,
+in a row whose rest appears once, isn't shown, since the rest could have that field anyway:
+`[#a, #b?, ..]` is shown as `[#a, ..]`. So `{x = c, ..r}` takes
 `r : {x?, ..'rest}` to `{x : 'a, ..'rest}`. Only unification is involved - no subtyping
 or constraints - so a flag becomes present or absent wherever it's used as one.
 

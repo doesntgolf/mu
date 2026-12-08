@@ -732,13 +732,25 @@ module Type = struct
        present, as `-name` if it's absent, or as `name?` if it's a flag,
        with the flag's name after if it appears more than once. Without a
        rest, those absent aren't shown, since those not listed are absent
-       too. *)
+       too. With a rest that appears once, nor are flags that appear once,
+       since the rest could have those fields anyway. *)
     and row kind opening closing label present r =
       let fields, rest = flatten kind r in
+      let once ty =
+        match ty.shape with
+        | Var {contents = Unbound {id; _}} -> not !counting && List.assoc_opt id !uses = Some 1
+        | _ -> false
+      in
       let fields =
         List.fold_left (fun acc (name, field) ->
-            let absent = match (prune field).shape with Absent -> rest = None | _ -> false in
-            if List.mem_assoc name acc || absent then acc else acc @ [name, field])
+            let field = prune field in
+            let hidden =
+              match field.shape with
+              | Absent -> rest = None
+              | Var _ -> once field && Option.fold ~none:false ~some:once rest
+              | _ -> false
+            in
+            if List.mem_assoc name acc || hidden then acc else acc @ [name, field])
           [] fields
       in
       let field (name, field) =
