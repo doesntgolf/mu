@@ -382,14 +382,10 @@ let utf8 =
 	{of_bytes, bytes, append, read, show}
 in
 
-; Builders, for `with`: an optional value, and a value or the error
-; that stopped it
-let option = {
-	bind x k = x [#some a -> k a, #none -> #none],
-	pure a = #some a
-} in
+; A builder, for `with`: a value, #ok a, or whatever else stopped it, like
+; #none or #error e, which is passed on as it is
 let result = {
-	bind x k = x [#ok a -> k a, #error e -> #error e],
+	bind x k = x [#ok a -> k a, other -> other],
 	pure a = #ok a
 } in
 
@@ -398,6 +394,6 @@ let doc = {show d = #doc d} in
 
 {
 	nat, byte, bytes, utf8, positive, int, rational,
-	option, result, doc
+	result, doc
 }
 |}

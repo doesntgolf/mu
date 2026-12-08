@@ -1,0 +1,1 @@
+the [#p [#ok 'a, #q, ..'b], #q] -> [#ok ('a, 'a), #q, ..'b] <function>

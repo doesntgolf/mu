@@ -11,7 +11,12 @@ module Annot = struct
     | Function of t * t (* A -> B *)
     | Rec of string * t
 
-  and row = {fields : (string * t) list; rest : t option}
+  and row = {fields : (string * field) list; rest : t option}
+
+  and field =
+      Present of t (* `name : T`, or `#tag T` *)
+    | Absent (* `-name`, or `-#tag` *)
+    | Flag of string option (* `name?`, or `name?'p`, maybe present *)
 end
 
 (* What a literal says *)
@@ -308,7 +313,13 @@ module Type = struct
     (* The type of a node with a type error, which unifies with anything, so
        one error doesn't lead to others *)
     | Error of error
+    (* A row's field, which is present with a type, or absent, or a variable
+       for either: a flag, whose presence isn't known yet *)
+    | Present of t
+    | Absent
 
+  (* A row has a field for every name. Those not listed are the rest's, a
+     row variable, or absent, without a rest. *)
   and row = {fields : (string * t) list; rest : t option}
 
   and error =
@@ -329,6 +340,7 @@ module Type = struct
     | Too_many_arguments of {given : int; takes : int} (* a function applied to more than it takes *)
     | No_builder of string (* a bind or pure, outside any `with`, by the builder's field it uses *)
     | Unknown_type of string
+    | Flag_and_type of string (* an annotation's variable, as both a field's flag and a type *)
     | Not_positive of string (* a recursive type's variable, where it can't be *)
     | Not_constant of string (* a notation's variable, which isn't known before running *)
     | Unreadable of string (* a literal, which its notation reads as this instead *)
@@ -413,8 +425,12 @@ module Type = struct
     {name; id = !counter; fun_level = !fun_level; repr}
 
   let tuple items = make (Tuple items)
-  let record ?rest fields = make (Record {fields; rest})
-  let variant ?rest fields = make (Variant {fields; rest})
+  let present ty = make (Present ty)
+  let absent () = make Absent
+  (* Records and variants with [fields] present, given their types *)
+  let presents = List.map (fun (name, ty) -> name, present ty)
+  let record ?rest fields = make (Record {fields = presents fields; rest})
+  let variant ?rest fields = make (Variant {fields = presents fields; rest})
   let func ?(exists = []) input output = make (Function {input; exists; output})
   let rigid name repr = make (Rigid {abs = abstract name repr; view = repr})
   let error problem = make (Error problem)
@@ -444,14 +460,29 @@ module Type = struct
   (* A type of [kind] with [row] *)
   let of_row kind row = make (match kind with `Record -> Record row | `Variant -> Variant row)
 
-  (* A row's fields through bound row variables, and the rest. Fields repeat
-     where a record extends another. *)
+  (* A row's fields through bound row variables, and the rest. A field can
+     repeat, where a row variable is used with different fields listed
+     before it, and the repeats agree. *)
   let rec flatten kind {fields; rest} =
     match Option.bind rest (row_of kind) with
     | Some r ->
       let more, rest = flatten kind r in
       fields @ more, rest
     | None -> fields, Option.map prune rest
+
+  (* A field's type, if it's present *)
+  let payload field =
+    match (prune field).shape with
+    | Present ty -> Some ty
+    | _ -> None
+
+  (* A row's present fields, each once, with their types *)
+  let members kind row =
+    List.fold_left (fun acc (name, field) ->
+        match payload field with
+        | Some ty when not (List.mem_assoc name acc) -> acc @ [name, ty]
+        | _ -> acc)
+      [] (fst (flatten kind row))
 
   (* Visits each node, following each cycle once *)
   let iter f ty =
@@ -470,6 +501,7 @@ module Type = struct
         go r.index;
         go r.body
       | Rigid r -> go r.view
+      | Present ty -> go ty
       | _ -> ()
     in
     go ty
@@ -498,6 +530,7 @@ module Type = struct
         go r1.index r2.index;
         go r1.body r2.body
       | Rigid r1, Rigid r2 -> go r1.view r2.view
+      | Present a, Present b -> go a b
       | _ -> ()
     in
     go abs.repr view;
@@ -566,24 +599,22 @@ module Type = struct
 
       | Record r ->
         Buffer.add_char buf '{';
-        row `Record (List.iteri (fun i (name, ty) ->
-            if i <> 0 then Buffer.add_string buf ", ";
-            Printf.bprintf buf "%s : " name;
-            go ty))
-          r;
+        row `Record Fun.id (fun name ty -> Printf.bprintf buf "%s : " name; go ty) r;
         Buffer.add_char buf '}'
 
       | Variant r ->
         Buffer.add_char buf '[';
-        row `Variant (List.iteri (fun i (tag, payload) ->
-            if i <> 0 then
-              Buffer.add_string buf ", ";
+        row `Variant (fun tag -> "#" ^ tag) (fun tag payload ->
             Printf.bprintf buf "#%s" tag;
             match (prune payload).shape with
             | Tuple [] -> ()
-            | _ -> Buffer.add_char buf ' '; atom payload))
+            | _ -> Buffer.add_char buf ' '; atom payload)
           r;
         Buffer.add_char buf ']'
+
+      (* Only within a row, but shown alone where they're why rows don't unify *)
+      | Present ty -> go ty
+      | Absent -> Buffer.add_string buf "absent"
 
       | Function fn ->
         atom fn.input;
@@ -621,14 +652,28 @@ module Type = struct
       go ty;
       if open_ended then Buffer.add_char buf ')'
 
-    and row kind show_items r =
+    (* A row's fields, each shown by [present] if it's present, as `-name` if
+       it's absent, or as `name?` if it's a flag, with the flag's name after
+       if it appears more than once. Without a rest, those absent aren't
+       shown, since those not listed are absent too. *)
+    and row kind label present r =
       let fields, rest = flatten kind r in
       let fields =
-        List.fold_left (fun acc (name, ty) ->
-            if List.mem_assoc name acc then acc else acc @ [name, ty])
+        List.fold_left (fun acc (name, field) ->
+            let absent = match (prune field).shape with Absent -> rest = None | _ -> false in
+            if List.mem_assoc name acc || absent then acc else acc @ [name, field])
           [] fields
       in
-      show_items fields;
+      List.iteri (fun i (name, field) ->
+          if i <> 0 then Buffer.add_string buf ", ";
+          match (prune field).shape with
+          | Present ty -> present name ty
+          | Absent -> Printf.bprintf buf "-%s" (label name)
+          | Var {contents = Unbound {id; _}} ->
+            Printf.bprintf buf "%s?" (label name);
+            if !counting || List.assoc_opt id !uses <> Some 1 then shape field
+          | _ -> Printf.bprintf buf "%s : " (label name); go field)
+        fields;
       Option.iter (fun rest ->
           if fields <> [] then
             Buffer.add_string buf ", ";
@@ -674,6 +719,7 @@ module Type = struct
     | No_builder field ->
       (if String.equal field "bind" then "`let p <- e`" else "`pure`") ^ " must be within a `with`, which gives its builder"
     | Unknown_type name -> "unknown type " ^ name
+    | Flag_and_type name -> "'" ^ name ^ " is both whether a field is present, after `?`, and a type"
     | Not_positive _ -> "recursive type is not strictly positive"
     | Not_constant name ->
       name ^ " isn't known until the program runs, so it can't be a notation"
@@ -700,6 +746,7 @@ module Type = struct
       | Variant r -> like (Variant (row r))
       | Tuple items -> like (Tuple (List.map go items))
       | Function fn -> like (Function {fn with input = go fn.input; output = go fn.output})
+      | Present ty -> like (Present (go ty))
       | Recurs r ->
         begin match List.assq_opt r !recs with
           | Some copy -> copy
@@ -800,6 +847,7 @@ module Type = struct
       | Recurs r when not (List.exists (fun (r', p) -> r' == r && p = positive) !seen) ->
         seen := (r, positive) :: !seen;
         go positive r.index || go positive r.body
+      | Present ty -> go positive ty
       | _ -> false
     in
     go true ty
@@ -852,6 +900,7 @@ module Type = struct
         go guarded positive r.index;
         go true positive r.body
       | Rigid r -> go false false r.view
+      | Present ty -> go guarded positive ty
       | _ -> ()
     in
     go false true ty;
@@ -933,6 +982,8 @@ module Type = struct
           let args1 = args r1.abs r1.view and args2 = args r2.abs r2.view in
           if List.compare_lengths args1 args2 <> 0 then mismatch a b;
           List.iter2 go args1 args2
+        | Present t1, Present t2 -> go t1 t2
+        | Absent, Absent -> ()
         | _ -> mismatch a b
 
     (* Binds the variable [v] of the type [var] to [ty], whose notes become
@@ -981,22 +1032,26 @@ module Type = struct
     and rows kind r1 r2 =
       let f1, rest1 = fields kind r1 in
       let f2, rest2 = fields kind r2 in
-      List.iter (fun (name, ty) -> Option.iter (go ty) (List.assoc_opt name f2)) f1;
+      let missing name = raise (Fail ((match kind with `Record -> "no field ." | `Variant -> "no tag #") ^ name)) in
+      let field name f1 f2 =
+        match (prune f1).shape, (prune f2).shape with
+        | Present _, Absent | Absent, Present _ -> missing name
+        | _ -> go f1 f2
+      in
+      List.iter (fun (name, f) -> Option.iter (field name f) (List.assoc_opt name f2)) f1;
       let extra fs others = List.filter (fun (name, _) -> not (List.mem_assoc name others)) fs in
       let extra1 = extra f1 f2 and extra2 = extra f2 f1 in
-      let missing = function
-        | [] -> ()
-        | (name, _) :: _ ->
-          raise (Fail ((match kind with `Record -> "no field ." | `Variant -> "no tag #") ^ name))
-      in
+      (* Fields a row without a rest doesn't list are absent *)
+      let absents = List.iter (fun (name, f) -> field name f (absent ())) in
       match rest1, rest2 with
-      | Some {shape = Var v1; _}, Some {shape = Var v2; _} when v1 == v2 -> missing extra1; missing extra2
+      | Some {shape = Var v1; _}, Some {shape = Var v2; _} when v1 == v2 ->
+        List.iter (fun (name, _) -> missing name) (extra1 @ extra2)
       | _ ->
         let tail = if Option.is_some rest1 && Option.is_some rest2 then Some (fresh ()) else None in
         let extend rest extra =
           match rest with
           | Some rest -> go rest (of_row kind {fields = extra; rest = tail})
-          | None -> missing extra
+          | None -> absents extra
         in
         extend rest1 extra2;
         extend rest2 extra1
@@ -1012,19 +1067,22 @@ module Type = struct
     | Ok () -> List.iter (fun undo -> undo ()) !trail; true
     | Error _ -> false
 
-  (* A variant row's tags with their payloads, and its tail variable if it's
-     open, which identifies the row *)
+  (* A variant row's tags, each once, with their fields, and its tail
+     variable if it's open, which identifies the row *)
   let tags ty =
     let ty = prune ty in
     match ty.shape with
     | Variant r ->
       let fields, rest = flatten `Variant r in
+      let fields = List.fold_left (fun acc (tag, field) ->
+          if List.mem_assoc tag acc then acc else acc @ [tag, prune field]) [] fields in
       fields, (match rest with Some ({shape = Var _; _} as tail) -> Some tail | _ -> None)
     | Var _ -> [], Some ty
     | _ -> [], None
 
-  (* Closes a variant row by its tail, so it can't take more tags *)
-  let close tail = ignore (unify tail (variant []))
+  (* Closes a variant row by its tail, so it can't take more tags, or a tag
+     by its flag, so it's absent *)
+  let close (var, kind) = ignore (unify var (match kind with `Tail -> variant [] | `Flag -> absent ()))
 
   (* Typed programs. [ty] is an error if the node has one, which makes it
      evaluate to a hole, and [loc] is where it is, in whatever the program
@@ -1059,41 +1117,46 @@ module Type = struct
     in
     List.exists has pats
 
+  (* A wildcard in place of a pattern *)
+  let wild (p : _ pat) = {p with pat = Wildcard; ty = unit ()}
+
+  (* The type a pattern of type [ty] matches against: under `the t`, t's
+     underlying type *)
+  let rec row_type ty =
+    match (prune ty).shape with
+    | Rigid r -> row_type r.view
+    | _ -> ty
+
+  (* Record patterns' field names in order of first appearance *)
+  let names fieldss =
+    List.fold_left (fun acc fields ->
+        acc @ List.filter (fun name -> not (List.mem name acc)) (List.map fst fields))
+      [] fieldss
+
   (* The problem, if patterns aren't exhaustive, following Maranget's
-     usefulness algorithm. Closes the open variant rows they must close to
-     be: those a match can't be exhaustive without, even with every other row
-     closed. Closing a row only removes values, so if closing just those isn't
-     enough, there's no single least choice of rows to close, and it's
-     ambiguous.
+     usefulness algorithm. Closes the open variant rows and flagged tags
+     they must close to be, making the tags absent: those a match can't be
+     exhaustive without, even with every other row and tag closed. Closing
+     only removes values, so if closing just those isn't enough, there's no
+     single least choice of rows and tags to close, and it's ambiguous.
 
      Literals are only known once they're read, when [read] gives the
      patterns they're read as. Until then, they're wildcards, which match
      whatever they'd be read as, so what's missing then is missing anyway,
      and the rows closed then are needed anyway. Once they're read, checking
-     is done, so no more rows can be closed. *)
-  let exhaustive ?read (pats : _ pat list) =
-    (* A wildcard in place of a pattern *)
-    let wild (p : _ pat) = {p with pat = Wildcard; ty = unit ()} in
-    let rec row_type ty =
-      match (prune ty).shape with
-      | Rigid r -> row_type r.view (* under `the t`, matching t's underlying type *)
-      | _ -> ty
-    in
-    (* Field names in order of first appearance *)
-    let names fieldss =
-      List.fold_left (fun acc fields ->
-          acc @ List.filter (fun name -> not (List.mem name acc)) (List.map fst fields))
-        [] fieldss
-    in
+     is done, so no more rows can be closed.
+
+     This finds a value, as text, that no pattern matches, treating the
+     open variant rows and flagged tags [closed] picks as closed, and
+     collecting those it comes across into [found]. *)
+  let missing_value ?read found closed (pats : _ pat list) =
     let show_fields names ws =
       String.concat ", " (List.map (fun (name, w) -> name ^ " = " ^ w) (List.combine names ws))
     in
     (* A value as a payload, in parentheses if it's more than one part *)
     let atom w = if String.contains w ' ' && w.[0] <> '(' && w.[0] <> '{' || w.[0] = '&' then "(" ^ w ^ ")" else w in
-    (* Finds a value, as text, that no row matches, treating the open variant
-       rows [closed] picks as closed, and collecting the open rows into [found] *)
-    let found = ref [] in
-    let rec go closed n rows =
+    (* A value, as text, that no row matches *)
+    let rec go n rows =
       let rec expand = function
         | {pat = Or (p, q); _} :: rest -> expand (p :: rest) @ expand (q :: rest)
         | {pat = As (p, _); _} :: rest -> expand (p :: rest)
@@ -1122,13 +1185,13 @@ module Type = struct
               rows
           in
           Option.map (fun w -> rebuild (List.take k w) :: List.drop k w)
-            (go closed (k + n - 1) rows)
+            (go (k + n - 1) rows)
         in
         let fields_of p names fields =
           List.map (fun name -> Option.value (List.assoc_opt name fields) ~default:(wild p)) names
         in
         match List.find_opt (fun p -> not (is_wild p)) heads with
-        | None -> Option.map (fun w -> "_" :: w) (go closed (n - 1) (List.map List.tl rows))
+        | None -> Option.map (fun w -> "_" :: w) (go (n - 1) (List.map List.tl rows))
 
         | Some {pat = Roll _; _} ->
           specialize 1 (function {pat = Roll p; _} -> Some [p] | _ -> None)
@@ -1151,8 +1214,19 @@ module Type = struct
 
         | Some p ->
           let tags, tail = tags (row_type p.ty) in
-          Option.iter (fun v -> if not (List.memq v !found) then found := !found @ [v]) tail;
+          let closable kind v = if not (List.mem_assq v !found) then found := !found @ [v, kind] in
+          Option.iter (closable `Tail) tail;
           let open_ = match tail with Some v -> not (closed v) | None -> false in
+          (* The tags it can be, with their payloads: those present, and
+             those with flags, unless they're closed, with their flags in
+             place of the payloads, which aren't known *)
+          let tags = List.filter_map (fun (tag, field) ->
+              match field.shape with
+              | Present payload -> Some (tag, payload)
+              | Var _ -> closable `Flag field; if closed field then None else Some (tag, field)
+              | _ -> None)
+              tags
+          in
           let seen = List.filter_map (function
               | {pat = Variant (tag, _); _} -> Some tag
               | _ -> None)
@@ -1171,7 +1245,7 @@ module Type = struct
                  | [], _ -> tag)
           in
           let complete = not open_ && List.for_all (fun (tag, _) -> List.mem tag seen) tags in
-          let default () = go closed (n - 1) (List.filter_map (function
+          let default () = go (n - 1) (List.filter_map (function
               | p :: rest when is_wild p -> Some rest
               | _ -> None)
               rows)
@@ -1182,13 +1256,170 @@ module Type = struct
             | Some w when open_ -> Some ("_" :: w) (* any other tag *)
             | Some _ -> List.find_map case tags
     in
-    let missing closed = Option.map List.hd (go closed 1 (List.map (fun p -> [p]) pats)) in
+    Option.map List.hd (go 1 (List.map (fun p -> [p]) pats))
+
+  (* A pattern's alternatives, through `or`, `as` and `the` *)
+  let rec alternatives (p : _ pat) =
+    match p.pat with
+    | Or (p, q) -> alternatives p @ alternatives q
+    | As (p, _) -> alternatives p
+    | The (_, q) when not (is_error p.ty) -> alternatives q
+    | _ -> [p]
+
+  (* A variant row's fields, each once, and the rest *)
+  let distinct r =
+    let fields, rest = flatten `Variant r in
+    List.fold_left (fun acc (tag, field) -> if List.mem_assoc tag acc then acc else acc @ [tag, field]) [] fields,
+    rest
+
+  (* Whether [q] matches a value none of the [earlier] patterns do, by
+     Maranget's usefulness algorithm. It errs towards yes: open rows and
+     flagged tags are taken to have more values, a literal in [q] is a
+     wildcard, and an earlier pattern with a literal or an error matches
+     nothing. *)
+  let useful (earlier : _ pat list) q =
+    let rec erroneous (p : _ pat) = is_error p.ty || List.exists erroneous (Pat.parts p.pat) in
+    let is_wild (p : _ pat) = match p.pat with Var _ | Wildcard | Literal _ -> true | _ -> is_error p.ty in
+    let rec expand = function
+      | {pat = Or (p, q); _} :: rest -> expand (p :: rest) @ expand (q :: rest)
+      | {pat = As (p, _); _} :: rest -> expand (p :: rest)
+      | {pat = The (_, p); ty; _} :: rest when not (is_error ty) -> expand (p :: rest)
+      | row -> [row]
+    in
+    let rec go rows q =
+      match List.concat_map expand rows, q with
+      | rows, [] -> rows = []
+      | [], _ -> true
+      | rows, q -> List.exists (fun q -> head rows (List.hd q) (List.tl q)) (expand q)
+    (* With [q1] at the head of [q], rather than [q] *)
+    and head rows q1 q =
+      let heads = List.map List.hd rows in
+      let specialize k sub = List.filter_map (function
+          | p :: rest when is_wild p -> Some (List.init k (fun _ -> wild p) @ rest)
+          | p :: rest -> Option.map (fun ps -> ps @ rest) (sub p)
+          | [] -> None)
+          rows
+      in
+      let fields_of p names fields =
+        List.map (fun name -> Option.value (List.assoc_opt name fields) ~default:(wild p)) names
+      in
+      let records = List.filter_map (function {pat = Record {fields; _}; _} -> Some fields | _ -> None) in
+      match q1.pat with
+      | _ when is_wild q1 ->
+        (* As each constructor the rows' heads could be, or if they don't
+           cover them all, one none of them is *)
+        begin match List.find_opt (fun p -> not (is_wild p)) heads with
+          | None -> go (List.map List.tl rows) q
+          | Some ({pat = Roll _ | Tuple _ | Record _; _} as p) ->
+            let like = match p.pat with
+              | Roll _ -> Pat.Roll (wild q1)
+              | Tuple ps -> Tuple (List.map (fun _ -> wild q1) ps)
+              | _ -> Record {fields = []; rest = true}
+            in
+            head rows {q1 with pat = like} q
+          | Some p ->
+            let tags, tail = tags (row_type p.ty) in
+            let tags = List.filter_map (fun (tag, field) ->
+                match field.shape with Absent -> None | _ -> Some tag) tags in
+            let seen = List.filter_map (function {pat = Variant (tag, _); _} -> Some tag | _ -> None) heads in
+            if tail = None && List.for_all (fun tag -> List.mem tag seen) tags then
+              List.exists (fun tag -> head rows {q1 with pat = Variant (tag, Some (wild q1))} q) tags
+            else go (List.filter_map (function p :: rest when is_wild p -> Some rest | _ -> None) rows) q
+        end
+      | Roll p -> go (specialize 1 (function {pat = Roll p; _} -> Some [p] | _ -> None)) (p :: q)
+      | Tuple ps ->
+        go (specialize (List.length ps) (function {pat = Tuple ps; _} -> Some ps | _ -> None)) (ps @ q)
+      | Record {fields; _} ->
+        let names = names (fields :: records heads) in
+        go (specialize (List.length names)
+              (function {pat = Record {fields; _}; _} as p -> Some (fields_of p names fields) | _ -> None))
+          (fields_of q1 names fields @ q)
+      | Variant (tag, sub) ->
+        let sub = Option.value sub ~default:(wild q1) in
+        go (specialize 1 (function
+            | {pat = Variant (tag', q); _} as p when String.equal tag tag' -> Some [Option.value q ~default:(wild p)]
+            | _ -> None))
+          (sub :: q)
+      | _ -> true
+    in
+    go (List.filter_map (fun p -> if unread [p] || erroneous p then None else Some [p]) earlier) [q]
+
+  (* The places in a pattern [p] where it binds a variable: the variable's
+     name, the pattern there, and given another pattern for there, [p] with
+     it in place. A place within one side of an `or` gives that side alone,
+     which matches at least what it would there. *)
+  let rec places (p : _ pat) =
+    let around put = List.map (fun (name, q, put') -> name, q, fun r -> put (put' r)) in
+    match p.pat with
+    | Var name -> [name, p, Fun.id]
+    | As (q, name) -> (name, p, Fun.id) :: around (fun r -> {p with pat = As (r, name)}) (places q)
+    | Or (q, r) -> places q @ places r
+    | pat ->
+      List.concat (List.mapi (fun i q ->
+          around (fun r -> {p with pat = (let j = ref (-1) in Pat.map (fun q -> incr j; if !j = i then r else q) pat)})
+            (places q))
+          (Pat.parts pat))
+
+  (* A clause's pattern [p], with what each variable it binds to a variant
+     is narrowed to what gets past the [earlier] clauses and matches [p]
+     there: each tag it can't be there has a fresh flag, and if it can't be
+     any tag other than those listed, the rest is fresh too. A value can't
+     be one of those, so they can be taken to be present with any type, or
+     absent. [binds] has the variables' types narrowed too. *)
+  let narrow (earlier : _ pat list) binds (p : _ pat) =
+    let places = places p in
+    (* Whether a variable at [mine] can be [tag] there, where "" is a tag no
+       one can write, standing for any tag not listed *)
+    let can_be mine tag =
+      List.exists (fun (_, (q : _ pat), put) ->
+          let tagged (a : _ pat) = {a with pat = Variant (tag, Some (wild a))} in
+          (* What's there with [tag], as patterns *)
+          let there =
+            match q.pat with
+            | Var _ -> [tagged q]
+            | _ ->
+              List.filter_map (fun (a : _ pat) ->
+                  match a.pat with
+                  | Variant (tag', _) -> if String.equal tag tag' then Some a else None
+                  | _ -> Some (tagged a))
+                (alternatives q)
+          in
+          List.exists (fun a -> useful earlier (put a)) there)
+        mine
+    in
+    let names = List.sort_uniq String.compare (List.map (fun (name, _, _) -> name) places) in
+    let narrowed = List.filter_map (fun name ->
+        let mine = List.filter (fun (name', _, _) -> String.equal name name') places in
+        let _, (q : _ pat), _ = List.hd mine in
+        match (prune q.ty).shape with
+        | Variant r ->
+          let fields, rest = distinct r in
+          let fields' = List.map (fun (tag, field) -> tag, if can_be mine tag then field else fresh ()) fields in
+          let rest' = match rest with Some _ when not (can_be mine "") -> Some (fresh ()) | rest -> rest in
+          if List.for_all2 (fun (_, a) (_, b) -> a == b) fields fields' && rest' == rest then None
+          else Some (name, make (Variant {fields = fields'; rest = rest'}))
+        | _ -> None)
+        names
+    in
+    binds := List.map (fun (name, ty) -> name, Option.value (List.assoc_opt name narrowed) ~default:ty) !binds;
+    let rec retype (p : _ pat) =
+      let p = {p with pat = Pat.map retype p.pat} in
+      match p.pat with
+      | Var name | As (_, name) ->
+        Option.fold ~none:p ~some:(fun ty -> {p with ty}) (List.assoc_opt name narrowed)
+      | _ -> p
+    in
+    if narrowed = [] then p else retype p
+
+  let exhaustive ?read pats =
+    let found = ref [] in
+    let missing closed = missing_value ?read found closed pats in
     match missing (fun _ -> true) with
     | Some w -> Some (Missing w)
     | None when read <> None -> Option.map (fun w -> Missing w) (missing (fun _ -> false))
     | None ->
-      let forced = List.filter (fun v -> missing (fun v' -> v' != v) <> None) !found in
-      match missing (fun v -> List.memq v forced) with
+      let forced = List.filter (fun (v, _) -> missing (fun v' -> v' != v) <> None) !found in
+      match missing (fun v -> List.mem_assq v forced) with
       | None -> List.iter close forced; None
       | Some _ -> Some Ambiguous
 
@@ -1357,8 +1588,7 @@ module Type = struct
     let rec within depth name fields ty =
       match row_of `Record ty with
       | Some row ->
-        let fields' = fst (flatten `Record row) in
-        let fields' = List.filteri (fun i (field, _) -> not (List.mem_assoc field (List.take i fields'))) fields' in
+        let fields' = members `Record row in
         (if List.mem_assoc "read" fields' && fits wanted (instantiate ty) then [name, fields] else [])
         @ (if depth > 0 then List.concat_map (fun (field, ty) -> within (depth - 1) name (fields @ [field]) ty) fields'
            else [])
@@ -1421,18 +1651,22 @@ module Type = struct
       problems := p :: !problems;
       error p
     in
+    (* The variable named [name], of a kind, `Flag or `Type *)
+    let var kind name =
+      match List.assoc_opt name !vars with
+      | Some (kind', ty) when kind' = kind -> ty
+      | Some _ -> problem (Flag_and_type name)
+      | None ->
+        let ty = fresh () in
+        vars := (name, (kind, ty)) :: !vars;
+        ty
+    in
     let rec go binders : Annot.t -> t = function
       | Var name ->
         begin match List.assoc_opt name binders with
           | Some (Some ty) -> ty
           | Some None -> problem (Not_positive name)
-          | None ->
-            match List.assoc_opt name !vars with
-            | Some ty -> ty
-            | None ->
-              let ty = fresh () in
-              vars := (name, ty) :: !vars;
-              ty
+          | None -> var `Type name
         end
       | Name name ->
         begin match List.assoc_opt name scope.types with
@@ -1447,8 +1681,13 @@ module Type = struct
         func (go params input) (go binders output)
       | Rec (name, body) -> recursive (fresh ()) (fun ty -> go ((name, Some ty) :: binders) body)
     and row binders ({fields; rest} : Annot.row) =
-      let fields = List.map (fun (name, ty) -> name, go binders ty) fields in
-      {fields; rest = Option.map (go binders) rest}
+      let field : Annot.field -> t = function
+        | Present ty -> present (go binders ty)
+        | Absent -> absent ()
+        | Flag None -> fresh ()
+        | Flag (Some name) -> var `Flag name
+      in
+      {fields = List.map (fun (name, f) -> name, field f) fields; rest = Option.map (go binders) rest}
     in
     let ty = go [] ann in
     List.iter (scope.report loc) (List.rev !problems);
@@ -1630,10 +1869,14 @@ module Type = struct
     | Match (left, clauses) ->
       let ty = fresh () in
       let left = check scope ty left in
-      let joined = ref None in
+      let joined = ref None and earlier = ref [] in
       let clauses = List.mapi (fun i (pat, body) ->
           let binds = ref [] in
           let pat = pattern scope binds ty pat in
+          (* A clause's variables are only what gets past the clauses
+             before, and what its pattern matches *)
+          let pat = narrow !earlier binds pat in
+          earlier := !earlier @ [pat];
           incr fun_level;
           let output = refresh () expected in
           let body = check (within scope ~const:false !binds) output body in
@@ -1668,14 +1911,17 @@ module Type = struct
       let items, problem = against expected ty (fun () -> List.map2 (check scope) slots items) in
       node (Tuple items) ty problem
 
+    (* `{f = x, ..r}` has r's fields, other than f, which it may or may not
+       have, so a field can be replaced by one of another type *)
     | Record {fields; rest} ->
       let slots = slots fields in
       let tail = Option.map (fun _ -> fresh ()) rest in
       let ty = record slots ?rest:tail in
+      let extended = make (Record {fields = List.map (fun (name, _) -> name, fresh ()) slots; rest = tail}) in
       let (fields, rest), problem =
         against expected ty (fun () ->
             let fields = each (check scope) fields slots in
-            fields, Option.map (check scope (record [] ?rest:tail)) rest)
+            fields, Option.map (check scope extended) rest)
       in
       node (Record {fields; rest}) ty problem
 
@@ -1972,6 +2218,8 @@ module Parsing = struct
     | Dot
     | DotDot
     | Ampersand
+    | Minus
+    | Question
     | Ident of string
     | Field of string
     | Tag of string
@@ -2011,6 +2259,8 @@ module Parsing = struct
     | Dot -> "."
     | DotDot -> ".."
     | Ampersand -> "&"
+    | Minus -> "-"
+    | Question -> "?"
     | Ident sym -> sym
     | Field sym -> "." ^ sym
     | Tag sym -> "#" ^ sym
@@ -2192,6 +2442,8 @@ module Parsing = struct
     | '=' -> Equal, pos+1
     | ':' -> Colon, pos+1
     | '&' -> Ampersand, pos+1
+    | '-' -> Minus, pos+1
+    | '?' -> Question, pos+1
 
     | '(' -> LeftParen, pos+1
     | ')' -> RightParen, pos+1
@@ -2296,29 +2548,43 @@ module Parsing = struct
 
     (* A record's fields, `name <sep> item`, `name params <sep> body` given
        [func], or `name` alone given [pun], for what's named after it, up to
-       [closer] *)
-    let fields ?func ?pun ?rest ~sep item closer pos =
+       [closer]. Given [flags], a record type's, `-name` is absent, and
+       [flag] reads what may follow a name instead, `?` or `?'p`. *)
+    let fields ?func ?pun ?rest ?flags ~sep item closer pos =
+      (* A keyword can name a field, like a builder's `pure`, but not a
+         variable to pun *)
+      let name pos =
+        match tokenize pos with
+        | Ident name, next -> Some (name, false, next)
+        | (Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or | As as token), next ->
+          Some (string_of_token token, true, next)
+        | _ -> None
+      in
       let field pos =
         let start = skip input pos in
-        (* A keyword can name a field, like a builder's `pure`, but not a
-           variable to pun *)
         let named name next ~keyword =
           (* or the end, so a name typed so far is read as a pun *)
           let ends = match tokenize next with (Comma | EOF), _ -> true | token, _ -> token = closer in
           let x, pos =
-            match func, pun with
-            | Some (starts, func), _ when starts next -> func next
-            | _, Some pun when ends && not keyword -> pun name start next
+            match func, pun, Option.bind flags (fun (flag, _) -> flag next) with
+            | _, _, Some flagged -> flagged
+            | Some (starts, func), _, _ when starts next -> func next
+            | _, Some pun, _ when ends && not keyword -> pun name start next
             | _ -> item (expect sep next)
           in
           (name, x), pos
         in
-        match tokenize pos with
-        | Ident name, next -> named name next ~keyword:false
-        | (Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or | As as token), next ->
-          named (string_of_token token) next ~keyword:true
-        | Comment, _ -> unexpected pos
-        | _ -> fail pos "a record's fields are named, like {x = a}, and a tuple's items are in parentheses"
+        match tokenize pos, flags with
+        | (Minus, next), Some (_, absent) ->
+          begin match name next with
+            | Some (name, _, next) -> (name, absent), next
+            | None -> unexpected next
+          end
+        | (Comment, _), _ -> unexpected pos
+        | _ ->
+          match name pos with
+          | Some (name, keyword, next) -> named name next ~keyword
+          | None -> fail pos "a record's fields are named, like {x = a}, and a tuple's items are in parentheses"
       in
       let fields, tail, next = items ?rest field closer pos in
       List.iteri (fun i (name, _) ->
@@ -2374,22 +2640,44 @@ module Parsing = struct
       | LeftParen, next -> parenthesized type_expr (fun items _ next -> Annot.Tuple items, next) next pos
 
       | LeftCurly, next ->
-        let fields, rest, pos = fields ~rest:type_expr ~sep:Colon type_expr RightCurly next in
+        let present pos = let ty, pos = type_expr pos in Annot.Present ty, pos in
+        let fields, rest, pos =
+          fields ~flags:(flag, Annot.Absent) ~rest:type_expr ~sep:Colon present RightCurly next
+        in
         Annot.Record {fields; rest}, pos
 
       | LeftSquare, next ->
         let tag pos =
           match tokenize pos with
-          | Tag name, next when starts_type next ->
-            let payload, pos = atomic_type next in
-            (name, payload), pos
-          | Tag name, next -> (name, Annot.Tuple []), next
+          | Minus, next ->
+            begin match tokenize next with
+              | Tag name, next -> (name, Annot.Absent), next
+              | _ -> unexpected next
+            end
+          | Tag name, next ->
+            begin match flag next with
+              | Some (field, pos) -> (name, field), pos
+              | None when starts_type next ->
+                let payload, pos = atomic_type next in
+                (name, Annot.Present payload), pos
+              | None -> (name, Annot.Present (Annot.Tuple [])), next
+            end
           | _ -> unexpected pos
         in
         let tags, rest, pos = items ~rest:type_expr tag RightSquare next in
         Annot.Variant {fields = tags; rest}, pos
 
       | _ -> unexpected pos
+
+    (* After a field's name, `?` or `?'p`, a flag *)
+    and flag pos =
+      match tokenize pos with
+      | Question, next ->
+        begin match tokenize next with
+          | TypeVar name, next -> Some (Annot.Flag (Some name), next)
+          | _ -> Some (Annot.Flag None, next)
+        end
+      | _ -> None
     in
 
     (* A type, written as an annotation. Nothing missing from it is offered
@@ -2963,7 +3251,7 @@ end = struct
     let unknown = Type.unit () in
     let fields_of kind ty =
       match Type.row_of kind (fst (look ty)) with
-      | Some r -> fst (Type.flatten kind r)
+      | Some r -> Type.members kind r
       | None -> []
     in
     let items_of ty n =
@@ -3313,7 +3601,7 @@ end = struct
     in
     let ty = under ty in
     let node pat = {Type.pat; ty; loc} in
-    let fields_of kind ty = match Type.row_of kind ty with Some r -> fst (Type.flatten kind r) | None -> [] in
+    let fields_of kind ty = match Type.row_of kind ty with Some r -> Type.members kind r | None -> [] in
     let typed types name = Option.value (List.assoc_opt name types) ~default:(Type.unit ()) in
     match value with
     | Nat _ | Byte _ -> pattern_of loc ty (unfold value)
@@ -3479,7 +3767,8 @@ let load_prelude source =
     let cache = once () in
     match Runtime.finish (Runtime.read ~cache [] [] expr), (Type.prune expr.ty).shape with
     | (_, (_ :: _ as errors)), _ -> Error ("in the prelude, " ^ describe_errors source errors)
-    | (literals, []), Record {fields; _} ->
+    | (literals, []), Record row ->
+      let fields = Type.members `Record row in
       let value = Runtime.finish (Runtime.eval ~cache ~literals [] expr) in
       Ok {vars = fields; env = List.map (fun (name, _) -> name, Runtime.field value name) fields}
     | _ -> Error ("the prelude must be a record, but it's a " ^ Type.show expr.ty)

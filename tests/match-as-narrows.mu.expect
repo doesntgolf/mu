@@ -1,0 +1,1 @@
+the (('a -> 'b) -> [#ok 'a, #err 'c] -> [#ok 'b, #err 'c, ..], [#ok ('d, 'd), #err [#x, ..], ..]) (<function>, #err #x)

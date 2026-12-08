@@ -1,0 +1,1 @@
+the [#ok *, #err [#zero, ..'a]] -> [#zero, ..'a] <function>

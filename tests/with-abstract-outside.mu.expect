@@ -1,1 +1,1 @@
-the [#none, #some (T, T), ..] #some (<T>, <T>)
+the [#ok (T, T), ..] #ok (<T>, <T>)

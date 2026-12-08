@@ -114,18 +114,31 @@ let rec annotation : Annot.t -> string = function
   | Name name -> name
   | Tuple items -> "(" ^ String.concat ", " (List.map annotation items) ^ ")"
   | Record {fields; rest} ->
+    let field (name, field) =
+      match field with
+      | Annot.Present ty -> name ^ " : " ^ annotation ty
+      | field -> flag name field
+    in
     let rest = match rest with Some r -> [".." ^ annotation r] | None -> [] in
-    "{" ^ String.concat ", " (List.map (fun (name, ty) -> name ^ " : " ^ annotation ty) fields @ rest) ^ "}"
+    "{" ^ String.concat ", " (List.map field fields @ rest) ^ "}"
   | Variant {fields; rest} ->
-    let tag (name, payload) =
-      match payload with
-      | Annot.Tuple [] -> "#" ^ name
-      | ty -> "#" ^ name ^ " " ^ atomic_annotation ty
+    let tag (name, field) =
+      match field with
+      | Annot.Present (Tuple []) -> "#" ^ name
+      | Present ty -> "#" ^ name ^ " " ^ atomic_annotation ty
+      | field -> flag ("#" ^ name) field
     in
     let rest = match rest with Some r -> [".." ^ annotation r] | None -> [] in
     "[" ^ String.concat ", " (List.map tag fields @ rest) ^ "]"
   | Function (input, output) -> atomic_annotation input ^ " -> " ^ annotation output
   | Rec (name, body) -> "rec '" ^ name ^ ". " ^ annotation body
+
+(* A field that's absent, `-name`, or a flag, `name?` or `name?'p` *)
+and flag name : Annot.field -> string = function
+  | Absent -> "-" ^ name
+  | Flag None -> name ^ "?"
+  | Flag (Some p) -> name ^ "?'" ^ p
+  | Present ty -> name ^ " : " ^ annotation ty
 
 (* A type where it's a part of what's around it, in parentheses if it would
    go on past its end *)
@@ -1079,12 +1092,11 @@ let type_at doc path =
     (match find typed (E program) path with Some (E e) -> Some e.ty | _ -> None)
   | _ -> None
 
-(* The fields of a record type, or the tags of a variant type, each once *)
+(* The fields of a record type, or the tags of a variant type, present,
+   each once *)
 let members kind ty =
   match Type.row_of kind ty with
-  | Some row ->
-    List.fold_left (fun acc (name, ty) -> if List.mem_assoc name acc then acc else acc @ [name, ty])
-      [] (fst (Type.flatten kind row))
+  | Some row -> Type.members kind row
   | None -> []
 
 let fields_of = members `Record
@@ -2011,7 +2023,7 @@ let listed ~sep = function
 type evaluation = {
   slots : (path * (slot * int)) list; (* where values and types go, and how many calls in *)
   static : path list; (* the slots with only types, within functions not called *)
-  types : (path * (string option * shown) list) list; (* each slot's, by the names bound there *)
+  mutable types : (path * (string option * shown) list) list; (* each slot's, by the names bound there *)
   mutable found : (path * (string option * shown) list) list; (* each slot's values, by the names bound *)
   mutable calls : (path * (shown, string) result) list; (* what each call returns, or what's wrong *)
   mutable applied : (string list * (shown, string) result) list; (* the same, by the key of the call's input *)
@@ -2097,8 +2109,9 @@ let rec type_layout depth path (e : path Type.expr) =
 (* The types beside the program, by slot, with the names bound there. Each
    slot outside any function is shown together with those within it, so a
    type variable has the same name in each. A type that's an error isn't
-   shown. *)
-let type_items program =
+   shown, and nor are the [hidden] slots', which have none, so a variable
+   that appears once in those shown is shown as one. *)
+let type_items ?(hidden = []) program =
   let rec groups = function
     | [] -> []
     | slot :: rest ->
@@ -2106,12 +2119,13 @@ let type_items program =
       (slot :: inner) :: groups (List.drop (List.length inner) rest)
   in
   let show group =
-    let tys = List.concat_map (fun (_, bound) -> List.filter_map (fun (_, ty) ->
-        if Type.is_error (Type.prune ty) then None else Some ty) bound) group in
+    let shown_at path ty = not (List.mem path hidden || Type.is_error (Type.prune ty)) in
+    let tys = List.concat_map (fun ((path, _), bound) -> List.filter_map (fun (_, ty) ->
+        if shown_at path ty then Some ty else None) bound) group in
     let shown = ref (Type.show_all_spans tys) in
     List.map (fun ((path, (_, depth)), bound) ->
         let each (name, ty) =
-          if Type.is_error (Type.prune ty) then None
+          if not (shown_at path ty) then None
           else match !shown with
             | (text, parts) :: rest -> shown := rest; Some (name, {(plain text) with parts})
             | [] -> None
@@ -3564,17 +3578,22 @@ and draw_now st =
           call
       | _ -> ())
     !merged;
-  List.iter (fun (path, els) -> fill_slot st evaluation path els) !slot_elements;
   (* The type of a function's body not called, on the line its type is on,
      is the output of that type, so it isn't shown again over it *)
+  let covered = ref [] in
   ignore (List.fold_left (fun tops (path, ((el : Dom_html.element Js.t), _)) ->
       let top = Js.to_float (el##getBoundingClientRect)##.top in
       if List.mem path evaluation.static && List.exists (fun t -> Float.abs (t -. top) < 1.) tops then begin
         el##.classList##add (Js.string "covered");
+        covered := path :: !covered;
         tops
       end
       else top :: tops)
       [] (List.rev !slot_elements));
+  (* The types are named by those shown *)
+  evaluation.types <-
+    List.map (fun (path, (_, items)) -> path, items) (type_items ~hidden:(!covered @ !merged) program);
+  List.iter (fun (path, els) -> fill_slot st evaluation path els) !slot_elements;
   place_values ();
   (* The document picked beside the program, or that the part picked is in
      or has in it, drawn whole under the program, since beside it there's

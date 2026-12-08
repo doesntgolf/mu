@@ -35,7 +35,8 @@ the tuple of nothing, and `(a)` is just `a`. A field written alone is named afte
 variable it is, so `{a, b}` is `{a = a, b = b}`, and in a pattern, `{a, b}` binds `a` and
 `b`. A keyword, like `pure`, can name a field, though not alone. A record can be extended
 with the fields of another record, as in `{x = c, ..r}`; fields given explicitly replace
-those of `r`, and must have the same type. A record's field is taken with `r.x`, and a tuple is taken apart
+those of `r`, which may or may not have them, so a field can be replaced by one of another
+type. A record's field is taken with `r.x`, and a tuple is taken apart
 with a pattern.
 
 Variant literals are written with a leading `#`, as in `#ok a` or `#true`. A tag has at
@@ -47,15 +48,38 @@ shown, a variable that appears only once in it is shown as `*`, or for a row var
 nothing after the `..`, as in `[#one, ..]`. Record types are written like
 `{x : 'a, ..'rest}`, and tuple types like `('a, 'b)`.
 
+A row, of a record or variant type, has a field for every name, following Rémy's presence
+flags: each is present, with a type, or absent, or a flag - a variable for either. Those a
+row doesn't list are its row variable's, or absent if it has none, so `{x : 'a}` has
+nothing but `x`. An absent field is written `-x`, or `-#tag`, and a flag `x?` or `#tag?`,
+with the flag's name after if it appears more than once, as in `#tag?'p`; a flag is the
+same kind of variable as a type's, but a variable can't be both. So `{x = c, ..r}` takes
+`r : {x?, ..'rest}` to `{x : 'a, ..'rest}`. Only unification is involved - no subtyping
+or constraints - so a flag becomes present or absent wherever it's used as one.
+
 Variants are eliminated by `match`, which is written as a list of clauses after the
 scrutinee, as in `x [#some y -> y, #none -> d]`. Patterns mirror expressions: variables,
 `_`, tuples (`(p, q)`), records (`{x = q, y}`, or `{x = q, ..}` to allow other fields),
 variants, alternatives (`p or q`), and `p as x`, which binds `x` to the whole of what `p`
 matches. `as` binds looser than `or`, so `p or q as x` names whichever matched.
 
+A clause's variables are narrowed to what can get that far: each variable of a variant
+type has a fresh flag for each tag it can't be there, and a fresh rest if it can't be any
+tag its type doesn't list. A variable can't be a tag if putting `#tag _` in its place makes
+the clause match nothing the clauses before it don't, or if what it's bound to with `as`
+can't match the tag. Since a value can't be one of those tags there, they can be taken to
+be present with any type, or absent. So `fun x k -> x [#ok a -> k a, other -> other]` has
+type `[#ok 'a, ..'r] -> ('a -> [#ok?'p, ..'r]) -> [#ok?'p, ..'r]`, where `k` can change
+what `#ok` carries; in `x [#ok a -> #ok (f a), #err _ as e -> e]`, the result's `#ok`
+carries `f a`; and in `x [(#ok a, _) -> …, (other, y) -> …]`, `other` isn't `#ok`, though
+after `(#ok a, #z) -> …` it could be. A variable on one side of an `or` is narrowed as if
+that side were alone, and clauses before it with literals, which aren't known yet, or with
+errors count as matching nothing.
+
 Patterns must be exhaustive everywhere they occur - in a match, a `let`, a function's
 parameters, a `recur`, and a bind. Patterns close exactly the open variant types they must close to
-be exhaustive, at any depth, to just the tags they handle. So
+be exhaustive, at any depth, to just the tags they handle, and make absent the flagged
+tags they don't handle. So
 `x [#some #a -> e1, #none -> e2]` gives `x` the type `[#some [#a], #none]`, while adding
 a clause `#some _ -> e3` leaves the payload's type open. A variant type that's already
 closed, like an annotated one, must have all of its tags handled. If there's more than one
@@ -337,14 +361,16 @@ steps. `with <builder> do <body>` gives the builder for `body`, where
 - `pure e` means `builder.pure e`
 
 ```
-with option do
+with result do
 let x <- lookup env #a in
 let y <- lookup env #b in
 pure nat.add x y
 ```
 
-The prelude has two builders, `option`, for `#some` and `#none`, and `result`, for `#ok`
-and `#error`. Any record works as a builder, so long as it has the fields its binds and
+The prelude has one builder, `result`, for `#ok a` and whatever else stops the steps, like
+`#none` or `#error e`, which is passed on as it is:
+`bind x k = x [#ok a -> k a, other -> other]`, where `other` can't be `#ok`, so `k` can
+change what `#ok` carries. Any record works as a builder, so long as it has the fields its binds and
 pures use, which are checked like the applications they mean. Since there's no type of
 builders, there are no higher kinded types, nor a type class: each bind is checked on its
 own. So with `result`, the errors from each step are joined into one variant type:

@@ -1,0 +1,1 @@
+the [#ok [#a, #b], ..'a] -> [#ok, ..'a] <function>

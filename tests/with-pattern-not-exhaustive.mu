@@ -1,2 +1,2 @@
 ; A bind's pattern must be exhaustive
-with option do let #a <- the [#some [#a, #b], #none] #some #a in pure #ok
+with result do let #a <- the [#ok [#a, #b], #none] #ok #a in pure #yes

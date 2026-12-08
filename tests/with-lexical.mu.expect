@@ -1,1 +1,1 @@
-the [#none, #some (rec _. [#nil, #cons (([#got [#x, ..'a], ..'b], [#p, #q, ..'c]), rec 'd. [#cons (([#got [#x, ..'a], ..'b], [#p, #q, ..'c]), 'd), #nil, ..'e]), ..'e]), ..] #some (&#cons ((#got #x, #p), &#cons ((#got #x, #q), &#nil)))
+the [#ok (rec _. [#nil, #cons (([#got [#x, ..'a], ..'b], [#p, #q, ..'c]), rec 'd. [#cons (([#got [#x, ..'a], ..'b], [#p, #q, ..'c]), 'd), #nil, ..'e]), ..'e]), ..] #ok (&#cons ((#got #x, #p), &#cons ((#got #x, #q), &#nil)))
