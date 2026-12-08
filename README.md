@@ -342,6 +342,33 @@ a function takes what it depends on as an ordinary argument, often a record of f
 every dependency is written where it's given: `let sort compare xs = ...` is applied as
 `sort nat.compare xs`.
 
+#### Maps and sets
+
+The prelude's `map` and `set` take a record with a `compare` function, like `nat`, which
+says whether one key is `#less` than, `#equal` to, or `#greater` than another, and give a
+record of operations on an abstract type of maps or sets ordered by it:
+
+```
+let m = map nat in
+let ages = m.add 1 #ada (m.add 2 #bo m.empty) in
+(m.find 2 ages, m.entries (m.remove 1 ages))
+```
+
+is `(#ok #bo, &#cons ((2, #bo), &#nil))`. A map has `empty`, `add`, which replaces a key's
+value if it has one, `remove`, `find`, which gives `#ok v` or `#none`, so it works with the
+`result` builder, `mem`, `fold`, from the least key, `entries`, a list of pairs from the
+least key, and `size`. A set has `empty`, `add`, `remove`, `mem`, `fold`, `union`,
+`inter`, `diff`, `elements` and `size`. Each `map` gives a new abstract type,
+`Map('k, 'v)`, so maps ordered by different `compare`s, or by the same one given twice,
+can't be mixed up, as with an OCaml functor.
+
+Both are red-black trees. Since a `recur`'s subterms have their own index, it can't put
+them in new nodes beside what it builds, as an insertion that copies the way down would.
+So an insertion or a removal goes down with one `recur`, which gives back the way it went:
+each step's node, without the child it went into, and the subtrees beside it, which are
+subterms leaving the `recur`. Then another `recur`, over that list, builds the tree back up,
+balancing it as it goes.
+
 #### Package dependencies
 
 A program, or a package, has dependencies of its own, a record, whose fields are written

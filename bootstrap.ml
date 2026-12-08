@@ -522,8 +522,8 @@ module Type = struct
         if not (List.mem_assq v !found) then
           found := !found @ [v, b]
       | Tuple t1, Tuple t2 when List.compare_lengths t1 t2 = 0 -> List.iter2 go t1 t2
-      | Record r1, Record r2 | Variant r1, Variant r2 ->
-        List.iter (fun (name, a) -> Option.iter (go a) (List.assoc_opt name r2.fields)) r1.fields
+      | Record r1, Record r2 -> fields `Record r1 r2
+      | Variant r1, Variant r2 -> fields `Variant r1 r2
       | Function f1, Function f2 -> go f1.input f2.input; go f1.output f2.output
       | Recurs r1, Recurs r2 when not (List.memq r1 !recs) ->
         recs := r1 :: !recs;
@@ -532,6 +532,9 @@ module Type = struct
       | Rigid r1, Rigid r2 -> go r1.view r2.view
       | Present a, Present b -> go a b
       | _ -> ()
+    and fields kind r1 r2 =
+      let fields2 = fst (flatten kind r2) in
+      List.iter (fun (name, a) -> Option.iter (go a) (List.assoc_opt name fields2)) (fst (flatten kind r1))
     in
     go abs.repr view;
     List.map snd !found
@@ -722,14 +725,18 @@ module Type = struct
         | None ->
           let cyclic = contains (function Recurs r' -> r' == r | _ -> false) r.body in
           let name = if cyclic then next () else "_" in
-          recs := (r, name) :: !recs;
+          (* The name is only bound within the body, so the type is shown
+             whole again anywhere else *)
+          let outer = !recs in
+          recs := (r, name) :: outer;
           add "rec ";
           begin match (prune r.index).shape with
             | Rigid {abs; _} -> add (Printf.sprintf "[%s] " abs.name)
             | _ -> ()
           end;
           add (Printf.sprintf "%s. " name);
-          go r.body
+          go r.body;
+          recs := outer
 
     (* A type where it's a part of what's around it, like a parameter or a
        payload, in parentheses if it would go on past its end *)

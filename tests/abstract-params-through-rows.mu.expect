@@ -1,0 +1,1 @@
+the {e : T('a), add : 'a -> T('a) -> T('a)} {e = <T>, add = <function>}

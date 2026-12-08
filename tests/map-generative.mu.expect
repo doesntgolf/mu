@@ -1,0 +1,1 @@
+line 4, column 11: cannot unify Map(rec 'a. [#succ 'a, #zero], *) with Map(rec 'a. [#succ 'a, #zero], [#a, ..]), a different abstract type
