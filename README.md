@@ -585,9 +585,15 @@ using doc
 
 Beside the program, a document is drawn on its line with its blocks run together, and
 when it's picked, or a part of what it's in, it's drawn whole under the program. The
-Value tab shows the whole program's type and value, with the documents in it drawn whole. A
-document with a hole in it isn't drawn, and is shown as what it's made of. A function,
-wherever it is in a value, is shown as an input for its arguments, followed by what it
-returns once they're typed in. Beside the program, the arguments can use what's in scope
+Value tab shows the whole program's value, with the documents in it drawn whole. A
+document with a hole in it isn't drawn, and is shown as what it's made of.
+
+Beside the program and in the Value tab, a value is shown where there is one, and a type
+only where there isn't one yet: a let's slot shows `x = v`, or `x : T` until `v` is found.
+A function, wherever it is in a value, is shown with an input for each of its arguments,
+which shows its parameter's type until it's typed in, and then what it returns, or until
+it's called, the type of what it would. So `add` is shown as `Nat -> Nat -> Nat`, and
+then `2 -> 3 -> 5`; if what it returns is a function, it goes on with inputs of its own.
+Each argument is an expression. Beside the program, the arguments can use what's in scope
 there; the Value tab shows the value as it's seen from outside the program, so there,
 they can only use the prelude.

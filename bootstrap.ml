@@ -548,10 +548,13 @@ module Type = struct
     | Sep of {flat : string; broken : string; newline : bool}
     | Start of int list
     | Stop of int list
+    (* Columns something drawn there takes up, which isn't text *)
+    | Room of int
 
   (* The text of [items] laid out in [width] columns, each text taking up
-     the columns [measure] says, and the spans of their parts. What doesn't
-     fit, even broken, goes past it. *)
+     the columns [measure] says, and the spans of their parts. A text with a
+     line break in it is a part that's laid out already, which doesn't
+     fit in a line. What doesn't fit, even broken, goes past it. *)
   let lay_out ?(measure = String.length) width items =
     let items = Array.of_list items in
     let n = Array.length items in
@@ -559,7 +562,14 @@ module Type = struct
     let flat = Array.make n 0 in
     let opens = ref [] in
     Array.iteri (fun i item ->
-        let len = match item with Text t -> measure t | Sep {flat; _} -> measure flat | _ -> 0 in
+        let len =
+          match item with
+          | Text t when String.contains t '\n' -> 1 lsl 40
+          | Text t -> measure t
+          | Sep {flat; _} -> measure flat
+          | Room n -> n
+          | _ -> 0
+        in
         List.iter (fun o -> flat.(o) <- flat.(o) + len) !opens;
         match item with
         | Open -> opens := i :: !opens
@@ -568,7 +578,12 @@ module Type = struct
       items;
     let buf = Buffer.create 64 and spans = ref [] and starts = ref [] in
     let col = ref 0 and groups = ref [] in
-    let add t = Buffer.add_string buf t; col := !col + measure t in
+    let add t =
+      Buffer.add_string buf t;
+      match String.rindex_opt t '\n' with
+      | Some i -> col := measure (String.sub t (i + 1) (String.length t - i - 1))
+      | None -> col := !col + measure t
+    in
     Array.iteri (fun i item ->
         match item, !groups with
         | Text t, _ -> add t
@@ -578,6 +593,7 @@ module Type = struct
           if newline then begin Buffer.add_char buf '\n'; col := 0; add (String.make indent ' ') end;
           add broken
         | Sep {flat; _}, _ -> add flat
+        | Room n, _ -> col := !col + n
         | Start path, _ -> starts := (path, Buffer.length buf) :: !starts
         | Stop path, _ -> spans := (path, (List.assoc path !starts, Buffer.length buf)) :: !spans)
       items;
@@ -3112,12 +3128,15 @@ module Runtime : sig
      record's field, a tag's payload, or what's rolled *)
   type step = Item of int * int | Field_of of string | Payload of string | Unrolled
   (* A value shown, with the spans of its parts, the documents, and the
-     functions within it, by part, with the way to each and its type *)
+     functions within it, by part, with the way to each and its type, and
+     the parts that are tuples or records, whose items are between brackets
+     and after commas, so they can be laid out a line to each *)
   type shown = {
     text : string;
     spans : (int list * (int * int)) list;
     docs : (int list * Doc.block list) list;
     fns : (int list * (step list * Type.t)) list;
+    groups : int list list;
   }
   val show_spans : ?literals:'loc literals -> Type.t -> value -> shown result
   val show : ?literals:'loc literals -> Type.t -> value -> string result
@@ -3323,6 +3342,7 @@ end = struct
     spans : (int list * (int * int)) list;
     docs : (int list * Doc.block list) list;
     fns : (int list * (step list * Type.t)) list;
+    groups : int list list;
   }
 
   (* Each part is shown in the most preferred of its type's notations that
@@ -3331,7 +3351,7 @@ end = struct
   let show_spans ?(literals = unread ()) ty value =
     let buf = Buffer.create 32 in
     let add = Buffer.add_string buf in
-    let spans = ref [] and within = ref None and docs = ref [] and fns = ref [] in
+    let spans = ref [] and within = ref None and docs = ref [] and fns = ref [] and groups = ref [] in
     (* A type, through abstract types to their underlying ones, which the
        values have, and the notations of each on the way *)
     let rec look ty =
@@ -3408,12 +3428,14 @@ end = struct
             (* Abstract, unless it has a notation *)
             | _ when Option.is_some abstract -> add ("<" ^ Option.get abstract ^ ">"); Done ()
             | Tuple values ->
+              if values <> [] then groups := path :: !groups;
               add "(";
               let n = List.length values in
               after (parts (List.mapi (fun i item -> Item (i, n) :: steps, item)
                               (List.combine (items_of ty n) values))) (fun () -> add ")"; Done ())
             | Record values ->
               let types = fields_of `Record ty in
+              if values <> [] then groups := path :: !groups;
               add "{";
               after (parts ~names:(List.map fst values)
                        (List.map (fun (name, value) ->
@@ -3442,7 +3464,8 @@ end = struct
       in
       go 0 values
     in
-    after (aux [] ty value) (fun () -> Done {text = Buffer.contents buf; spans = !spans; docs = !docs; fns = !fns})
+    after (aux [] ty value) (fun () ->
+        Done {text = Buffer.contents buf; spans = !spans; docs = !docs; fns = !fns; groups = !groups})
 
   let show ?literals ty value = after (show_spans ?literals ty value) (fun shown -> Done shown.text)
 

@@ -663,7 +663,7 @@ type replacing = {
 (* Arguments being typed in for a call: the function's path and its type, in
    the program as it was when they were focused, which they're read in
    where the function's defined *)
-type arguments = {fn : path; fn_type : Type.t option; source : expr; typed : prompt}
+type arguments = {fn : path; fn_type : Type.t option; index : int; source : expr; typed : prompt}
 
 (* The notations a literal can be chosen to be in, as a menu under it, with
    one picked out *)
@@ -1973,6 +1973,7 @@ let columns s =
     if i >= n then k
     else match s.[i], if i + 1 < n then s.[i + 1] else ' ' with
       | '-', '>' | '<', '-' -> go (i + 2) (k + 1)
+      | '\000', _ -> go (i + 1) k
       | _ -> go (i + 1) (k + 1)
   in
   go 0 0
@@ -2017,13 +2018,18 @@ type slot =
   (* A function's, which can be called with arguments typed in, by [key],
      and what its body returns, if it's written out and called with one
      for each of its parameters *)
-  | Call of {key : string list; returns : path option}
+  | Call of {key : string list; returns : path option; ty : Type.t; arity : int}
 
 (* Evaluating the program. Its values are found in order: those bound by
    its top-level lets, then the whole program's, each shown by the path of
    its binding, or of the final body, and within the functions called. It
    runs a slice of time at a time, so the browser can take input in
    between. *)
+(* Where a function whose arguments can be typed in is: a call beside the
+   program, or one within a value, where its arguments are read, in the
+   program or outside it, and its type *)
+type argument_site = Call_at of path | Within of path * Type.t | Outside of Type.t
+
 (* Text shown beside the program, with the spans of its parts, by path: the
    values or types within it, within each other, numbered in order, and the
    parts that are documents, which are drawn rather than their text *)
@@ -2032,15 +2038,21 @@ type shown = {
   parts : (int list * (int * int)) list;
   docs : (int list * Doc.block list) list;
   fns : (int list * fn) list;
+  groups : int list list; (* the parts that are tuples or records *)
 }
 
-(* A function shown, which has an input for its arguments, by [key], read
-   where [scope] is in the program, or if it's [None], outside it, where
-   there's only the prelude, of type [ty], and what it returns, after it,
+(* A function shown, which has an input for each of its [arity] arguments,
+   by [key], read at [site], of type [ty], and what it returns, after them,
    once that's found *)
-and fn = {key : string list; scope : path option; ty : Type.t; returned : [`Not_called | `Pending | `Returned | `Wrong]}
+and fn = {
+  key : string list;
+  site : argument_site;
+  ty : Type.t;
+  arity : int;
+  returned : [`Not_called | `Pending | `Returned | `Wrong];
+}
 
-let plain text = {text; parts = []; docs = []; fns = []}
+let plain text = {text; parts = []; docs = []; fns = []; groups = []}
 
 (* Parts at [p] within one shown, which is part [k] of another *)
 let within k = List.map (fun (p, x) -> k :: p, x)
@@ -2067,7 +2079,9 @@ let listed ~sep = function
     in
     let docs = List.mapi (fun k (_, s) -> within k s.docs) items in
     let fns = List.mapi (fun k (_, s) -> within k s.fns) items in
-    {text = Buffer.contents buf; parts = List.concat parts; docs = List.concat docs; fns = List.concat fns}
+    let groups = List.mapi (fun k (_, s) -> List.map (fun p -> k :: p) s.groups) items in
+    {text = Buffer.contents buf; parts = List.concat parts; docs = List.concat docs; fns = List.concat fns;
+     groups = List.concat groups}
 
 type evaluation = {
   slots : (path * (slot * int)) list; (* where values and types go, and how many calls in *)
@@ -2081,24 +2095,43 @@ type evaluation = {
   mutable rest : (unit -> unit Runtime.result) option; (* what's left, unless it's done *)
 }
 
-(* The arguments given to functions, by the names of the bindings they're
-   in, within those of the functions called, with "" for a final value *)
+(* The arguments given to functions, one for each parameter, by the key of
+   the parameter's input: the names of the bindings the function's in,
+   within those of the functions called, with "" for a final value, and
+   then which parameter it is *)
 let inputs : (string list, string) Hashtbl.t = Hashtbl.create 8
 
-let given key = match Hashtbl.find_opt inputs key with Some text -> String.trim text <> "" | None -> false
+let param_key key i = key @ ["#" ^ string_of_int i]
 
 let is_function ty = match (Type.prune ty).shape with Function _ -> true | _ -> false
 
-(* The arguments given to a function, if they're read *)
-let arguments key : (expr list, string) result =
-  match strip (Parsing.parse ("_ " ^ Hashtbl.find inputs key)) with
-  | {expr = Apply {args; _}; _} -> Ok args
-  | _ -> Error "expected arguments"
-  | exception Parsing.Syntax_error {msg; _} -> Error msg
+(* How many arguments a function of type [ty] takes: one for each of its
+   type's parameters, unless it's written out, with fewer, when it takes
+   one for each of its own, and what it returns takes the rest *)
+let arity ?params ty =
+  match params with
+  | Some params -> List.length params
+  | None -> List.length (inputs_of ty)
+
+(* The arguments given to a function, by its key, once there's one for
+   each of its [n] parameters, each typed as an expression, or what's
+   wrong with one *)
+let arguments key n : (expr list, string) result option =
+  let texts = List.init n (fun i -> Option.value (Hashtbl.find_opt inputs (param_key key i)) ~default:"") in
+  if texts = [] || List.exists (fun text -> String.trim text = "") texts then None
+  else
+    Some (List.fold_right (fun text args ->
+        Result.bind args (fun args ->
+            match strip (Parsing.parse text) with
+            | arg -> Ok (arg :: args)
+            | exception Parsing.Syntax_error {msg; _} -> Error msg))
+        texts (Ok []))
+
+let given key n = arguments key n <> None
 
 (* Whether a function written out is called with an argument for each of
    its parameters, so its body is shown, and where it is among its parts *)
-let called key params = match arguments key with Ok args -> List.compare_lengths args params = 0 | Error _ -> false
+let called key params = given key (List.length params)
 let body_index params = List.length params
 
 (* The last expression of a chain of lets *)
@@ -2117,11 +2150,12 @@ let rec layout key depth path (e : path Type.expr) =
     else
       let key = key @ [name] in
       match value.expr with
-      | Function {params; body} when given key && called key params ->
+      | Function {params; body} when called key params ->
         let body_path = value_path @ [body_index params] in
-        (at, (Call {key; returns = Some (final body_path body)}, depth))
+        (at, (Call {key; returns = Some (final body_path body); ty; arity = arity ~params ty}, depth))
         :: layout key (depth + 1) body_path body
-      | _ -> [at, (Call {key; returns = None}, depth)]
+      | Function {params; _} -> [at, (Call {key; returns = None; ty; arity = arity ~params ty}, depth)]
+      | _ -> [at, (Call {key; returns = None; ty; arity = arity ty}, depth)]
   in
   match e.expr with
   | Let {pat; defn; body} ->
@@ -2206,7 +2240,7 @@ let concat = function
   | [`Shown s] -> s
   | pieces ->
     let buf = Buffer.create 32 in
-    let parts = ref [] and docs = ref [] and fns = ref [] and k = ref 0 in
+    let parts = ref [] and docs = ref [] and fns = ref [] and groups = ref [] and k = ref 0 in
     List.iter (function
         | `Text t -> Buffer.add_string buf t
         | `Shown s ->
@@ -2219,10 +2253,11 @@ let concat = function
           parts := !parts @ List.map (fun (p, (a, b)) -> !k :: p, (a + n, b + n)) (whole @ s.parts);
           docs := !docs @ within !k s.docs;
           fns := !fns @ within !k s.fns;
+          groups := !groups @ List.map (fun p -> !k :: p) s.groups;
           incr k)
       pieces;
     let text = Buffer.contents buf in
-    {text; parts = ([], (0, String.length text)) :: !parts; docs = !docs; fns = !fns}
+    {text; parts = ([], (0, String.length text)) :: !parts; docs = !docs; fns = !fns; groups = !groups}
 
 (* What a slot shows: for each name bound there, or the expression it's
    beside, its type and its value, so far as they're known, as in
@@ -2277,34 +2312,153 @@ let applied_within (base : expr) steps args : expr =
   | [] -> e (Apply {f = base; args})
   | steps -> e (Match (base, [pattern steps, e (Apply {f = e (Var found_name); args}); p Wildcard, e Hole]))
 
-(* [s] with what each function in it returns after it, as far as it's
-   found, if it's called, and in turn, what the functions in that return *)
+(* A function type's parameters' types, and what it returns once it's given
+   them all, as text, with the same names for the same variables. A
+   parameter that's a function is in parentheses, as it is in the type. *)
+let signature ?(n = max_int) ty =
+  let text, spans = List.hd (Type.show_all_spans [ty]) in
+  let at path = match List.assoc_opt path spans with Some (a, b) -> String.sub text a (b - a) | None -> "" in
+  let rec go path = function
+    | param :: rest when List.length path < n ->
+      let params, result = go (path @ [1]) rest in
+      let shown = at (path @ [0]) in
+      (if is_function param then "(" ^ shown ^ ")" else shown) :: params, result
+    | _ -> [], at path
+  in
+  go [] (inputs_of ty)
+
+(* Where the input for an argument goes in the text of a function shown,
+   which takes up no columns of its own *)
+let input_mark = "\000"
+
+(* A function shown: a mark for the input for each of its arguments, an
+   arrow after each, and then [r], what it returns, as its part *)
+let function_shown (fn : fn) r =
+  let inputs = String.concat "" (List.init fn.arity (fun _ -> input_mark ^ " -> ")) in
+  let n = String.length inputs in
+  let r = if List.mem_assoc [] r.parts then r else {r with parts = ([], (0, String.length r.text)) :: r.parts} in
+  {text = inputs ^ r.text;
+   parts = ([], (0, n + String.length r.text)) :: List.map (fun (p, (a, b)) -> 0 :: p, (a + n, b + n)) r.parts;
+   docs = within 0 r.docs;
+   fns = ([], fn) :: within 0 r.fns;
+   groups = List.map (fun p -> 0 :: p) r.groups}
+
+(* [s] with [c] in place of its part [part], at [a] to [b] *)
+let splice s part (a, b) c =
+  let n = String.length c.text in
+  let shift x = if x >= b then x + n - (b - a) else x in
+  let inner l = List.map (fun (p, x) -> part @ p, x) l in
+  {text = String.sub s.text 0 a ^ c.text ^ String.sub s.text b (String.length s.text - b);
+   parts = List.filter_map (fun (p, (x, y)) -> if p = part then None else Some (p, (shift x, shift y))) s.parts
+           @ List.map (fun (p, (x, y)) -> part @ p, (x + a, y + a)) c.parts;
+   docs = s.docs @ inner c.docs;
+   fns = List.filter (fun (p, _) -> p <> part) s.fns @ inner c.fns;
+   groups = s.groups @ List.map (fun p -> part @ p) c.groups}
+
+(* [s] with each function in it shown with its inputs, and then what it
+   returns, as far as it's found, if it's called, or else the type of what
+   it would, and in turn, the functions in that *)
 let rec called ev s =
   let pending = ev.rest <> None in
   (* From the last, so where those before are stays the same *)
   let fns = List.sort (fun (p, _) (q, _) -> compare (List.assoc_opt q s.parts) (List.assoc_opt p s.parts)) s.fns in
-  List.fold_left (fun s (part, fn) ->
+  List.fold_left (fun s (part, (fn : fn)) ->
       match List.assoc_opt part s.parts with
       | None -> s
-      | Some (a, b) ->
+      | Some span ->
         let returned, r =
           match List.assoc_opt fn.key ev.applied with
-          | Some (Ok r) -> `Returned, after_text " = " (called ev r)
-          | Some (Error msg) -> `Wrong, plain ("  " ^ msg)
-          | None when given fn.key && pending -> `Pending, plain " = "
-          | None -> `Not_called, plain ""
+          | Some (Ok r) -> `Returned, called ev r
+          | Some (Error msg) -> `Wrong, plain msg
+          | None when given fn.key fn.arity && pending -> `Pending, plain ""
+          | None -> `Not_called, plain (snd (signature ~n:fn.arity fn.ty))
         in
-        (* What it returns is the function's first part *)
-        let inner l = List.map (fun (p, x) -> part @ (0 :: p), x) l in
-        let n = String.length r.text in
-        let shift x = if x >= b then x + n - (b - a) else x in
-        let parts = List.map (fun (p, (x, y)) -> if p = part then p, (a, a + n) else p, (shift x, shift y)) s.parts in
-        let r_parts = List.map (fun (p, (x, y)) -> p, (x + a, y + a)) r.parts in
-        {text = String.sub s.text 0 a ^ r.text ^ String.sub s.text b (String.length s.text - b);
-         parts = parts @ inner r_parts;
-         docs = s.docs @ inner r.docs;
-         fns = List.map (fun (p, f) -> p, if p = part then {f with returned} else f) s.fns @ inner r.fns})
+        splice s part span (function_shown {fn with returned} r))
     s fns
+
+(* A part of what's shown, by its path and span, and the parts within it,
+   last first, as they're found *)
+type part_tree = Part_tree of int list * int * int * part_tree list ref
+
+(* [s] laid out in [width] columns: each tuple or record in it that doesn't
+   fit on a line has its items a line to each, after their commas, lined
+   up under its bracket, and each function, its inputs and what it
+   returns, before their arrows, lined up under its first input, as types
+   are. An input takes up the room of what's typed in it, or of its
+   parameter's type. *)
+let lay_out width s =
+  if s.groups = [] && s.fns = [] || width = max_int then s
+  else begin
+    let items = ref [] in
+    let emit item = items := item :: !items in
+    let text a b = if a < b then emit (Type.Text (String.sub s.text a (b - a))) in
+    (* The parts as a tree, by their spans, those with the same span
+       within the one with the shorter path *)
+    let sorted =
+      List.sort (fun (p, (a, b)) (q, (c, d)) -> compare (a, -b, List.length p) (c, -d, List.length q)) s.parts
+    in
+    let top = ref [] and open_ = ref [] in
+    List.iter (fun (path, (a, b)) ->
+        let rec close () =
+          match !open_ with
+          | Part_tree (_, c, d, _) :: rest when not (c <= a && b <= d) -> open_ := rest; close ()
+          | _ -> ()
+        in
+        close ();
+        let node = Part_tree (path, a, b, ref []) in
+        (match !open_ with Part_tree (_, _, _, kids) :: _ -> kids := node :: !kids | [] -> top := node :: !top);
+        open_ := node :: !open_)
+      sorted;
+    let room (fn : fn) i expected =
+      let typed = Option.value (Hashtbl.find_opt inputs (param_key fn.key i)) ~default:"" in
+      max 1 (if typed <> "" then String.length typed else columns expected)
+    in
+    let rec range a b kids =
+      let pos = List.fold_left (fun pos (Part_tree (_, c, d, _) as kid) -> text pos c; node kid; d) a kids in
+      text pos b
+    and node (Part_tree (path, a, b, kids)) =
+      let kids = List.rev !kids in
+      emit (Start path);
+      begin match kids, List.assoc_opt path s.fns with
+        | _, Some fn ->
+          emit Open;
+          List.iteri (fun i expected ->
+              let mark = a + i * (String.length input_mark + 4) in
+              emit (Room (room fn i expected));
+              text mark (mark + String.length input_mark);
+              emit (Sep {flat = " -> "; broken = "-> "; newline = true}))
+            (fst (signature ~n:fn.arity fn.ty));
+          range (a + fn.arity * (String.length input_mark + 4)) b kids;
+          emit Close
+        | Part_tree (_, first, _, _) :: _, None when List.mem path s.groups && (s.text.[a] = '{' || s.text.[a] = '(') ->
+          emit Open;
+          text a (a + 1);
+          emit (Sep {flat = ""; broken = " "; newline = false});
+          text (a + 1) first;
+          let last = List.fold_left (fun pos (Part_tree (_, c, d, _) as kid) ->
+              if pos > a + 1 then begin
+                let between = String.sub s.text pos (c - pos) in
+                if String.starts_with ~prefix:", " between then begin
+                  emit (Sep {flat = ", "; broken = ", "; newline = true});
+                  text (pos + 2) c
+                end
+                else text pos c
+              end;
+              node kid;
+              d)
+              (a + 1) kids
+          in
+          emit (Sep {flat = ""; broken = ""; newline = true});
+          text last b;
+          emit Close
+        | _ -> range a b kids
+      end;
+      emit (Stop path)
+    in
+    range 0 (String.length s.text) (List.rev !top);
+    let text, parts = Type.lay_out ~measure:columns width (List.rev !items) in
+    {s with text; parts}
+  end
 
 (* The free variables of each node, by path *)
 let free_variables (program : path Type.expr) =
@@ -2417,8 +2571,12 @@ let evaluation doc (program : path Type.expr) errors =
   (* [r] as it's shown, with [key] for the functions in it, whose arguments
      are read where [scope] is, if it's in the program *)
   let shown key scope (r : Runtime.shown) =
-    let fns = List.map (fun (part, (_, ty)) -> part, {key = fn_key key part; scope; ty; returned = `Not_called}) r.fns in
-    {text = r.text; parts = r.spans; docs = r.docs; fns}
+    let fns = List.map (fun (part, (_, ty)) ->
+        let site = match scope with Some scope -> Within (scope, ty) | None -> Outside ty in
+        part, {key = fn_key key part; site; ty; arity = arity ty; returned = `Not_called})
+        r.fns
+    in
+    {text = r.text; parts = r.spans; docs = r.docs; fns; groups = r.groups}
   in
   (* What a let binds, each shown in its notations *)
   let show_bound sc pat env env' =
@@ -2508,12 +2666,12 @@ let evaluation doc (program : path Type.expr) errors =
   and call sc env whole (value : path Type.expr) value_path at =
     let at = sc.real at in
     match List.assoc_opt at ev.slots with
-    | Some (Call {key; returns}, _) when given key ->
+    | Some (Call {key; returns; arity; _}, _) when given key arity ->
       let fail msg = ev.calls <- (at, Error msg) :: ev.calls; applied key (Error msg); Runtime.Done () in
       let report = Option.iter (fun msg -> ev.calls <- (at, Error msg) :: ev.calls; applied key (Error msg)) in
       let within prefix p = is_prefix prefix p in
       let moved prefix target p = sc.real (target @ List.drop (List.length prefix) p) in
-      begin match arguments key, get untyped (E sc.source) value_path with
+      begin match Option.get (arguments key arity), get untyped (E sc.source) value_path with
         | Error msg, _ -> fail msg
         | Ok args, E {expr = Function {params; body}; _} when List.compare_lengths args params = 0 ->
           let body_path = value_path @ [body_index params] in
@@ -2568,12 +2726,13 @@ let evaluation doc (program : path Type.expr) errors =
       | Some (Call {key; _}, _) -> Some key
       | _ -> None
     in
-    fns |> each (fun (part, (steps, _)) ->
+    fns |> each (fun (part, (steps, ty)) ->
         let key = fn_key key part in
-        if not (given key) || own = Some key then Runtime.Done ()
-        else match arguments key with
-          | Error msg -> applied key (Error msg); Done ()
-          | Ok args ->
+        if own = Some key then Runtime.Done ()
+        else match arguments key (arity ty) with
+          | None -> Done ()
+          | Some (Error msg) -> applied key (Error msg); Done ()
+          | Some (Ok args) ->
             let probe = applied_within base steps args in
             (* The value's where the probe's first part is, and the rest of
                the probe isn't anywhere in the program *)
@@ -2760,49 +2919,20 @@ let arguments_changed = ref (fun () -> ())
 let argument_inputs : (string list, Dom_html.inputElement Js.t) Hashtbl.t = Hashtbl.create 8
 
 
-(* Where each function whose arguments can be typed in is, by its key, as
-   last drawn: a call beside the program, or one within a value, where its
-   arguments are read, in the program or outside it, and its type *)
-type argument_site = Call_at of path | Within of path * Type.t | Outside of Type.t
-
+(* Where each function is, by its key, as last drawn *)
 let argument_paths : (string list, argument_site) Hashtbl.t = Hashtbl.create 8
 
-(* Which of the arguments in [text] the caret's in, by how many come before
-   it: a new one, after a space, or else the one it's at the end of *)
-let argument_at text caret =
-  let lexemes = List.filter (fun l -> l.start < caret) (lex text) in
-  let starts = function
-    | Token (Ident _ | Literal _ | Underscore | Dep _ | Tag _ | LeftParen | LeftCurly) | Question | Partial -> true
-    | _ -> false
-  in
-  let rec go depth count prev = function
-    | [] -> count
-    | l :: rest ->
-      (* A literal's notation isn't one *)
-      let count = if depth = 0 && starts l.kind && prev <> Some (Token Parsing.Using) then count + 1 else count in
-      let depth =
-        match l.kind with
-        | Token (LeftParen | LeftCurly | LeftSquare) -> depth + 1
-        | Token (RightParen | RightCurly | RightSquare) -> depth - 1
-        | _ -> depth
-      in
-      go depth count (Some l.kind) rest
-  in
-  let count = go 0 0 None lexemes in
-  match List.rev lexemes with
-  | last :: _ when last.stop >= caret -> max 0 (count - 1)
-  | _ -> count
-
-(* What can be chosen to type for the argument the caret's in, ranked by
-   the type of the function's parameter for it *)
+(* What can be chosen to type for an argument, ranked by the type of the
+   function's parameter for it *)
 let argument_completions a =
   let inputs = Option.fold ~none:[] ~some:inputs_of a.fn_type in
-  let expected = List.nth_opt inputs (argument_at a.typed.text a.typed.caret) in
+  let expected = List.nth_opt inputs a.index in
   a.typed.completions <- completions (E a.source) a.fn a.typed.scope (Option.bind expected known_type)
 
-(* A prompt for the arguments for the function at [site]: the variables in
-   scope where they're read, and the type of the function called *)
-let argument_prompt_for st site text =
+(* A prompt for the argument for the [index]th parameter of the function at
+   [site]: the variables in scope where it's read, and the type of the
+   function called *)
+let argument_prompt_for st site index text =
   let root = E st.doc in
   let in_scope scope = match at_hole root scope with Some (vars, _, _) -> vars | None -> [] in
   let fn, vars, fn_type =
@@ -2820,19 +2950,29 @@ let argument_prompt_for st site text =
   let typed = prompt text in
   typed.anchor <- String.length text;
   typed.scope <- vars;
-  let a = {fn; fn_type; source = st.doc; typed} in
+  let a = {fn; fn_type; index; source = st.doc; typed} in
   argument_completions a;
   a
 
-let argument_input st key =
+(* The input for the argument for the [index]th parameter of the function
+   with [fn] as its key, which shows the parameter's type, [expected],
+   until it's typed in *)
+let argument_input st fn index expected =
+  let key = param_key fn index in
+  let fit (input : Dom_html.inputElement Js.t) =
+    let typed = String.length (Js.to_string input##.value) in
+    input##.style##.width := Js.string (Printf.sprintf "%dch" (max 1 (if typed > 0 then typed else columns expected)))
+  in
   match Hashtbl.find_opt argument_inputs key with
-  | Some input -> input
+  | Some input ->
+    input##.placeholder := Js.string (arrows expected);
+    fit input;
+    input
   | None ->
     let input = Dom_html.createInput doc in
     input##.className := Js.string "arguments";
-    let fit () =
-      input##.style##.width := Js.string (Printf.sprintf "%dch" (max 1 (String.length (Js.to_string input##.value))))
-    in
+    input##.placeholder := Js.string (arrows expected);
+    let fit () = fit input in
     fit ();
     (* Keys and clicks are its own, not the editor's *)
     let own = Dom_html.handler (fun ev -> Dom_html.stopPropagation ev; Js._true) in
@@ -2853,10 +2993,10 @@ let argument_input st key =
       | Some (k, a) when k = key && a.source == st.doc -> Some a
       | _ ->
         Option.map (fun at ->
-            let a = argument_prompt_for st at (Js.to_string input##.value) in
+            let a = argument_prompt_for st at index (Js.to_string input##.value) in
             st.arguments <- Some (key, a);
             a)
-          (Hashtbl.find_opt argument_paths key)
+          (Hashtbl.find_opt argument_paths fn)
     in
     input##.onkeydown := Dom_html.handler (fun ev ->
         Dom_html.stopPropagation ev;
@@ -2884,7 +3024,7 @@ let argument_input st key =
         | _ ->
           if name = "Enter" || name = "Escape" then input##blur;
           Js._true);
-    (* Moving the caret changes which argument it's in *)
+    (* Moving the caret changes the word completed *)
     input##.onkeyup := Dom_html.handler (fun ev ->
         let name = Js.Optdef.case ev##.key (fun () -> "") Js.to_string in
         (match prompt () with
@@ -2935,15 +3075,21 @@ let draw_parts ?(each = fun _ _ -> ()) st (el : Dom_html.element Js.t) s =
         | Some blocks, _ ->
           Dom.appendChild span (draw_document blocks);
           List.filter (fun (_, (c, d)) -> not (a <= c && d <= b)) rest
+        (* An input at each of its marks, and then what it returns *)
         | None, Some fn ->
-          Hashtbl.replace argument_paths fn.key
-            (match fn.scope with Some scope -> Within (scope, fn.ty) | None -> Outside fn.ty);
-          Dom.appendChild span (argument_input st fn.key);
+          Hashtbl.replace argument_paths fn.key fn.site;
+          let params = Array.of_list (fst (signature ~n:fn.arity fn.ty)) in
+          let r = match List.assoc_opt (part @ [0]) s.parts with Some (r, _) -> r | None -> b in
+          List.iteri (fun i piece ->
+              if i > 0 then Dom.appendChild span (argument_input st fn.key (i - 1) params.(i - 1));
+              if piece <> "" then Dom.appendChild span (code piece))
+            (String.split_on_char input_mark.[0] (String.sub s.text a (r - a)));
           let returned = Dom_html.createSpan doc in
           returned##.className := Js.string (match fn.returned with
-              | `Pending -> "returned pending" | `Wrong -> "returned wrong" | _ -> "returned");
+              | `Pending -> "returned pending" | `Wrong -> "returned wrong"
+              | `Not_called -> "returned type" | `Returned -> "returned");
           Dom.appendChild span returned;
-          build returned a b rest
+          build returned r b rest
         | None, None -> build span a b rest
       in
       Dom.appendChild parent span;
@@ -2980,6 +3126,9 @@ let draw_shown st path (el : Dom_html.element Js.t) s =
   pick [] el;
   slot_parts := (path, [] :: List.map fst parts) :: List.remove_assoc path !slot_parts
 
+(* The columns a slot has, by its path and depth, as last drawn *)
+let slot_width = ref (fun _ _ -> max_int)
+
 let fill_slot st ev path ((outer, el) : Dom_html.element Js.t * Dom_html.element Js.t) =
   let pending = ev.rest <> None in
   let value path =
@@ -2988,37 +3137,46 @@ let fill_slot st ev path ((outer, el) : Dom_html.element Js.t * Dom_html.element
     | None when pending && not (List.mem path ev.static) -> `Pending
     | None -> `Nothing
   in
-  (* Pending values are drawn as dots, by the stylesheet *)
+  (* Pending values are drawn as dots, by the stylesheet. A call shows an
+     input for each argument, and then what it returns once it's found,
+     and until then, the type of what it would. *)
   let shown, tooltip, name =
     match List.assoc_opt path ev.slots with
-    | Some (Call {key; returns}, _) ->
-      let returned =
+    | Some (Call {key; returns; ty; arity}, _) ->
+      let not_called = `Not_called, plain (snd (signature ~n:arity ty)), "" in
+      let returned, r, tooltip =
         match List.assoc_opt path ev.calls, returns with
-        | Some (Error msg), _ -> `Wrong msg
-        | Some (Ok shown), _ -> `Found (shown, shown.text)
-        | None, Some r when List.mem r !merged ->
-          (* A function returned shows its own input, after this call's *)
-          (match List.assoc_opt r ev.slots with Some (Call _, _) -> `Nothing | _ -> value r)
-        | None, Some _ -> `Nothing
-        | None, None -> if given key && pending then `Pending else `Nothing
+        | Some (Error msg), _ -> `Wrong, plain msg, msg
+        | Some (Ok shown), _ -> `Returned, called ev shown, shown.text
+        (* What its body returns, unless that's a function, which shows its
+           own inputs, after this call's *)
+        | None, Some r ->
+          begin match List.assoc_opt r ev.slots, value r with
+            | Some (Call _, _), _ -> `Returned, plain "", ""
+            | _, `Found (shown, _) -> `Returned, called ev shown, ""
+            | _, `Pending -> `Pending, plain "", "evaluating"
+            | _, `Nothing -> not_called
+          end
+        | None, None -> if given key arity && pending then `Pending, plain "", "evaluating" else not_called
       in
-      begin match returned with
-        | `Found (shown, tooltip) -> after_text " = " shown, tooltip, "returned"
-        | `Pending -> plain " = ", "evaluating", "returned pending"
-        | `Nothing -> plain "", "", "returned"
-        | `Wrong msg -> plain ("  " ^ msg), msg, "returned wrong"
-      end
+      let name = List.nth key (List.length key - 1) in
+      let prefix = if List.mem path !merged then "" else if name = "" then ": " else name ^ " : " in
+      after_text prefix (function_shown {key; site = Call_at path; ty; arity; returned} r), tooltip, ""
     | _ when List.mem path !merged -> plain "", "", "value"
     | _ ->
       let types = Option.value (List.assoc_opt path ev.types) ~default:[] in
       match List.assoc_opt path ev.found, value path with
-      | Some found, _ -> combined types found, "", "value"
+      (* A value is shown alone, after `=` if it has no name *)
+      | Some found, _ ->
+        let shown = called ev (combined [] found) in
+        (if List.for_all (fun (name, _) -> name = None) found then after_text "= " shown else shown), "", "value"
       | None, `Pending ->
         let shown = combined types [] in
         (if shown.text = "" then shown else concat [`Shown shown; `Text " = "]), "evaluating", "value pending"
       | None, _ -> combined types [], "", "value"
   in
-  let shown = called ev shown in
+  let depth = Option.fold ~none:0 ~some:snd (List.assoc_opt path ev.slots) in
+  let shown = lay_out (!slot_width path depth) shown in
   el##.className := Js.string name;
   el##.title := Js.string (arrows tooltip);
   slot_shown := (path, shown) :: List.remove_assoc path !slot_shown;
@@ -3052,20 +3210,14 @@ let slot st ev path =
   let depth d = ignore (el##.style##setProperty (Js.string "--depth") (Js.string (string_of_int d)) Js.undefined) in
   let shown =
     match List.assoc_opt path ev.slots with
-    | Some (Call {key; _}, d) ->
+    (* Drawn within, so a function its body returns, called right after,
+       can go after it *)
+    | Some (Call _, d) ->
       el##.className := Js.string "value call";
       depth d;
-      if not (List.mem path !merged) then begin
-        let name = List.nth key (List.length key - 1) in
-        let ty = List.find_map (fun (_, t) -> Some t) (Option.value (List.assoc_opt path ev.types) ~default:[]) in
-        let typed = Option.fold ~none:"" ~some:(fun t -> (if name = "" then ": " else " : ") ^ t.text) ty in
-        Dom.appendChild el (text (arrows (name ^ typed) ^ " "))
-      end;
-      Hashtbl.replace argument_paths key (Call_at path);
-      Dom.appendChild el (argument_input st key);
-      let returned = Dom_html.createSpan doc in
-      Dom.appendChild el returned;
-      returned
+      let content = Dom_html.createSpan doc in
+      Dom.appendChild el content;
+      content
     | Some (Value, d) ->
       depth d;
       el
@@ -3450,26 +3602,33 @@ let draw_result st (a : analysis) =
     el
   in
   let note s = Dom.appendChild (add "note") (text s) in
+  (* How many characters wide [el] is *)
+  let width el =
+    let probe = Dom_html.createSpan doc in
+    Dom.appendChild probe (text "0000000000");
+    Dom.appendChild el probe;
+    let ch = Js.to_float (probe##getBoundingClientRect)##.width /. 10. in
+    Dom.removeChild el probe;
+    if ch > 0. then int_of_float (float el##.clientWidth /. ch) else max_int
+  in
   match !tab with
   | Source_tab -> ()
   | Value_tab ->
     let ev = a.evaluation in
-    if Type.is_error (Type.prune a.program.ty) then note "The program's type isn't known."
-    else begin
-      (* Laid out in the pane's columns, after the `: ` *)
-      let el = add "type" and probe = Dom_html.createSpan doc in
-      Dom.appendChild probe (text "0000000000");
-      Dom.appendChild el probe;
-      let ch = Js.to_float (probe##getBoundingClientRect)##.width /. 10. in
-      let width = if ch > 0. then int_of_float (float el##.clientWidth /. ch) - 2 else max_int in
-      let shown, _ = List.hd (Type.show_all_spans ~measure:columns ~widths:[width] [a.program.ty]) in
-      el##.innerHTML := Js.string "";
-      Dom.appendChild el (text (arrows (": " ^ String.concat "\n  " (String.split_on_char '\n' shown))))
-    end;
+    (* The value, or until there's one, the type, laid out in the pane *)
+    let typed () =
+      if Type.is_error (Type.prune a.program.ty) then note "The program's type isn't known."
+      else begin
+        (* After the `: ` *)
+        let el = add "type" in
+        let shown, _ = List.hd (Type.show_all_spans ~measure:columns ~widths:[width el - 2] [a.program.ty]) in
+        Dom.appendChild el (text (arrows (": " ^ String.concat "\n  " (String.split_on_char '\n' shown))))
+      end
+    in
     begin match ev.outside with
-      | Some shown -> ignore (draw_parts st (add "shown") (called ev (after_text "= " shown)))
-      | None when ev.rest <> None -> Dom.appendChild (add "note pending") (text "Evaluating")
-      | None -> note "The program has no value."
+      | Some shown -> let el = add "shown" in ignore (draw_parts st el (lay_out (width el) (called ev shown)))
+      | None when ev.rest <> None -> typed (); Dom.appendChild (add "note pending") (text "Evaluating")
+      | None -> typed (); note "The program has no value."
     end;
     match List.length a.problems with
     | 0 -> ()
@@ -3756,10 +3915,10 @@ and draw_now st =
      the program, or under it, for those that go there *)
   let beside, under = slot_widths () in
   let types moved =
+    slot_width := (fun path depth -> if List.mem path moved then under else beside depth);
     evaluation.types <-
       List.map (fun (path, (_, items)) -> path, items)
-        (type_items ~hidden:(!covered @ !merged) program
-           ~width:(fun path depth -> if List.mem path moved then under else beside depth))
+        (type_items ~hidden:(!covered @ !merged) program ~width:!slot_width)
   in
   types [];
   List.iter (fun (path, els) -> fill_slot st evaluation path els) !slot_elements;
