@@ -1,0 +1,1 @@
+line 3, column 60: cannot unify corec _. {head : *, ..} with corec@go _. {head : rec 'a. [#succ 'a, #zero], tail : *}: one is what `go` is yet to make, and the other is all there - only what's all there can be looked at, and `^` puts it below what `go` makes

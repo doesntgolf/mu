@@ -1,1 +1,1 @@
-line 1, column 10: recursion index escapes
+line 1, column 10: subterms in `go` can't leave it, except in what it gives back

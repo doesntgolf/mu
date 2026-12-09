@@ -1,0 +1,1 @@
+the corec 'a. [#cons ([#a, #b, #c, ..], 'a), #nil, ..] ~#cons (#a, ~#cons (#b, ~#cons (#c, ~#nil)))

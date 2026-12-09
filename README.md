@@ -87,8 +87,9 @@ a clause `#some _ -> e3` leaves the payload's type open. A variant type that's a
 closed, like an annotated one, must have all of its tags handled. If there's more than one
 way to choose which types to close, as in `x [#p {a = #x, b = _} -> e1, #p {a = _, b = #y}
 -> e2]`, which could close either `.a` or `.b`, it's an error - so the inferred type never
-depends on a choice. A catch-all clause or a type annotation resolves it. The prefix forms `&e` and
-`the T e` include applications in `e`, but not a match, so `&x [&y -> y]` matches on `&x`.
+depends on a choice. A catch-all clause or a type annotation resolves it. The prefix forms `&e`,
+`~e`, `^e`, `forget e` and `the T e` include applications in `e`, but not a match, so
+`&x [&y -> y]` matches on `&x`.
 
 Functions are written `fun a b -> body`, where the parameters are patterns, and are
 curried: `fun a b -> body` is `fun a -> fun b -> body`. They're applied by writing their
@@ -207,6 +208,14 @@ type of `e` is inferred: passing a child to `f` gives it the type of `e` itself.
 written outside of the `recur`, like a `length` function, take an index-polymorphic type,
 so they also work on subterms.
 
+When a type is shown, its index is shown after `rec` where it says something: a subterm in
+`recur f`, as `rec@f 'l. …`, and an index variable, if it appears more than once, as in
+`fun l -> l [&#cons (_, t) -> t, &#nil -> l]`, which has type
+`(rec@'i 'a. [#cons ('b, 'a), #nil]) -> rec@'i 'c. [#cons ('b, 'c), #nil]`: what it gives
+is a subterm wherever what it's given is. An absent index isn't shown, so a type at rest is
+just `rec 'l. …`. Where two types differ only by their index, the error says so, like
+"one is a subterm in `f`, and the other is plain data".
+
 Like a function application, each iteration of a `recur` introduces its own abstract
 types - both those created by `abstract`, and those opened by calling a function with
 existential types. So abstract types introduced in the body may not occur in the result,
@@ -235,6 +244,79 @@ let merge less xs ys =
                             #false -> &#cons (y, inner yt)]]]
 in ...
 ```
+
+A subterm put in new nodes beside what the recursion makes has the index, while the new
+nodes don't, so they don't fit together: an insertion into a tree that copies the way down,
+like `&#node (ins l, k, r)`, keeps `r`, which still has the index. `forget e` is `e` without
+the innermost `recur`'s index, as plain data, which can't be continued with, so
+`&#node (ins l, k, forget r)` is a tree like any other. Since `forget e`'s type is only known
+once the `recur`'s body is, as `e`'s may not be until it's passed to `f`, it's checked then,
+and is an error if it still has the index after all.
+
+### Codata
+
+`rec` types are inductive: their values are finite, so a `recur` over one ends. Their dual,
+`corec` types, are coinductive: their values may go on forever, like a stream,
+`corec 's. {head : 'a, tail : 's}`, which is never empty. What's below each layer is made
+only when it's looked at, so a program can only ever look at as much of one as it can make.
+
+A layer of codata is made with `~e`, and looked at, or unfolded, with the pattern `~p`, as
+in `s [~{head, tail} -> head]`. Codata that goes on forever is made by `corecur`, the dual
+of `recur`, which has no input to recurse on, only seeds:
+
+```
+let from = corecur from(n = 0) do {head = n, tail = from (&#succ n)} in ...
+```
+
+`body` is the top layer, which `corecur` folds, and within it, `from` makes the codata
+below, from new seeds, the first time it's looked at. Without seeds, as in
+`corecur ones() do {head = 1, tail = ones}`, the name is the codata itself.
+
+What `from` makes is productive - each time a layer is looked at, it's made in a finite
+number of steps - by the dual of a `recur`'s index. What `from` gives has a fresh index,
+shown as `corec@from 's. …`, as does a layer over it, and only codata with its index
+absent can be unfolded. So the
+body can't look at what it's yet to make, which would never end: in
+`corecur bad() do {head = bad [~{head, ..} -> head], tail = bad}`, the unfolding is an
+error. A layer folded around what it's yet to make is yet to be made too, so one
+iteration can make several layers, as in `{head = 1, tail = ~{head = 2, tail = from n}}`.
+On the way out, the index becomes absent, since the codata is then all there to look at.
+Like `recur`'s, the index can't escape, nor can the abstract types each iteration
+introduces. But unlike `recur`'s, it can be anywhere in the body, even in the seeds, since
+what has it can only be passed along, never made to give anything.
+
+As with `recur`, it's what the index allows that lets ordinary functions help. A
+function that only builds codata, like `cons x s = ~{head = x, tail = s}`, is
+index-polymorphic, so it takes what `from` gives, while one that looks at codata, like
+`head`, needs it all there. `from` is an ordinary value too, so an infinite tree's children
+can be made by mapping it over a list, `{label = x, kids = map from (children x)}`, which a
+syntactic check of where calls are could never see is productive.
+
+Finished codata, all there, can go below a layer the body makes with `^e`, which gives
+`e` the innermost `corecur`'s index: in appending one list that may go on forever to
+another, once the first ends, the rest is the second, as it is:
+
+```
+let append xs ys =
+  corecur app(l = xs) do
+    l [~#cons (x, t) -> #cons (x, app t),
+       ~#nil -> ys [~#nil -> #nil, ~#cons (y, t) -> #cons (y, ^t)]]
+in ...
+```
+
+Like `forget`, `^e` is checked once the body is, and it's an error if `e` has the index.
+Only unification is involved, so what's not productive, like filtering a stream, which
+may never find what it's after, can't be written, nor can definitions that look at their
+own output, like `fibs` in Haskell, which is written with its state in the seeds instead:
+`corecur fib(a = 0, b = 1) do {head = a, tail = fib b (nat.add a b)}`.
+
+Codata and inductive data can be nested: a stream processor,
+`corec 'x. rec 'y. [#get ('a -> 'y), #put ('b, 'x)]`, reads finitely many inputs before
+each output, which a `corecur` that runs it on a stream can find with a `recur` over the
+`#get`s.
+
+The environment shows codata as far as it's been made, and a few layers further, making
+them if it must, and the rest as `…`.
 
 ### Existential types and type annotation
 
@@ -362,12 +444,11 @@ least key, and `size`. A set has `empty`, `add`, `remove`, `mem`, `fold`, `union
 `Map('k, 'v)`, so maps ordered by different `compare`s, or by the same one given twice,
 can't be mixed up, as with an OCaml functor.
 
-Both are red-black trees. Since a `recur`'s subterms have their own index, it can't put
-them in new nodes beside what it builds, as an insertion that copies the way down would.
-So an insertion or a removal goes down with one `recur`, which gives back the way it went:
-each step's node, without the child it went into, and the subtrees beside it, which are
-subterms leaving the `recur`. Then another `recur`, over that list, builds the tree back up,
-balancing it as it goes.
+Both are red-black trees. An insertion or a removal goes down with one `recur`, which
+gives back the way it went: each step's node, without the child it went into, and the
+subtrees beside it, which are subterms leaving the `recur`. Then another `recur`, over that
+list, builds the tree back up, balancing it as it goes. (An insertion can also copy the way
+down in one `recur`, using `forget`.)
 
 #### Package dependencies
 

@@ -132,6 +132,7 @@ let rec annotation : Annot.t -> string = function
     "[" ^ String.concat ", " (List.map tag fields @ rest) ^ "]"
   | Function (input, output) -> atomic_annotation input ^ " -> " ^ annotation output
   | Rec (name, body) -> "rec '" ^ name ^ ". " ^ annotation body
+  | Corec (name, body) -> "corec '" ^ name ^ ". " ^ annotation body
 
 (* A field that's absent, `-name`, or a flag, `name?` or `name?'p` *)
 and flag name : Annot.field -> string = function
@@ -143,7 +144,7 @@ and flag name : Annot.field -> string = function
 (* A type where it's a part of what's around it, in parentheses if it would
    go on past its end *)
 and atomic_annotation = function
-  | Function _ | Rec _ as ty -> "(" ^ annotation ty ^ ")"
+  | Function _ | Rec _ | Corec _ as ty -> "(" ^ annotation ty ^ ")"
   | ty -> annotation ty
 
 (* A node's concrete syntax: its text, and the nodes within it. A function
@@ -171,11 +172,12 @@ let parts ?(sugared = false) ?(comments = true) s node =
   (* What would take in what's after it *)
   let open_ended x =
     match s.of_expr x with
-    | Let _ | Function _ | Abstract _ | Alias _ | Recur _ | With _ | Bind _ -> true
+    | Let _ | Function _ | Abstract _ | Alias _ | Recur _ | Corecur _ | With _ | Bind _ -> true
     | _ -> false
   in
   let postfixed x = match s.of_expr x with Match _ | Notated _ -> true | _ -> false in
-  (* The operand of `&`, `the T` and `pure`, which takes no postfix *)
+  (* The operand of `&`, `~`, `^`, `forget`, `the T` and `pure`, which takes
+     no postfix *)
   let operand x = parens (open_ended x || postfixed x) (E x) in
   (* What a match or `using` follows. A literal before `using` would be its
      notation. *)
@@ -192,7 +194,7 @@ let parts ?(sugared = false) ?(comments = true) s node =
   let rec open_pattern q =
     match s.of_pat q with
     | The _ -> true
-    | Roll r -> (match s.of_pat r with Or _ | As _ -> false | _ -> open_pattern r)
+    | Roll r | Unfold r -> (match s.of_pat r with Or _ | As _ -> false | _ -> open_pattern r)
     | _ -> false
   in
   let params ps = sep_by " " (List.map (fun q -> parens (not (atomic_pattern q)) (P q)) ps) in
@@ -236,6 +238,13 @@ let parts ?(sugared = false) ?(comments = true) s node =
         [Text ("recur " ^ name ^ "("); Part (P root); Text " <- "; Part (E input)]
         @ List.concat_map (fun (q, init) -> [Text ", "; Part (Acc (q, init))]) accs
         @ [Text ") do "; Part (E body)]
+      | Forget r -> Text "forget " :: operand r
+      | Fold r -> Text "~" :: operand r
+      | Corecur {name; seeds; body} ->
+        [Text ("corecur " ^ name ^ "(")]
+        @ sep_by ", " (List.map (fun (q, init) -> [Part (Acc (q, init))]) seeds)
+        @ [Text ") do "; Part (E body)]
+      | Finished r -> Text "^" :: operand r
       | The (ann, r) -> [Text "the "; Part (T ann); Text " "] @ operand r
       | Notated (r, (name, fields)) -> postfix_base r @ [Text (" using " ^ String.concat "." (name :: fields))]
       | With {builder; body} -> [Text "with "; Part (E builder); Text " do "; Part (E body)]
@@ -257,6 +266,7 @@ let parts ?(sugared = false) ?(comments = true) s node =
       | Variant (tag, None) -> [Text ("#" ^ tag)]
       | Variant (tag, Some r) -> Text ("#" ^ tag ^ " ") :: parens (not (atomic_pattern r)) (P r)
       | Roll r -> Text "&" :: parens (match s.of_pat r with Or _ | As _ -> true | _ -> false) (P r)
+      | Unfold r -> Text "~" :: parens (match s.of_pat r with Or _ | As _ -> true | _ -> false) (P r)
       | The (ann, r) -> [Text "the "; Part (T ann); Text " "; Part (P r)]
       | Or (l, r) ->
         parens (match s.of_pat l with Or _ | As _ -> true | _ -> open_pattern l) (P l)
@@ -284,14 +294,15 @@ let form s = function
     begin match s.of_expr x with
       | Tuple _ -> "tuple" | Record _ -> "record" | Field _ -> "field" | Variant _ -> "variant" | Match _ -> "match"
       | Function _ -> "fun" | Apply _ -> "apply" | Dep _ -> "dep" | Var _ -> "var" | Let _ -> "let"
-      | Roll _ -> "roll" | Recur _ -> "recur" | The _ -> "the" | Abstract _ -> "abstract"
+      | Roll _ -> "roll" | Recur _ -> "recur" | Forget _ -> "forget" | Fold _ -> "fold"
+      | Corecur _ -> "corecur" | Finished _ -> "finished" | The _ -> "the" | Abstract _ -> "abstract"
       | Alias _ -> "alias" | Literal _ -> "literal" | With _ -> "with" | Bind _ -> "bind"
       | Pure _ -> "pure" | Notated _ -> "notated" | Hole -> "hole"
     end
   | P q ->
     begin match s.of_pat q with
       | Var _ -> "var" | Wildcard -> "wildcard" | Tuple _ -> "tuple" | Record _ -> "record" | Variant _ -> "variant"
-      | Roll _ -> "roll" | The _ -> "the" | Or _ -> "or" | As _ -> "as" | Literal _ -> "literal"
+      | Roll _ -> "roll" | Unfold _ -> "unfold" | The _ -> "the" | Or _ -> "or" | As _ -> "as" | Literal _ -> "literal"
     end
   | T _ -> "type"
   | Entry _ -> "entry"
@@ -402,6 +413,16 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
             Recur {name = r.name; root; input; accs; body}
           | _ -> bad ()
         end
+      | Forget _, [r] -> Forget (e r)
+      | Fold _, [r] -> Fold (e r)
+      | Corecur r, cs ->
+        begin match List.rev cs with
+          | E body :: seeds ->
+            let seeds = List.rev_map (function Acc (q, init) -> q, init | _ -> bad ()) seeds in
+            Corecur {name = r.name; seeds; body}
+          | _ -> bad ()
+        end
+      | Finished _, [r] -> Finished (e r)
       | The _, [T ann; r] -> The (ann, e r)
       | Notated (_, notation), [r] -> Notated (e r, notation)
       | With _, [builder; body] -> With {builder = e builder; body = e body}
@@ -430,6 +451,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
       | Variant (tag, _), [] -> Variant (tag, None)
       | Variant (tag, _), [q] -> Variant (tag, Some (p q))
       | Roll _, [r] -> Roll (p r)
+      | Unfold _, [r] -> Unfold (p r)
       | The _, [T ann; r] -> The (ann, p r)
       | Or _, [l; r] -> Or (p l, p r)
       | As (_, name), [l] -> As (p l, name)
@@ -528,6 +550,11 @@ let accs_frame = list_frame "recur f(_ <- _, " ") do _" parse_expr "_ = _" (fun 
       Some (Some ([], 2), all_but_last (List.drop 2 (children untyped read)))
     | _ -> None)
 
+let seeds_frame = list_frame "corecur f(" ") do _" parse_expr "_ = _" (fun read ->
+    match shape_of read with
+    | Some (Corecur {body; _}) when hole (E body) -> Some (Some ([], 0), all_but_last (children untyped read))
+    | _ -> None)
+
 let pat_record_frame = list_frame "{" "}" parse_pat "name = _" (fun read ->
     match pat_shape_of read with Some (Record _) -> Some (Some ([], 0), children untyped read) | _ -> None)
 
@@ -555,6 +582,7 @@ let list_of (node : tree) =
       | Apply _ -> Some (expr_frame, 1, 0)
       | Match _ -> Some (clauses_frame, 1, 0)
       | Recur _ -> Some (accs_frame, 2, 1)
+      | Corecur _ -> Some (seeds_frame, 0, 1)
       | _ -> None
     end
   | P p ->
@@ -1207,7 +1235,8 @@ let lex text =
   go 0 []
 
 let keyword : Parsing.token -> bool = function
-  | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or | As -> true
+  | Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Forget | Corec | Corecur | Do | With | Pure | Or | As ->
+    true
   | _ -> false
 
 (* Whether a token can be part of a word being typed: as much of a name, a
@@ -1310,14 +1339,14 @@ let rec find_var name path (node : tree) =
 (* The nodes [text] has in grouping parentheses it doesn't close, once for
    each, given the spans in it of what it's read as: what starts after each,
    as far as it goes. Parentheses a node starts with, like a tuple's, and a
-   `recur`'s, aren't grouping ones. *)
+   `recur`'s or `corecur`'s, aren't grouping ones. *)
 let unclosed text found =
   let tokens = Array.of_list (lex text) in
   let opens = ref [] in
   Array.iteri (fun i l ->
       match l.kind with
       | Token LeftParen ->
-        let recur = i >= 2 && tokens.(i - 2).kind = Token Recur in
+        let recur = i >= 2 && (tokens.(i - 2).kind = Token Recur || tokens.(i - 2).kind = Token Corecur) in
         if not recur then opens := i :: !opens
       | Token RightParen -> (match !opens with _ :: rest -> opens := rest | [] -> ())
       | _ -> ())
@@ -1966,7 +1995,8 @@ let text s = (doc##createTextNode (Js.string s) :> Dom.node Js.t)
 
 (* Text as it's shown, with arrows drawn as arrows rather than as they're
    typed. Text being typed is as typed. *)
-(* How many columns text takes up, with its arrows shown as one *)
+(* How many columns text takes up, with its arrows shown as one, and each
+   character as one, however many bytes it is in UTF-8 *)
 let columns s =
   let n = String.length s in
   let rec go i k =
@@ -1974,6 +2004,7 @@ let columns s =
     else match s.[i], if i + 1 < n then s.[i + 1] else ' ' with
       | '-', '>' | '<', '-' -> go (i + 2) (k + 1)
       | '\000', _ -> go (i + 1) k
+      | c, _ when Char.code c land 0xC0 = 0x80 -> go (i + 1) k
       | _ -> go (i + 1) (k + 1)
   in
   go 0 0
@@ -2307,6 +2338,7 @@ let applied_within (base : expr) steps args : expr =
     | Field_of name :: rest -> p (Record {fields = [name, pattern rest]; rest = true})
     | Payload tag :: rest -> p (Variant (tag, Some (pattern rest)))
     | Unrolled :: rest -> p (Roll (pattern rest))
+    | Unfolded :: rest -> p (Unfold (pattern rest))
   in
   match steps with
   | [] -> e (Apply {f = base; args})

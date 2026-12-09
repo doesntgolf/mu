@@ -1,1 +1,1 @@
-line 1, column 43: cannot unify rec [recur] _. * with rec _. *
+line 1, column 43: cannot unify rec@go _. * with rec _. *: one is a subterm in `go`, and the other is plain data - only a subterm can be passed to `go`, and `forget` makes one plain

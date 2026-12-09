@@ -1,0 +1,1 @@
+line 2, column 39: cannot unify rec 'a. [#nil, #cons ((), 'a)] with corec _. [#nil, ..]: one is inductive, and the other codata

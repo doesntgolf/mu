@@ -1,0 +1,1 @@
+the corec 'a. {head : rec 'b. [#succ 'b, #zero], tail : 'a} ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = ~{head = 1, tail = …}}}}}}}}}}}}}}}}

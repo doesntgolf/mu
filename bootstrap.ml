@@ -9,7 +9,8 @@ module Annot = struct
     | Record of row
     | Variant of row (* each tag's payload, () if it has none *)
     | Function of t * t (* A -> B *)
-    | Rec of string * t
+    | Rec of string * t (* rec 'a. T *)
+    | Corec of string * t (* corec 'a. T *)
 
   and row = {fields : (string * field) list; rest : t option}
 
@@ -102,6 +103,7 @@ module Pat = struct
     | Record of {fields : (string * 'p) list; rest : bool (* `..` *)}
     | Variant of string * 'p option (* without a payload, matching () *)
     | Roll of 'p
+    | Unfold of 'p (* `~p`, a layer of codata *)
     | Or of 'p * 'p
     | As of 'p * string (* `p as x` *)
     | The of Annot.t * 'p
@@ -118,6 +120,7 @@ module Pat = struct
     | Record {fields; rest} -> Record {fields = List.map (fun (name, p) -> name, f p) fields; rest}
     | Variant (tag, p) -> Variant (tag, Option.map f p)
     | Roll p -> Roll (f p)
+    | Unfold p -> Unfold (f p)
     | Or (p, q) -> Or (f p, f q)
     | As (p, name) -> As (f p, name)
     | The (ann, p) -> The (ann, f p)
@@ -129,7 +132,7 @@ module Pat = struct
     | Tuple ps -> ps
     | Record {fields; _} -> List.map snd fields
     | Variant (_, p) -> Option.to_list p
-    | Roll q | The (_, q) | As (q, _) -> [q]
+    | Roll q | Unfold q | The (_, q) | As (q, _) -> [q]
     | Or (q, r) -> [q; r]
     | Var _ | Wildcard | Literal _ -> []
 
@@ -180,6 +183,17 @@ module Expr = struct
         accs : ('p * 'e) list;
         body : 'e
       }
+    | Forget of 'e (* `forget e`, a subterm as plain data *)
+
+    | Fold of 'e (* `~e`, a layer of codata *)
+    (* `corecur name(seed = init, ...) do body`, where body is the top layer,
+       and [name] gives what's below it, from new seeds *)
+    | Corecur of {
+        name : string;
+        seeds : ('p * 'e) list;
+        body : 'e
+      }
+    | Finished of 'e (* `^e`, finished codata, where a corecur's is *)
 
     (* `with builder do body`, where body's binds and pures use builder's
        fields *)
@@ -220,6 +234,11 @@ module Expr = struct
     | Recur {name; root; input; accs; body} ->
       Recur {name; root = p root; input = e input;
              accs = List.map (fun (q, x) -> p q, e x) accs; body = e body}
+    | Forget x -> Forget (e x)
+    | Fold x -> Fold (e x)
+    | Corecur {name; seeds; body} ->
+      Corecur {name; seeds = List.map (fun (q, x) -> p q, e x) seeds; body = e body}
+    | Finished x -> Finished (e x)
     | With {builder; body} -> With {builder = e builder; body = e body}
     | Bind {pat; defn; body} -> Bind {pat = p pat; defn = e defn; body = e body}
     | Pure x -> Pure (e x)
@@ -252,7 +271,7 @@ module Expr = struct
         | Hole -> []
         | Tuple es -> all es
         | Record {fields; rest} -> all (List.map snd fields @ Option.to_list rest)
-        | Field (e, _) | Roll e | The (_, e) | Abstract (_, e) | Alias (_, _, e) -> go e
+        | Field (e, _) | Roll e | Forget e | Fold e | Finished e | The (_, e) | Abstract (_, e) | Alias (_, _, e) -> go e
         | Pure e -> union [[builder_name]; go e]
         | Notated (e, (name, _)) -> union [[name]; go e]
         | Variant (_, e) -> all (Option.to_list e)
@@ -269,6 +288,10 @@ module Expr = struct
           let bound = name :: List.concat_map binds ps in
           union (go input :: List.map uses ps @ List.map (fun (_, init) -> go init) accs
                  @ [without bound (go body)])
+        | Corecur {name; seeds; body} ->
+          let ps = List.map fst seeds in
+          let bound = name :: List.concat_map binds ps in
+          union (List.map uses ps @ List.map (fun (_, init) -> go init) seeds @ [without bound (go body)])
       in
       each e vars;
       vars
@@ -334,9 +357,12 @@ module Type = struct
     | Escapes_parameter (* an existential type, through a function's parameter *)
     | Escapes_recursion of string (* an abstract type, from one iteration to the next *)
     | Escapes_bind of string (* an abstract type, out of the rest of a bind *)
-    | Index_escapes (* a `recur`'s index, out of it *)
+    | Index_escapes of {name : string; co : bool} (* a `recur`'s or `corecur`'s index, out of it *)
     | Index_passed_in (* a `recur`'s index, in an accumulator or a parameter of its result *)
     | Not_unrolled (* a `recur`'s pattern, which doesn't unroll its input *)
+    | Unfolds_unmade of string (* `~p`, matching what a `corecur` hasn't made yet *)
+    | Outside of string (* `forget` outside any `recur`, or `^` outside any `corecur` *)
+    | Still_indexed of string (* what `forget` gives, or `^` takes, with the index *)
     | Too_many_arguments of {given : int; takes : int} (* a function applied to more than it takes *)
     | No_builder of string (* a bind or pure, outside any `with`, by the builder's field it uses *)
     | Unknown_type of string
@@ -351,9 +377,11 @@ module Type = struct
 
   (* A recursive type's binder is its own node, so cyclic types are cyclic
      graphs, and every layer of a cycle has the same notes. The index is
-     shared by every layer too: [empty] when absent, and the Rigid of a
-     `recur` while its subterms are recursed on. *)
-  and recurs = {mutable body : t; index : t}
+     shared by every layer too: () when absent, and the Rigid of a `recur`
+     while its subterms are recursed on, or of a `corecur` while what's
+     below the layer it's making is yet to be. Codata, [co], is the greatest
+     fixed point, which may go on forever, rather than the least. *)
+  and recurs = {mutable body : t; index : t; co : bool}
 
   (* A cell of notations. A merged cell is part of another. A cell has a level
      like a type variable's, so the notations one use of a let-bound type
@@ -437,8 +465,8 @@ module Type = struct
   let unit () = tuple []
 
   (* A recursive type, whose body is made given the type itself *)
-  let recursive ?notations index body =
-    let r = {body = unit (); index} in
+  let recursive ?notations ?(co = false) index body =
+    let r = {body = unit (); index; co} in
     let ty = make ?notations (Recurs r) in
     r.body <- body ty;
     ty
@@ -650,22 +678,25 @@ module Type = struct
       emit (Stop path);
       within := outer
 
+    (* A variable, counted while counting, and then named, if it's used
+       more than once *)
+    and var id =
+      if !counting then begin
+        let n = Option.value (List.assoc_opt id !uses) ~default:0 in
+        uses := (id, n + 1) :: List.remove_assoc id !uses;
+        None
+      end
+      else if List.assoc_opt id !uses = Some 1 then None
+      else match List.assoc_opt id !vars with
+        | Some name -> Some name
+        | None ->
+          let name = next () in
+          vars := (id, name) :: !vars;
+          Some name
+
     and shape ty =
       match (prune ty).shape with
-      | Var {contents = Unbound {id; _}} when !counting ->
-        let n = Option.value (List.assoc_opt id !uses) ~default:0 in
-        uses := (id, n + 1) :: List.remove_assoc id !uses
-      | Var {contents = Unbound {id; _}} when List.assoc_opt id !uses = Some 1 -> add "*"
-      | Var {contents = Unbound {id; _}} ->
-        let name =
-          match List.assoc_opt id !vars with
-          | Some name -> name
-          | None ->
-            let name = next () in
-            vars := (id, name) :: !vars;
-            name
-        in
-        add name
+      | Var {contents = Unbound {id; _}} -> if !counting then ignore (var id) else add (Option.value (var id) ~default:"*")
       | Var {contents = Link _} -> assert false
       | Error _ -> add "<error>"
 
@@ -729,12 +760,15 @@ module Type = struct
              whole again anywhere else *)
           let outer = !recs in
           recs := (r, name) :: outer;
-          add "rec ";
+          add (if r.co then "corec" else "rec");
+          (* The index, by the recursion's name, or a variable's, if it says
+             anything, and nothing when it's absent *)
           begin match (prune r.index).shape with
-            | Rigid {abs; _} -> add (Printf.sprintf "[%s] " abs.name)
+            | Rigid {abs; _} -> add ("@" ^ abs.name)
+            | Var {contents = Unbound {id; _}} -> Option.iter (fun v -> add ("@" ^ v)) (var id)
             | _ -> ()
           end;
-          add (Printf.sprintf "%s. " name);
+          add (Printf.sprintf " %s. " name);
           go r.body;
           recs := outer
 
@@ -827,9 +861,15 @@ module Type = struct
     | Escapes_recursion name -> "abstract type " ^ name ^ " escapes the recursion"
     | Escapes_bind name ->
       "abstract type " ^ name ^ " escapes the rest of the bind, which the builder may run more than once"
-    | Index_escapes -> "recursion index escapes"
+    | Index_escapes {name; co = false} -> "subterms in `" ^ name ^ "` can't leave it, except in what it gives back"
+    | Index_escapes {name; co = true} -> "what `" ^ name ^ "` is yet to make can't leave it, except in the layer it makes"
     | Index_passed_in -> "recursion index can't be passed back in, through an accumulator or a parameter of the result"
     | Not_unrolled -> "a `recur`'s pattern must unroll its input, as in `&p`"
+    | Unfolds_unmade name -> "what `" ^ name ^ "` is yet to make can't be unfolded, since it's made only when it's looked at"
+    | Outside "forget" -> "`forget` is only within a `recur`"
+    | Outside form -> "`" ^ form ^ "` is only within a `corecur`"
+    | Still_indexed "forget" -> "what's forgotten can't be continued with"
+    | Still_indexed _ -> "`^` takes codata that's all there, not what a `corecur` is yet to make"
     | Too_many_arguments {given; takes} ->
       Printf.sprintf "applied to %d argument%s, but it takes %d" given (if given = 1 then "" else "s") takes
     | No_builder field ->
@@ -840,7 +880,7 @@ module Type = struct
     | Not_constant name ->
       name ^ " isn't known until the program runs, so it can't be a notation"
     | Unreadable what -> "the notation reads this as " ^ what
-    | Unmatchable -> "the notation reads this as something with a function in it, which can't be matched"
+    | Unmatchable -> "the notation reads this as something with a function or codata in it, which can't be matched"
     | No_notation (written, ty) -> "no notation in scope reads " ^ kind written ^ " as " ^ show ty
     | Not_read written -> "the notation doesn't read " ^ kind written
     | Ambiguous_notation choices ->
@@ -867,7 +907,7 @@ module Type = struct
         begin match List.assq_opt r !recs with
           | Some copy -> copy
           | None ->
-            let r' = {body = r.body; index = go r.index} in
+            let r' = {r with index = go r.index} in
             let copy = like (Recurs r') in
             recs := (r, copy) :: !recs;
             r'.body <- go r.body;
@@ -1085,6 +1125,7 @@ module Type = struct
           go f1.output f2.output;
           renamed := outer;
           binders := outer_binders
+        | Recurs r1, Recurs r2 when r1.co <> r2.co -> mismatch a b
         | Recurs r1, Recurs r2 ->
           if r1 != r2 && not (List.exists (fun (x, y) -> x == r1 && y == r2) !seen) then begin
             seen := (r1, r2) :: !seen;
@@ -1127,6 +1168,21 @@ module Type = struct
         | Rigid r1, Rigid r2
           when String.equal r1.abs.name r2.abs.name && not (rename r1.abs r2.abs) ->
           ", a different abstract type"
+        | Recurs r1, Recurs r2 when r1.co <> r2.co -> ": one is inductive, and the other codata"
+        (* Otherwise their indices differ *)
+        | Recurs r1, Recurs r2 ->
+          let by r = match (prune r.index).shape with Rigid {abs; _} -> Some ("`" ^ abs.name ^ "`") | _ -> None in
+          begin match r1.co, by r1, by r2 with
+            | false, Some n, None | false, None, Some n ->
+              ": one is a subterm in " ^ n ^ ", and the other is plain data - only a subterm can be passed to "
+              ^ n ^ ", and `forget` makes one plain"
+            | false, Some n, Some m -> ": one is a subterm in " ^ n ^ ", and the other in " ^ m
+            | true, Some n, None | true, None, Some n ->
+              ": one is what " ^ n ^ " is yet to make, and the other is all there - only what's all there can be \
+               looked at, and `^` puts it below what " ^ n ^ " makes"
+            | true, Some n, Some m -> ": one is what " ^ n ^ " is yet to make, and the other what " ^ m ^ " is"
+            | _ -> ""
+          end
         | _ -> ""
       in
       raise (Fail (Printf.sprintf "cannot unify %s with %s%s" (show a) (show b) why))
@@ -1270,7 +1326,7 @@ module Type = struct
       String.concat ", " (List.map (fun (name, w) -> name ^ " = " ^ w) (List.combine names ws))
     in
     (* A value as a payload, in parentheses if it's more than one part *)
-    let atom w = if String.contains w ' ' && w.[0] <> '(' && w.[0] <> '{' || w.[0] = '&' then "(" ^ w ^ ")" else w in
+    let atom w = if String.contains w ' ' && w.[0] <> '(' && w.[0] <> '{' || w.[0] = '&' || w.[0] = '~' then "(" ^ w ^ ")" else w in
     (* A value, as text, that no row matches *)
     let rec go n rows =
       let rec expand = function
@@ -1312,6 +1368,10 @@ module Type = struct
         | Some {pat = Roll _; _} ->
           specialize 1 (function {pat = Roll p; _} -> Some [p] | _ -> None)
             (fun ws -> "&" ^ List.hd ws)
+
+        | Some {pat = Unfold _; _} ->
+          specialize 1 (function {pat = Unfold p; _} -> Some [p] | _ -> None)
+            (fun ws -> "~" ^ List.hd ws)
 
         | Some {pat = Tuple ps; _} ->
           specialize (List.length ps)
@@ -1426,9 +1486,10 @@ module Type = struct
            cover them all, one none of them is *)
         begin match List.find_opt (fun p -> not (is_wild p)) heads with
           | None -> go (List.map List.tl rows) q
-          | Some ({pat = Roll _ | Tuple _ | Record _; _} as p) ->
+          | Some ({pat = Roll _ | Unfold _ | Tuple _ | Record _; _} as p) ->
             let like = match p.pat with
               | Roll _ -> Pat.Roll (wild q1)
+              | Unfold _ -> Pat.Unfold (wild q1)
               | Tuple ps -> Tuple (List.map (fun _ -> wild q1) ps)
               | _ -> Record {fields = []; rest = true}
             in
@@ -1443,6 +1504,7 @@ module Type = struct
             else go (List.filter_map (function p :: rest when is_wild p -> Some rest | _ -> None) rows) q
         end
       | Roll p -> go (specialize 1 (function {pat = Roll p; _} -> Some [p] | _ -> None)) (p :: q)
+      | Unfold p -> go (specialize 1 (function {pat = Unfold p; _} -> Some [p] | _ -> None)) (p :: q)
       | Tuple ps ->
         go (specialize (List.length ps) (function {pat = Tuple ps; _} -> Some ps | _ -> None)) (ps @ q)
       | Record {fields; _} ->
@@ -1553,7 +1615,15 @@ module Type = struct
        those of them known before running, and the type expected of it *)
     holes : ('loc -> (string * t) list -> (string * t) list -> t -> unit) option;
     inferred : 'loc inferred list ref; (* literals written without notations, last first *)
+    (* The innermost `recur`'s and `corecur`'s index, with the `forget`s and
+       `^`s within them, which are checked once their bodies are *)
+    recursion : 'loc reindexing option;
+    corecursion : 'loc reindexing option;
   }
+
+  (* An index, and each `forget` or `^` within its recursion, where it is,
+     with the type with the index, and the type without it *)
+  and 'loc reindexing = {index : abstract; pending : ('loc * t * t) list ref}
 
   (* A literal whose notation is inferred, once its type is known well
      enough that only one of the notations [known] where it's written fits *)
@@ -1796,6 +1866,7 @@ module Type = struct
         let params = List.map (fun (name, _) -> name, None) binders in
         func (go params input) (go binders output)
       | Rec (name, body) -> recursive (fresh ()) (fun ty -> go ((name, Some ty) :: binders) body)
+      | Corec (name, body) -> recursive ~co:true (fresh ()) (fun ty -> go ((name, Some ty) :: binders) body)
     and row binders ({fields; rest} : Annot.row) =
       let field : Annot.field -> t = function
         | Present ty -> present (go binders ty)
@@ -1850,6 +1921,20 @@ module Type = struct
         | Var {contents = Unbound u} -> Some (fresh_for u.id fresh)
         | _ -> None)
 
+  (* Within a recursion's body, a type with its index and a type without it,
+     one of each given by a `forget` or `^`. Once the body is checked, the
+     type with it is known, as far as it's used there, and it's the other
+     with the index made absent. If the type with it wasn't known, they're
+     the same, which they can't be if that has it after all. *)
+  let reindex scope form {index; pending} =
+    let absent = copy (fun ty -> match ty.shape with Rigid r when r.abs == index -> Some (unit ()) | _ -> None) in
+    List.iter (fun (loc, indexed, plain) ->
+        let problem = first (expect plain (absent indexed)) (fun () ->
+            if mentions [index] plain then Some (Still_indexed form) else None)
+        in
+        Option.iter (scope.report loc) problem)
+      (List.rev !pending)
+
   (* Checks a pattern against the type of what it matches, adding the names
      it binds to [binds]. Given a [layer], it's a recur's root pattern, whose
      unrolling at the top gives that layer, rather than the matched type's. *)
@@ -1888,6 +1973,20 @@ module Type = struct
           let q, problem = against expected ty (fun () -> pattern scope binds body q) in
           node (Roll q) ty problem
       end
+
+    (* Only codata that's all there, with its index absent, can be
+       unfolded *)
+    | Unfold q ->
+      let body = fresh () in
+      let ty = recursive ~co:true (unit ()) (fun _ -> body) in
+      let q, problem = against expected ty (fun () -> pattern scope binds body q) in
+      let problem =
+        match problem, (prune expected).shape with
+        | Some _, Recurs {co = true; index; _} ->
+          begin match (prune index).shape with Rigid {abs; _} -> Some (Unfolds_unmade abs.name) | _ -> problem end
+        | _ -> problem
+      in
+      node (Unfold q) ty problem
 
     | As (q, name) ->
       let q = pattern ?layer scope binds expected q in
@@ -2053,6 +2152,36 @@ module Type = struct
       let x, problem = against expected ty (fun () -> check scope body x) in
       node (Roll x) ty problem
 
+    (* A layer of codata has the index of what's below it, so within a
+       `corecur`, a layer over what it's yet to make is yet to be too *)
+    | Fold x ->
+      let body = fresh () in
+      let ty = recursive ~co:true (fresh ()) (fun _ -> body) in
+      let x, problem = against expected ty (fun () -> check scope body x) in
+      node (Fold x) ty problem
+
+    (* `forget e` is e, without the innermost `recur`'s index, and `^e` is e,
+       with the innermost `corecur`'s *)
+    | Forget x ->
+      let indexed = fresh () and plain = fresh () in
+      let x = check scope indexed x in
+      begin match scope.recursion with
+        | Some {pending; _} ->
+          pending := (e.loc, indexed, plain) :: !pending;
+          node (Forget x) plain (expect expected plain)
+        | None -> node (Forget x) expected (Some (Outside "forget"))
+      end
+
+    | Finished x ->
+      let indexed = fresh () and plain = fresh () in
+      let x = check scope plain x in
+      begin match scope.corecursion with
+        | Some {pending; _} ->
+          pending := (e.loc, indexed, plain) :: !pending;
+          node (Finished x) indexed (expect expected indexed)
+        | None -> node (Finished x) expected (Some (Outside "^"))
+      end
+
     (* p and e are checked a level deeper, so that p's variables are
        generalized for body. They're known before running if everything e
        uses is. *)
@@ -2193,17 +2322,20 @@ module Type = struct
           accs
       in
       let acc_tys = List.map fst accs and accs = List.map snd accs in
-      let index = abstract "recur" (unit ()) in
+      let index = abstract name (unit ()) in
       let layer = recursive (make (Rigid {abs = index; view = unit ()})) (fun _ -> root_ty) in
       let output = fresh () in
       let curried inputs = List.fold_right func inputs output in
       let continue_ty = curried (layer :: acc_tys) in
       let counter = !counter in (* abstract types made after this are made within *)
-      let body = check (within scope ~const:false (!binds @ [name, continue_ty])) output body in
+      let recursion = {index; pending = ref []} in
+      let inner = within {scope with recursion = Some recursion} ~const:false (!binds @ [name, continue_ty]) in
+      let body = check inner output body in
+      reindex scope "forget" recursion;
       decr fun_level;
       let result = curried acc_tys in
       let problem =
-        if index.fun_level < level then Some Index_escapes
+        if index.fun_level < level then Some (Index_escapes {name; co = false})
         else if negative index result then Some Index_passed_in
         else
           List.find_opt (fun abs -> abs.id > counter) (abstracts result)
@@ -2214,6 +2346,51 @@ module Type = struct
       let layer_ty = copy layer and ty = copy output in
       let problem = first problem (fun () -> expect layer_ty input_ty) in
       node (Recur {name; root; input; accs; body}) ty (found expected ty problem)
+
+    (* `corecur name(seed = init, ...) do body`, the dual of `recur`: body is
+       the top layer of codata, and [name] makes what's below it, from new
+       seeds, when it's looked at. What [name] gives has a fresh index, as
+       does a layer over it, and only codata with its index absent can be
+       unfolded, so body can't look at what it's yet to make, which would
+       never end. Each look runs body once, so codata is productive. On the
+       way out, the index becomes absent, since it's all there to look at.
+       `^e` gives finished codata the index, so it can go below the layer.
+
+       The index can be anywhere within body, even in the seeds, since
+       what has it can only be passed along: it's never made to give
+       anything. As in a `recur`, it can't escape, nor can the abstract
+       types each iteration introduces. The seeds are checked a function
+       level deeper, like a `recur`'s accumulators. *)
+    | Corecur {name; seeds; body} ->
+      let level = !fun_level + 1 in
+      fun_level := level;
+      let binds = ref [] in
+      let seeds = List.map (fun (p, init) ->
+          let ty = fresh () in
+          let p = pattern scope binds ty p in
+          let init = check scope ty init in
+          ty, (pmark scope p (exhaustive [p]), init))
+          seeds
+      in
+      let seed_tys = List.map fst seeds and seeds = List.map snd seeds in
+      let index = abstract name (unit ()) in
+      let layer = fresh () in
+      let unmade = recursive ~co:true (make (Rigid {abs = index; view = unit ()})) (fun _ -> layer) in
+      let continue_ty = List.fold_right func seed_tys unmade in
+      let counter = !counter in
+      let corecursion = {index; pending = ref []} in
+      let inner = within {scope with corecursion = Some corecursion} ~const:false (!binds @ [name, continue_ty]) in
+      let body = check inner layer body in
+      reindex scope "^" corecursion;
+      decr fun_level;
+      let problem =
+        if index.fun_level < level then Some (Index_escapes {name; co = true})
+        else
+          List.find_opt (fun abs -> abs.id > counter) (abstracts continue_ty)
+          |> Option.map (fun abs -> Escapes_recursion abs.name)
+      in
+      let ty = copy (fun ty -> match ty.shape with Rigid x when x.abs == index -> Some (unit ()) | _ -> None) unmade in
+      node (Corecur {name; seeds; body}) ty (found expected ty problem)
 
   (* The field [name] of the innermost `with`'s builder, a fresh instance of
      it, opened like a function that's applied *)
@@ -2279,6 +2456,7 @@ module Type = struct
         | Let {pat; _} -> check pat.ty pat.loc [pat]
         | Function {params; _} -> List.iter (fun (p : _ pat) -> check e.ty e.loc [p]) params
         | Recur {root; accs; _} -> List.iter (fun (p : _ pat) -> check p.ty p.loc [p]) (root :: List.map fst accs)
+        | Corecur {seeds; _} -> List.iter (fun (p : _ pat) -> check p.ty p.loc [p]) (List.map fst seeds)
         | Bind {pat; _} -> check e.ty e.loc [pat]
         | _ -> ()
       end;
@@ -2292,7 +2470,8 @@ module Type = struct
     level := 0;
     fun_level := 0;
     let inferred = ref [] in
-    let scope = {vars; types = []; deps = record []; consts = List.map fst vars; report; holes; inferred} in
+    let scope = {vars; types = []; deps = record []; consts = List.map fst vars; report; holes; inferred;
+                 recursion = None; corecursion = None} in
     let e = check scope (fresh ()) e in
     infer report (List.rev !inferred);
     decr level;
@@ -2314,6 +2493,9 @@ module Parsing = struct
     | The
     | Rec
     | Recur
+    | Forget
+    | Corec
+    | Corecur
     | Do
     | With
     | Pure
@@ -2334,6 +2516,8 @@ module Parsing = struct
     | Dot
     | DotDot
     | Ampersand
+    | Tilde
+    | Caret
     | Minus
     | Question
     | Ident of string
@@ -2355,6 +2539,9 @@ module Parsing = struct
     | The -> "the"
     | Rec -> "rec"
     | Recur -> "recur"
+    | Forget -> "forget"
+    | Corec -> "corec"
+    | Corecur -> "corecur"
     | Do -> "do"
     | With -> "with"
     | Pure -> "pure"
@@ -2375,6 +2562,8 @@ module Parsing = struct
     | Dot -> "."
     | DotDot -> ".."
     | Ampersand -> "&"
+    | Tilde -> "~"
+    | Caret -> "^"
     | Minus -> "-"
     | Question -> "?"
     | Ident sym -> sym
@@ -2529,6 +2718,9 @@ module Parsing = struct
         | "the" -> The
         | "rec" -> Rec
         | "recur" -> Recur
+        | "forget" -> Forget
+        | "corec" -> Corec
+        | "corecur" -> Corecur
         | "do" -> Do
         | "with" -> With
         | "pure" -> Pure
@@ -2558,6 +2750,8 @@ module Parsing = struct
     | '=' -> Equal, pos+1
     | ':' -> Colon, pos+1
     | '&' -> Ampersand, pos+1
+    | '~' -> Tilde, pos+1
+    | '^' -> Caret, pos+1
     | '-' -> Minus, pos+1
     | '?' -> Question, pos+1
 
@@ -2672,7 +2866,8 @@ module Parsing = struct
       let name pos =
         match tokenize pos with
         | Ident name, next -> Some (name, false, next)
-        | (Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Do | With | Pure | Or | As as token), next ->
+        | (Let | In | Fun | Using | Abstract | Type | The | Rec | Recur | Forget | Corec | Corecur | Do | With | Pure
+          | Or | As as token), next ->
           Some (string_of_token token, true, next)
         | _ -> None
       in
@@ -2724,15 +2919,15 @@ module Parsing = struct
         | _ -> unexpected ~expected:")" pos
     in
 
-    (* Types: `rec 'a. T` and functions, `A -> B`, which go on as far as
-       they can, and the rest, which are atomic *)
+    (* Types: `rec 'a. T`, `corec 'a. T` and functions, `A -> B`, which go on
+       as far as they can, and the rest, which are atomic *)
     let rec type_expr pos =
       match tokenize pos with
-      | Rec, next ->
+      | (Rec | Corec as token), next ->
         begin match tokenize next with
           | TypeVar name, next ->
             let body, pos = type_expr (expect Dot next) in
-            Annot.Rec (name, body), pos
+            (if token = Rec then Annot.Rec (name, body) else Annot.Corec (name, body)), pos
           | _ -> unexpected next
         end
       | _ ->
@@ -2835,7 +3030,8 @@ module Parsing = struct
         pnode (Pat.Or (p, q)) start next
       | _ -> p, pos
 
-    (* A tag and its payload, `&` and what it unrolls, and `the T p` *)
+    (* A tag and its payload, `&` and what it unrolls, `~` and what it
+       unfolds, and `the T p` *)
     and tagged_pattern pos =
       let start = skip input pos in
       match tokenize pos with
@@ -2846,6 +3042,10 @@ module Parsing = struct
       | Ampersand, next ->
         let p, pos = tagged_pattern next in
         pnode (Pat.Roll p) start pos
+
+      | Tilde, next ->
+        let p, pos = tagged_pattern next in
+        pnode (Pat.Unfold p) start pos
 
       | The, next ->
         let ty, pos = annotation next in
@@ -2890,7 +3090,7 @@ module Parsing = struct
       let e, pos = application pos in
       commented comment (postfix start e pos)
 
-    (* The operand of `&`, `the T` and `pure` takes applications, but not a
+    (* The operand of `&`, `~`, `^`, `forget`, `the T` and `pure` takes applications, but not a
        match or `using`, so `&e [clauses]` matches on `&e` *)
     and operand pos =
       let comment, pos = comment pos in
@@ -2929,6 +3129,18 @@ module Parsing = struct
         let e, next = operand next in
         enode (Expr.Roll e) start next
 
+      | Tilde, next ->
+        let e, next = operand next in
+        enode (Expr.Fold e) start next
+
+      | Caret, next ->
+        let e, next = operand next in
+        enode (Expr.Finished e) start next
+
+      | Forget, next ->
+        let e, next = operand next in
+        enode (Expr.Forget e) start next
+
       | The, next ->
         let ty, pos = annotation next in
         let e, next = operand pos in
@@ -2957,6 +3169,12 @@ module Parsing = struct
       | Recur, next ->
         begin match tokenize next with
           | Ident name, next -> recur name start (expect LeftParen next)
+          | _ -> unexpected next
+        end
+
+      | Corecur, next ->
+        begin match tokenize next with
+          | Ident name, next -> corecur name start (expect LeftParen next)
           | _ -> unexpected next
         end
 
@@ -3063,6 +3281,17 @@ module Parsing = struct
       let accs, pos = accs pos in
       let body, next = expr (expect Do pos) in
       enode (Expr.Recur {name; root; input; accs; body}) start next
+
+    (* `corecur name(seed = init, ...) do body` *)
+    and corecur name start pos =
+      let seed pos =
+        let p, pos = pattern pos in
+        let init, next = expr (expect Equal pos) in
+        (p, init), next
+      in
+      let seeds, _, pos = items seed RightParen pos in
+      let body, next = expr (expect Do pos) in
+      enode (Expr.Corecur {name; seeds; body}) start next
     in
 
     let whole read () =
@@ -3132,8 +3361,8 @@ module Runtime : sig
      the values within it, by where they are within each other, numbered in
      order, and the parts shown as documents, which are written as text too *)
   (* The way into a value to one within it: a tuple's item, of so many, a
-     record's field, a tag's payload, or what's rolled *)
-  type step = Item of int * int | Field_of of string | Payload of string | Unrolled
+     record's field, a tag's payload, what's rolled, or a layer of codata *)
+  type step = Item of int * int | Field_of of string | Payload of string | Unrolled | Unfolded
   (* A value shown, with the spans of its parts, the documents, and the
      functions within it, by part, with the way to each and its type, and
      the parts that are tuples or records, whose items are between brackets
@@ -3194,6 +3423,8 @@ end = struct
     (* A function, given its argument, and what to do with what it returns *)
     | Function of (value -> (value -> value result) -> value result)
     | Roll of value
+    (* A layer of codata, which is made the first time it's looked at *)
+    | Later of later ref
     (* The natural [n], &#succ (...&#zero), as a machine integer *)
     | Nat of int
     (* The byte [n], its eight bits (#0, #1, ...), most significant first, as
@@ -3201,7 +3432,20 @@ end = struct
     | Byte of int
     | Hole
 
+  and later =
+    | Made of value
+    | Unmade of ((value -> value result) -> value result) (* makes it, and passes it on *)
+
   let unit = Tuple []
+
+  (* A layer of codata, made if it isn't yet *)
+  let force cell k =
+    match !cell with
+    | Made value -> k value
+    | Unmade make -> make (fun value -> cell := Made value; k value)
+
+  (* The same, all at once, where what's needed can't wait *)
+  let force_now cell = finish (force cell (fun value -> Done value))
 
   (* Raised when evaluation needs to know more about a hole than that it is
      one, making the expression being evaluated a hole too *)
@@ -3342,7 +3586,7 @@ end = struct
     | Variant ("string", bytes) -> Option.map write_string (bytes_of bytes)
     | _ -> None
 
-  type step = Item of int * int | Field_of of string | Payload of string | Unrolled
+  type step = Item of int * int | Field_of of string | Payload of string | Unrolled | Unfolded
 
   type shown = {
     text : string;
@@ -3359,6 +3603,7 @@ end = struct
     let buf = Buffer.create 32 in
     let add = Buffer.add_string buf in
     let spans = ref [] and within = ref None and docs = ref [] and fns = ref [] and groups = ref [] in
+    let looks = ref 16 in (* layers of codata to show, made if they aren't yet *)
     (* A type, through abstract types to their underlying ones, which the
        values have, and the notations of each on the way *)
     let rec look ty =
@@ -3416,7 +3661,7 @@ end = struct
       let start = Buffer.length buf and before = !spans in
       after (aux steps ty value) (fun () ->
           let shown = Buffer.sub buf start (Buffer.length buf - start) in
-          if shown <> "" && (shown.[0] = '&' || shown.[0] = '#' && String.contains shown ' ') then begin
+          if shown <> "" && (shown.[0] = '&' || shown.[0] = '~' || shown.[0] = '#' && String.contains shown ' ') then begin
             Buffer.truncate buf start;
             add ("(" ^ shown ^ ")");
             let shift (path, (a, b)) = path, (a + 1, b + 1) in
@@ -3459,7 +3704,15 @@ end = struct
             | Byte _ -> shape steps ty (unfold value)
             | Roll value ->
               add "&";
-              aux (Unrolled :: steps) (match ty.shape with Recurs r -> r.body | _ -> unknown) value)
+              aux (Unrolled :: steps) (match ty.shape with Recurs r -> r.body | _ -> unknown) value
+            (* Codata may go on forever, so it's shown so far *)
+            | Later cell ->
+              let layer value =
+                add "~";
+                aux (Unfolded :: steps) (match ty.shape with Recurs r -> r.body | _ -> unknown) value
+              in
+              if !looks = 0 then (add "…"; Done ())
+              else (decr looks; after (force cell (fun value -> Done value)) layer))
     (* A tuple's items, or a record's fields, with their [names] *)
     and parts ?names values =
       let rec go i = function
@@ -3486,6 +3739,7 @@ end = struct
          | Record xs, Record ys -> fields xs ys
          | Variant (s, x), Variant (t, y) -> String.equal s t && go x y
          | Roll x, Roll y -> go x y
+         | Later x, Later y -> x == y
          | Nat m, Nat n | Byte m, Byte n -> m = n
          | Byte _, _ | _, Byte _ -> go (unfold a) (unfold b)
          | Hole, Hole -> true
@@ -3509,6 +3763,7 @@ end = struct
       Option.fold q ~none:(Some env) ~some:(fun q -> bind patterns env q payload)
     | Pat.Roll _, Nat _ | Pat.Tuple _, Byte _ -> bind patterns env p (unfold value)
     | Pat.Roll p, Roll value -> bind patterns env p value
+    | Pat.Unfold p, Later cell -> bind patterns env p (force_now cell)
     | Pat.The (_, p), _ -> bind patterns env p value
     | Pat.As (p, name), _ -> Option.map (fun env -> (name, value) :: env) (bind patterns env p value)
     | Pat.Literal _, _ ->
@@ -3523,7 +3778,7 @@ end = struct
       end
     | Pat.Tuple ps, Hole -> bind_all patterns env (List.map (fun p -> p, Hole) ps)
     | Pat.Record {fields = ps; _}, Hole -> bind_fields patterns env ps (List.map (fun (name, _) -> name, Hole) ps)
-    | Pat.Roll p, Hole -> bind patterns env p Hole
+    | Pat.Roll p, Hole | Pat.Unfold p, Hole -> bind patterns env p Hole
     | Pat.Variant _, Hole -> raise Indeterminate
     | _ -> None
 
@@ -3650,6 +3905,8 @@ end = struct
           | None | exception Indeterminate -> return k Hole)
 
     | Expr.Roll e -> part env e (fun value -> return k (roll value))
+    | Expr.Fold e -> part env e (fun value -> return k (Later (ref (Made value))))
+    | Expr.Forget e | Expr.Finished e -> part env e k
 
     | Expr.The (_, e) | Expr.Notated (e, _) | Expr.Abstract (_, e) | Expr.Alias (_, _, e) -> part env e k
 
@@ -3663,6 +3920,22 @@ end = struct
         | exception Indeterminate -> return k Hole
       in
       part env input (fun input -> all part env (List.map snd accs) (fun inits -> loop (input :: inits) k))
+
+    (* [name] takes new seeds, and gives the codata below, which is made
+       when it's looked at. Without seeds, it's the codata itself. *)
+    | Expr.Corecur {name; seeds; body} ->
+      let n = List.length seeds in
+      let rec unmade args =
+        let cell = ref (Made Hole) in
+        let continue = if n = 0 then Later cell else curried n (fun args k -> return k (unmade args)) in
+        let env = (name, continue) :: env in
+        cell := Unmade (fun k ->
+            match matched (bind_all literals.patterns env (List.combine (List.map fst seeds) args)) with
+            | env -> eval literals env body k
+            | exception Indeterminate -> return k Hole);
+        Later cell
+      in
+      all part env (List.map snd seeds) (fun inits -> return k (unmade inits))
 
     | Expr.With {builder; body} ->
       part env builder (fun builder -> part ((Expr.builder_name, builder) :: env) body k)
@@ -3736,7 +4009,7 @@ end = struct
       let types = fields_of `Record ty in
       node (Record {fields = List.map (fun (name, value) -> name, pattern_of loc (typed types name) value) values; rest = false})
     | Variant (tag, payload) -> node (Variant (tag, Some (pattern_of loc (typed (fields_of `Variant ty) tag) payload)))
-    | Function _ -> raise Unmatchable
+    | Function _ | Later _ -> raise Unmatchable
     | Hole -> raise Indeterminate
 
   (* Reading is a pass of its own, before evaluation. It goes through the
@@ -3837,6 +4110,11 @@ end = struct
                 let ps = root :: List.map fst accs in
                 after (each (pattern known) ps) (fun () ->
                     go (without (name :: List.concat_map (Pat.binds pat_shape) ps) known) body)))
+      | Corecur {name; seeds; body} ->
+        after (each (fun (_, init) -> go known init) seeds) (fun () ->
+            let ps = List.map fst seeds in
+            after (each (pattern known) ps) (fun () ->
+                go (without (name :: List.concat_map (Pat.binds pat_shape) ps) known) body))
       | Tuple es -> each (go known) es
       | Record {fields; rest} -> each (go known) (List.map snd fields @ Option.to_list rest)
       | Variant (_, e) -> each (go known) (Option.to_list e)
@@ -3845,7 +4123,8 @@ end = struct
       | Bind {pat; defn; body} ->
         after (go known defn) (fun () ->
             after (pattern known pat) (fun () -> go (without (Pat.binds pat_shape pat) known) body))
-      | Field (e, _) | Roll e | The (_, e) | Notated (e, _) | Abstract (_, e) | Alias (_, _, e) | Pure e ->
+      | Field (e, _) | Roll e | Forget e | Fold e | Finished e | The (_, e) | Notated (e, _) | Abstract (_, e)
+      | Alias (_, _, e) | Pure e ->
         go known e
       | Var _ | Dep _ | Hole -> Done ()
     in

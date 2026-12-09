@@ -1,0 +1,1 @@
+the rec _. [#node (rec 'a. [#leaf, #node ('a, rec 'b. [#succ 'b, #zero], rec 'c. [#leaf, #node ('a, rec 'd. [#succ 'd, #zero], 'c)])], rec 'e. [#succ 'e, #zero], rec 'f. [#leaf, #node (rec 'g. [#leaf, #node ('g, rec 'h. [#succ 'h, #zero], 'f)], rec 'i. [#succ 'i, #zero], 'f)]), #leaf] &#node (&#leaf, 1, &#node (&#node (&#leaf, 2, &#leaf), 3, &#leaf))
