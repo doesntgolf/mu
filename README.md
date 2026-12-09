@@ -565,13 +565,14 @@ An import is known before running, so it can be a notation, as in
 or has errors can't be imported, which is an error where it's imported, saying why.
 
 There are no dependencies a program is given, nor names of files within the language:
-names that refer to files, and which change to refer to newer ones, belong to the
-environment. There, a program being written can import a file by name, as in `import
-parser`, which is what the name refers to, or the program being written that will be,
-and saving it writes each such import as the hash of what it imports, so a file only
-ever imports hashes. Elsewhere, a name can't be imported. A project of several files is
-files importing each other, conventionally with one that imports the rest and gives
-what the project exports.
+names belong to the environment. There, a project's files are edited as if they could
+change, like a working tree, and import each other by name, as in `import parser`, which
+is that file as it is now. Committing the project keeps each file as it is then, with
+each import by name written as the hash of what it imports, so a file only ever imports
+hashes, and a file that imports one that's changed is committed as a new file too.
+Elsewhere, a name can't be imported. A project of several files is files importing each
+other, conventionally with one that imports the rest and gives what the project
+exports.
 
 The command-line interpreter imports files from a store, a directory with each file named
 `<hash>.mu`: the one given by `$MU_STORE`, or else `store` beside the program. `mu --save

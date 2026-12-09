@@ -752,25 +752,26 @@ let set_item key value = Option.iter (fun s -> try s##setItem (Js.string key) (J
 
 let remove_item key = Option.iter (fun s -> try s##removeItem (Js.string key) with _ -> ()) (storage ())
 
-(* Lists of records of strings, saved as JSON, where a field can be missing *)
-let read_entries key =
-  match get_item key with
-  | None -> []
-  | Some json ->
-    try
-      let entries : Js.Unsafe.any Js.js_array Js.t = Js._JSON##parse (Js.string json) in
-      List.map (fun entry name ->
-          let v : Js.js_string Js.t Js.Opt.t Js.Optdef.t = Js.Unsafe.get entry name in
-          Option.map Js.to_string (Option.bind (Js.Optdef.to_option v) Js.Opt.to_option))
-        (Array.to_list (Js.to_array entries))
-    with _ -> []
+(* Lists of records of strings, as JSON, where a field can be missing, in
+   the order they're given *)
+let decode json =
+  try
+    let entries : Js.Unsafe.any Js.js_array Js.t = Js._JSON##parse (Js.string json) in
+    List.map (fun entry name ->
+        let v : Js.js_string Js.t Js.Opt.t Js.Optdef.t = Js.Unsafe.get entry name in
+        Option.map Js.to_string (Option.bind (Js.Optdef.to_option v) Js.Opt.to_option))
+      (Array.to_list (Js.to_array entries))
+  with _ -> []
 
-let write_entries key entries =
+let encode entries =
   let entry fields =
     Js.Unsafe.obj (Array.of_list (List.filter_map (fun (name, v) ->
         Option.map (fun v -> name, Js.Unsafe.inject (Js.string v)) v) fields))
   in
-  set_item key (Js.to_string (Js._JSON##stringify (Js.array (Array.of_list (List.map entry entries)))))
+  Js.to_string (Js._JSON##stringify (Js.array (Array.of_list (List.map entry entries))))
+
+let read_entries key = Option.fold ~none:[] ~some:decode (get_item key)
+let write_entries key entries = set_item key (encode entries)
 
 (* Files: programs saved for good, by the hash of their text, so a file
    can't change, and what it is is known by its hash *)
@@ -780,140 +781,235 @@ let short hash = String.sub hash 0 8
 (* Files imported so far, which can't change, so they're kept *)
 let imported = files ()
 
-(* Buffers: programs being written, which can change, in the order they were
-   made, each with a name, the file it was last saved as or copied from, if
-   any, and the id of the name it's a draft of, which saving it makes refer
-   to what it's saved as, once it has one. Each one's text is saved apart,
-   so saving one doesn't write the others. They were the only programs
-   once, which their keys still say. *)
-type buffer = {id : string; name : string; base : string option; drafts : string option}
-
-let buffers_key = "mu-programs"
-let buffer_key id = "mu-program-" ^ id
-
-let buffers () =
-  List.filter_map (fun get ->
-      match get "id", get "name" with
-      | Some id, Some name -> Some {id; name; base = get "base"; drafts = get "drafts"}
-      | _ -> None)
-    (read_entries buffers_key)
-
-let save_buffers buffers =
-  write_entries buffers_key (List.map (fun b -> ["id", Some b.id; "name", Some b.name; "base", b.base; "drafts", b.drafts])
-                              buffers)
-
-(* The program that's open, and its key, which is saved too. The prelude
-   can be opened like a file, which can't change either. *)
-type opened = In_buffer of string | In_file of string | In_prelude
-
-let opened = ref (In_buffer "")
-let open_key = "mu-program-open"
-let key_of = function In_buffer id -> "buffer:" ^ id | In_file hash -> "file:" ^ hash | In_prelude -> "prelude"
-
 let now () = Js.to_float (new%js Js.date_now)##getTime
 
-(* A new buffer's or name's id, which no other has *)
+(* A new program's id, which no other has *)
 let fresh_id () =
   Random.self_init ();
   Printf.sprintf "%.0f-%06x" (now ()) (Random.bits () land 0xffffff)
 
-(* Names that refer to files, each with its history: its versions, newest
-   first, each the file it referred to from then on, and the file it was
-   saved from a copy of, if it was. The newest is the one it refers to. A
-   name has an id, so renaming it keeps its history, and removing it is a
-   version that refers to no file, so it can be restored. Each name's
-   history is saved apart, so a new version doesn't write the others'. *)
-type version = {file : string option; at : float; from : string option}
-type name = {name_id : string; called : string; versions : version list}
-
-let names_key = "mu-names"
-let history_key id = "mu-name-" ^ id
-
-let save_history id versions =
-  write_entries (history_key id) (List.map (fun v ->
-      ["file", v.file; "at", Some (Printf.sprintf "%.0f" v.at); "from", v.from]) versions)
-
-let save_names names = write_entries names_key (List.map (fun n -> ["id", Some n.name_id; "label", Some n.called]) names)
-
-(* Names were once only what they referred to, each a version to start *)
-let migrate_refs () =
-  if get_item names_key = None then begin
-    let at = now () in
-    save_names (List.filter_map (fun get ->
-        match get "label", get "hash" with
-        | Some label, Some hash ->
-          let name_id = fresh_id () in
-          save_history name_id [{file = Some hash; at; from = None}];
-          Some {name_id; called = label; versions = []}
-        | _ -> None)
-        (read_entries "mu-refs"));
-    remove_item "mu-refs"
-  end
-
-(* Every name, removed or not, in order by name *)
-let names () =
-  migrate_refs ();
-  List.filter_map (fun get ->
-      match get "id", get "label" with
-      | Some name_id, Some label ->
-        let versions = List.filter_map (fun get ->
-            Option.map (fun at -> {file = get "file"; at; from = get "from"}) (Option.bind (get "at") float_of_string_opt))
-            (read_entries (history_key name_id))
-        in
-        Some {name_id; called = label; versions}
-      | _ -> None)
-    (read_entries names_key)
-  |> List.sort (fun a b -> compare a.called b.called)
-
-(* The file a name refers to, unless it's been removed *)
-let current n = match n.versions with v :: _ -> v.file | [] -> None
-
-(* [n] made to refer to [file], or to none, as a new version *)
-let point n ?from file = save_history n.name_id ({file; at = now (); from} :: n.versions)
-
-let add_name label ?from file =
-  let name_id = fresh_id () in
-  save_history name_id [{file = Some file; at = now (); from}];
-  save_names ({name_id; called = label; versions = []} :: names ());
-  name_id
-
-(* Each name a file is a version of, with its newest version that is,
-   numbered from the first, and whether that's the name's newest *)
-let versions_of hash =
-  List.filter_map (fun n ->
-      Option.map (fun i -> n, List.length n.versions - i, i = 0)
-        (List.find_index (fun v -> v.file = Some hash) n.versions))
-    (names ())
-
-(* When a version was made, like "Dec 9 10:40" *)
+(* When something was done, like "Dec 9 10:40" *)
 let when_of at =
   let d = new%js Js.date_fromTimeValue (Js.float at) in
   let months = [|"Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec"|] in
   Printf.sprintf "%s %d %02d:%02d" months.(d##getMonth) d##getDate d##getHours d##getMinutes
 
-(* A name, which a program imports a file by, is a symbol, like a
-   variable's *)
+(* A name, which a program imports a file of the project by, is a symbol,
+   like a variable's *)
 let is_symbol name = name <> "" && String.for_all Parsing.is_symbol_char name
 let not_symbol = "a name is letters, digits, - and _"
 
-(* The live name called [label], or if there's none, a removed one *)
-let name_called label =
-  let all = List.filter (fun n -> n.called = label) (names ()) in
-  match List.find_opt (fun n -> current n <> None) all with
-  | Some n -> Some n
-  | None -> List.nth_opt all 0
+(* A name for a new program, [name] or like it, unlike those [taken] *)
+let fresh_name ?(name = "untitled") taken =
+  let rec go n = let numbered = Printf.sprintf "%s-%d" name n in if List.mem numbered taken then go (n + 1) else numbered in
+  if List.mem name taken then go 2 else name
 
-(* The name a buffer's a draft of, or will be once it's saved *)
-let name_of (b : buffer) =
-  match Option.bind b.drafts (fun id -> List.find_opt (fun n -> n.name_id = id) (names ())) with
-  | Some n -> Some n
-  | None -> name_called b.name
+(* Commits: snapshots of the project, each with its files, by id and name,
+   when it was made, the commit before it, and what it's for, if that's
+   said, kept by the hash of all that, so a commit can't change either. The
+   head is the latest. *)
+type commit = {
+  hash : string;
+  parent : string option;
+  at : float;
+  summary : string option;
+  files : (string * string * string) list; (* each file's id, name, and hash *)
+}
 
-(* A buffer is a draft: what's imported by its name is it, rather than the
-   file the name refers to, if any, since that's what the name will refer
-   to once it's saved. A draft's imported as the file it would be saved as,
-   with what it imports by name as hashes in turn, which is kept by its hash
-   while the page is open. *)
+let commit_key hash = "mu-commit-" ^ hash
+let head_key = "mu-head"
+
+let read_commit hash =
+  match Option.map decode (get_item (commit_key hash)) with
+  | Some (header :: files) ->
+    Some {hash; parent = header "parent"; summary = header "message";
+          at = Option.value (Option.bind (header "at") float_of_string_opt) ~default:0.;
+          files = List.filter_map (fun get ->
+              match get "id", get "label", get "file" with
+              | Some id, Some label, Some file -> Some (id, label, file)
+              | _ -> None)
+              files}
+  | _ -> None
+
+let head () = Option.bind (get_item head_key) read_commit
+let head_files () = Option.fold ~none:[] ~some:(fun c -> c.files) (head ())
+
+(* The commits, newest first, kept until the head changes *)
+let logged = ref (None, [])
+let log () =
+  let head = get_item head_key in
+  if fst !logged <> head || head = None then begin
+    let rec go acc hash =
+      match Option.bind hash read_commit with
+      | Some c -> go (c :: acc) c.parent
+      | None -> List.rev acc
+    in
+    logged := head, go [] head
+  end;
+  snd !logged
+
+(* A commit after the head, of [files], which becomes the head *)
+let add_commit ?(at = now ()) ?message files =
+  let header = ["parent", get_item head_key; "at", Some (Printf.sprintf "%.0f" at); "message", message] in
+  let json = encode (header :: List.map (fun (id, label, file) -> ["id", Some id; "label", Some label; "file", Some file]) files) in
+  let hash = hash_of json in
+  set_item (commit_key hash) json;
+  set_item head_key hash
+
+(* The project as it is now: its files, which can change, like a working
+   tree. Each has an id, which its history follows, a name, which programs
+   import it by, and the file it was at the head, if it was there. One
+   that's changed since has its text kept apart, so changing one doesn't
+   write the others. *)
+type project_file = {file_id : string; called : string; base : string option}
+
+let tree_key = "mu-tree"
+let work_key id = "mu-work-" ^ id
+
+let tree () =
+  List.filter_map (fun get ->
+      match get "id", get "label" with
+      | Some file_id, Some called -> Some {file_id; called; base = get "base"}
+      | _ -> None)
+    (read_entries tree_key)
+  |> List.sort (fun a b -> compare a.called b.called)
+
+let save_tree entries =
+  write_entries tree_key (List.map (fun e -> ["id", Some e.file_id; "label", Some e.called; "base", e.base]) entries)
+
+let entry id = List.find_opt (fun e -> e.file_id = id) (tree ())
+let changed e = get_item (work_key e.file_id) <> None
+
+(* Scratch: programs being tried out, in the order they were made, which
+   aren't in the project, so they aren't committed, though they can import
+   its files. They were all the programs once, buffers, which their keys
+   still say. *)
+type scratch = {scratch_id : string; scratch_name : string}
+
+let scratch_key = "mu-programs"
+let scratch_text_key id = "mu-program-" ^ id
+
+let scratches () =
+  List.filter_map (fun get ->
+      match get "id", get "name" with
+      | Some scratch_id, Some scratch_name -> Some {scratch_id; scratch_name}
+      | _ -> None)
+    (read_entries scratch_key)
+
+let save_scratches all =
+  write_entries scratch_key (List.map (fun s -> ["id", Some s.scratch_id; "name", Some s.scratch_name]) all)
+
+(* The program that's open, and its key, which is saved too. A file, which
+   can't change, can be opened too, as can the prelude, like a file. *)
+type opened = In_tree of string | In_scratch of string | In_file of string | In_prelude
+
+let opened = ref (In_scratch "")
+let open_key = "mu-program-open"
+let key_of = function
+  | In_tree id -> "tree:" ^ id
+  | In_scratch id -> "buffer:" ^ id
+  | In_file hash -> "file:" ^ hash
+  | In_prelude -> "prelude"
+
+(* A project file's versions, newest first: each file it's been, with the
+   commit it was first in *)
+let versions id =
+  List.fold_left (fun acc (c : commit) ->
+      match List.find_opt (fun (i, _, _) -> i = id) c.files with
+      | Some (_, _, file) when (match acc with (f, _) :: _ -> f <> file | [] -> true) -> (file, c) :: acc
+      | _ -> acc)
+    [] (List.rev (log ()))
+
+(* Each project file a file is a version of, with which, numbered from the
+   first, and how many it has *)
+let versions_of hash =
+  List.filter_map (fun e ->
+      let all = versions e.file_id in
+      Option.map (fun i -> e, List.length all - i, List.length all) (List.find_index (fun (f, _) -> f = hash) all))
+    (tree ())
+
+let rec map_imports f (e : expr) : expr =
+  {e with expr = match e.expr with Import target -> Import (f target) | x -> Expr.map (map_imports f) Fun.id x}
+
+let program_of text = try Some (strip (Parsing.parse text)) with Parsing.Syntax_error _ -> None
+
+(* A file's text as it's edited in the project: what it imports of [files],
+   a commit's, by name, so it imports what the project's file of that name
+   is now, as it is while the file's changed. A file that's left the
+   project is imported by the name it had. *)
+let view files hash =
+  let text = Option.value (get_item (file_key hash)) ~default:"_" in
+  let entries = tree () in
+  let named target =
+    match List.find_opt (fun (_, _, file) -> file = target) files with
+    | Some (id, called, _) ->
+      Option.fold ~none:called ~some:(fun e -> e.called) (List.find_opt (fun e -> e.file_id = id) entries)
+    | None -> target
+  in
+  Option.fold ~none:text ~some:(fun program -> print untyped (E (map_imports named program))) (program_of text)
+
+(* A project file's text, as it is now *)
+let text_of e =
+  match get_item (work_key e.file_id) with
+  | Some text -> text
+  | None -> Option.fold ~none:"_" ~some:(view (head_files ())) e.base
+
+(* Projects were names once, each with its own history, which become a
+   commit for each version, in the order they were made, and before that,
+   references, a version each. Buffers that were drafts of names are their
+   files, changed, if they have been, and the rest are scratch. *)
+let migrate () =
+  if get_item tree_key = None then begin
+    let named =
+      List.filter_map (fun get ->
+          match get "id", get "label" with
+          | Some id, Some label ->
+            Some (id, label, List.filter_map (fun get ->
+                Option.map (fun at -> at, get "file") (Option.bind (get "at") float_of_string_opt))
+                (read_entries ("mu-name-" ^ id)))
+          | _ -> None)
+        (read_entries "mu-names")
+      @ List.filter_map (fun get ->
+          match get "label", get "hash" with
+          | Some label, Some hash -> Some (fresh_id (), label, [0., Some hash])
+          | _ -> None)
+          (read_entries "mu-refs")
+    in
+    let events =
+      List.concat_map (fun (id, label, versions) -> List.map (fun (at, file) -> at, id, label, file) versions) named
+      |> List.sort (fun (a, _, _, _) (b, _, _, _) -> Float.compare a b)
+    in
+    let snapshot =
+      List.fold_left (fun snapshot (at, id, label, file) ->
+          let snapshot = List.filter (fun (i, _, _) -> i <> id) snapshot in
+          let snapshot = match file with Some f -> (id, label, f) :: snapshot | None -> snapshot in
+          let snapshot = List.sort (fun (_, a, _) (_, b, _) -> compare a b) snapshot in
+          add_commit ~at snapshot;
+          snapshot)
+        [] events
+    in
+    save_tree (List.map (fun (file_id, called, file) -> {file_id; called; base = Some file}) snapshot);
+    let kept =
+      List.filter_map (fun get ->
+          match get "id", get "name", get "drafts" with
+          | Some id, Some _, Some drafts when List.exists (fun (i, _, _) -> i = drafts) snapshot ->
+            let base = List.find_map (fun (i, _, f) -> if i = drafts then Some f else None) snapshot in
+            Option.iter (fun text ->
+                if Some text <> Option.map (view snapshot) base then set_item (work_key drafts) text)
+              (get_item (scratch_text_key id));
+            remove_item (scratch_text_key id);
+            None
+          | Some scratch_id, Some scratch_name, _ -> Some {scratch_id; scratch_name}
+          | _ -> None)
+        (read_entries scratch_key)
+    in
+    save_scratches kept
+  end
+
+(* A file in the project is checked as the file it would be committed as:
+   with what it imports by name as hashes, those of the files of those names
+   as they'd be committed in turn. Each is kept by its hash while the page
+   is open, so the files it imports are checked and run once too. *)
 let frozen : (string, string) Hashtbl.t = Hashtbl.create 8
 
 let store hash = match Hashtbl.find_opt frozen hash with Some text -> Some text | None -> get_item (file_key hash)
@@ -926,73 +1022,64 @@ let imports_in (e : 'loc Expr.untyped) =
                 match e.expr with Import target -> found := (e.loc, target) :: !found | _ -> ()));
   List.rev !found
 
-let rec map_imports f (e : expr) : expr =
-  {e with expr = match e.expr with Import target -> Import (f target) | x -> Expr.map (map_imports f) Fun.id x}
-
-(* A buffer's program, as it's saved *)
-let buffer_program (b : buffer) =
-  try Some (strip (Parsing.parse (Option.value (get_item (buffer_key b.id)) ~default:"_")))
-  with Parsing.Syntax_error _ -> None
-
-(* Why what a name refers to can't be imported: there's nothing by it, or
-   importing it is a cycle, of the buffers importing each other by name *)
-type unresolved = Nothing | Cycle of string list
+(* Why what a name refers to can't be imported: nothing has the name, what
+   has it doesn't read, or importing it is a cycle, of files importing each
+   other by name *)
+type unresolved = Nothing | Unreadable of string | Cycle of string list
 
 let describe_unresolved = function
-  | Nothing -> "nothing's named that"
+  | Nothing -> "nothing in the project's named that"
+  | Unreadable name -> name ^ " doesn't read"
   (* Like "it's a cycle: a imports b, which imports a" *)
   | Cycle (first :: rest) ->
     "it's a cycle: " ^ first
     ^ String.concat "," (List.mapi (fun i name -> (if i = 0 then " imports " else " which imports ") ^ name) rest)
   | Cycle [] -> "it's a cycle"
 
-(* The hash of the file [b] would be saved as, which is kept, with what it
-   imports by name as the hashes they [resolve] to. [through] is the
-   buffers being frozen, outermost first, which [b] importing one of would
-   be a cycle. What isn't named is left as it is, an error in [b]. *)
-let rec freeze through (b : buffer) =
-  match buffer_program b with
-  | None -> Error Nothing
+(* The hash of the file [e] would be committed as, which is kept, with what
+   it imports by name as the hashes they [resolve] to. [through] is the
+   files being frozen, outermost first, which [e] importing one of would be
+   a cycle. What isn't named is left as it is, an error in [e]. *)
+let rec freeze through e =
+  match program_of (text_of e) with
+  | None -> Error (Unreadable e.called)
   | Some program ->
-    let through = through @ [b.name] in
-    let cycle = ref None in
+    let through = through @ [e.called] in
+    let failed = ref None in
     let program =
       map_imports (fun target ->
           if Expr.is_hash target then target
           else match resolve through target with
             | Ok hash -> hash
-            | Error (Cycle names) -> if !cycle = None then cycle := Some names; target
-            | Error Nothing -> target)
+            | Error Nothing -> target
+            | Error why -> if !failed = None then failed := Some why; target)
         program
     in
-    match !cycle with
-    | Some names -> Error (Cycle names)
+    match !failed with
+    | Some why -> Error why
     | None ->
       let text = print untyped (E program) in
       let hash = hash_of text in
       Hashtbl.replace frozen hash text;
       Ok hash
 
-(* The hash of the file the name [target] refers to: a buffer of that name,
-   frozen, or else the file the name refers to *)
+(* The hash of the file the project's file named [target] would be
+   committed as *)
 and resolve through target =
   if List.mem target through then Error (Cycle (through @ [target]))
-  else match List.find_opt (fun (b : buffer) -> b.name = target) (buffers ()) with
-    | Some b -> freeze through b
-    | None ->
-      match Option.bind (name_called target) current with
-      | Some hash -> Ok hash
-      | None -> Error Nothing
+  else match List.find_opt (fun e -> e.called = target) (tree ()) with
+    | Some e -> freeze through e
+    | None -> Error Nothing
 
-(* The buffer open's name, which it importing would be a cycle *)
+(* The project's file open's name, which it importing would be a cycle *)
 let open_names () =
   match !opened with
-  | In_buffer id -> List.filter_map (fun (b : buffer) -> if b.id = id then Some b.name else None) (buffers ())
-  | In_file _ | In_prelude -> []
+  | In_tree id -> Option.fold ~none:[] ~some:(fun e -> [e.called]) (entry id)
+  | In_scratch _ | In_file _ | In_prelude -> []
 
 (* The prelude, with what a program imports in scope too, by hash, or by
-   name, as what the name resolves to. A draft is imported even if it has
-   errors, with what it can. *)
+   name, as what that resolves to. A file of the project is imported even if
+   it has errors, with what it can. *)
 let linked (located : path Expr.untyped) =
   let through = open_names () in
   link prelude store imported located ~lenient:(Hashtbl.mem frozen)
@@ -1000,15 +1087,16 @@ let linked (located : path Expr.untyped) =
         if Expr.is_hash target then Ok target
         else Result.map_error describe_unresolved (resolve through target))
 
-(* Where a program imports what has errors, which it imports anyway, and
-   older versions of names *)
+(* Where a program imports what has errors, which it imports anyway, and,
+   in one that can change, older versions of the project's files *)
 let import_warnings (located : path Expr.untyped) =
   let through = open_names () in
+  let changes = match !opened with In_tree _ | In_scratch _ -> true | In_file _ | In_prelude -> false in
   List.filter_map (fun (path, target) ->
       if Expr.is_hash target then
         match versions_of target with
-        | (n, v, false) :: _ when not (List.exists (fun (_, _, newest) -> newest) (versions_of target)) ->
-          Some (path, Printf.sprintf "%s v%d, which isn't its newest, v%d" n.called v (List.length n.versions))
+        | (e, v, count) :: _ when changes && v < count ->
+          Some (path, Printf.sprintf "%s v%d, which isn't its newest, v%d" e.called v count)
         | _ -> None
       else
         match resolve through target with
@@ -1020,19 +1108,56 @@ let import_warnings (located : path Expr.untyped) =
         | Error _ -> None)
     (imports_in located)
 
-(* An import as a file shows it: by the name it's a version of *)
+(* An import as a file shows it: by the name of the project's file it's a
+   version of *)
 let import_label target =
   if not (Expr.is_hash target) then target
   else match versions_of target with
-    | (n, _, true) :: _ -> n.called
-    | (n, v, false) :: _ -> Printf.sprintf "%s v%d" n.called v
+    | (e, v, count) :: _ -> if v = count then e.called else Printf.sprintf "%s v%d" e.called v
     | [] -> short target ^ "…"
 
-(* A name for a new buffer, [name] or like it, unlike the others' *)
-let fresh_name ?(name = "untitled") (buffers : buffer list) =
-  let taken name = List.exists (fun b -> b.name = name) buffers in
-  let rec go n = let numbered = Printf.sprintf "%s-%d" name n in if taken numbered then go (n + 1) else numbered in
-  if taken name then go 2 else name
+(* The project as it would be committed: each file, by id and name, frozen,
+   or why it can't be *)
+let snapshot () =
+  let rec go acc = function
+    | [] -> Ok (List.rev acc)
+    | e :: rest ->
+      match freeze [] e with
+      | Error why -> Error (e.called ^ " can't be committed: " ^ describe_unresolved why)
+      | Ok hash ->
+        let unnamed =
+          Option.bind (program_of (Hashtbl.find frozen hash)) (fun program ->
+              List.find_map (fun (_, target) -> if Expr.is_hash target then None else Some target) (imports_in program))
+        in
+        match unnamed with
+        | Some target -> Error (e.called ^ " imports " ^ target ^ ", but nothing in the project's named that")
+        | None -> go ((e.file_id, e.called, hash) :: acc) rest
+  in
+  go [] (tree ())
+
+(* Whether the project's changed since the head *)
+let uncommitted () =
+  match snapshot () with
+  | Ok files -> files <> head_files () || (head () = None && files <> [])
+  | Error _ -> true
+
+(* Commits the project as it is: each file as it'd be committed, with what
+   it imports by name as hashes, which is each that's changed, and each that
+   imports one, which imports it as it is now *)
+let commit ?message () =
+  match snapshot () with
+  | Error why -> Error why
+  | Ok files when files = head_files () && head () <> None -> Error "nothing's changed since the last commit"
+  | Ok files ->
+    List.iter (fun (_, _, hash) ->
+        if get_item (file_key hash) = None then set_item (file_key hash) (Hashtbl.find frozen hash))
+      files;
+    add_commit ?message files;
+    let entries = tree () in
+    save_tree (List.map (fun e -> {e with base = List.find_map (fun (id, _, h) -> if id = e.file_id then Some h else None) files})
+                 entries);
+    List.iter (fun e -> remove_item (work_key e.file_id)) entries;
+    Ok ()
 
 (* Which tab is shown: the program's source, with the types and values of
    what's in it beside it, or the type and value of the whole program, as
@@ -1048,17 +1173,26 @@ let show_tab t =
   tab := t;
   set_item tab_key (tab_name t)
 
+(* Keeps the program open as it is. A project file that's as it was at the
+   last commit isn't kept apart. *)
 let save st =
+  let text = print untyped (root st) in
   match !opened with
-  | In_buffer id -> set_item (buffer_key id) (print untyped (root st))
+  | In_tree id ->
+    begin match entry id with
+      | Some e when Option.map (view (head_files ())) e.base = Some text -> remove_item (work_key id)
+      | Some _ -> set_item (work_key id) text
+      | None -> ()
+    end
+  | In_scratch id -> set_item (scratch_text_key id) text
   | In_file _ | In_prelude -> ()
 
 (* Whether the program open can change, which a file can't, and if it
    can't, saying so *)
 let editable st =
   match !opened with
-  | In_buffer _ -> true
-  | In_file _ -> st.message <- "a file can't change, but e edits a copy of it"; false
+  | In_tree _ | In_scratch _ -> true
+  | In_file _ -> st.message <- "a file can't change, but e restores it, or edits a copy of it"; false
   | In_prelude -> st.message <- "the prelude can't change, but e edits a copy of it"; false
 
 (* [text], with each `?` in it, outside literals and comments, as the
@@ -4327,10 +4461,12 @@ let normal_key st key ~shift =
     true
   | _ -> false
 
-(* Programs: buffers, which can change, and files, which can't *)
+(* Programs: the project's files, which can change, scratch, which can
+   too, and files, which can't *)
 
 let source_of = function
-  | In_buffer id -> Option.value (get_item (buffer_key id)) ~default:"_"
+  | In_tree id -> Option.fold ~none:"_" ~some:text_of (entry id)
+  | In_scratch id -> Option.value (get_item (scratch_text_key id)) ~default:"_"
   | In_file hash -> Option.value (get_item (file_key hash)) ~default:"_"
   | In_prelude -> String.trim Prelude.source
 
@@ -4357,7 +4493,7 @@ let switch st target =
   in
   opened := target;
   set_item open_key (key_of target);
-  import_shown := (match target with In_file _ -> import_label | In_buffer _ | In_prelude -> Fun.id);
+  import_shown := (match target with In_file _ -> import_label | In_tree _ | In_scratch _ | In_prelude -> Fun.id);
   st.doc <- doc;
   st.undo <- undo;
   st.cursor <- cursor;
@@ -4371,137 +4507,123 @@ let switch st target =
   Hashtbl.reset argument_paths;
   analysis := None
 
-(* A name being typed, for a buffer, by its id, or a file, by the name *)
-let renaming : [`Buffer of string | `Name of string] option ref = ref None
+(* A program's name being typed: a project file's, by its id, or
+   scratch's *)
+let renaming : [`Tree of string | `Scratch of string] option ref = ref None
 
-(* A new buffer, made after the others, which is opened *)
-let new_buffer st ?name ?base ?drafts source =
-  let all = buffers () in
-  let id = fresh_id () in
-  save_buffers (all @ [{id; name = fresh_name ?name all; base; drafts}]);
-  set_item (buffer_key id) source;
-  switch st (In_buffer id);
-  id
+(* A new file in the project, not committed yet, which is opened *)
+let new_file st ?name source =
+  let all = tree () in
+  let file_id = fresh_id () in
+  save_tree ({file_id; called = fresh_name ?name (List.map (fun e -> e.called) all); base = None} :: all);
+  set_item (work_key file_id) source;
+  switch st (In_tree file_id);
+  file_id
 
-(* A copy of the file open, in a new buffer, named after the file, which
-   it's based on, and a draft of the name it's a version of, unless that
-   has a buffer already, which is opened instead. What it imports of names'
-   newest versions is imported by name, so it's what the names refer to
-   from then on, as in any draft. *)
-let copy st =
-  match !opened with
-  | In_file hash ->
-    let owner = match versions_of hash with (n, _, _) :: _ -> Some n | [] -> None in
-    begin match Option.bind owner (fun n -> List.find_opt (fun b -> b.drafts = Some n.name_id) (buffers ())) with
-      | Some b ->
-        switch st (In_buffer b.id);
-        st.message <- b.name ^ " has a buffer already, which this is"
-      | None ->
-        let follow target =
-          match versions_of target with
-          | (n, _, true) :: _ when is_symbol n.called -> n.called
-          | _ -> target
-        in
-        let text = source_of !opened in
-        let source = try print untyped (E (map_imports follow (strip (Parsing.parse text)))) with Parsing.Syntax_error _ -> text in
-        ignore (new_buffer st ?name:(Option.map (fun n -> n.called) owner) ~base:hash
-                  ?drafts:(Option.map (fun n -> n.name_id) owner) source)
-    end
-  | In_prelude -> ignore (new_buffer st ~name:"prelude" (source_of !opened))
-  | In_buffer _ -> ()
+(* A new scratch program, made after the others, which is opened *)
+let new_scratch st ?name source =
+  let all = scratches () in
+  let scratch_id = fresh_id () in
+  save_scratches (all @ [{scratch_id; scratch_name = fresh_name ?name (List.map (fun s -> s.scratch_name) all)}]);
+  set_item (scratch_text_key scratch_id) source;
+  switch st (In_scratch scratch_id);
+  scratch_id
 
 let confirm question = Js.to_bool (Dom_html.window##confirm (Js.string question))
 
-(* A buffer, the drafts it imports by name, and those they do, each once,
-   each after the drafts it imports *)
-let drafts_of (b : buffer) =
-  let all = buffers () in
-  let rec go (visiting, done_) (b : buffer) =
-    if List.mem b.id visiting || List.exists (fun (c : buffer) -> c.id = b.id) done_ then visiting, done_
-    else
-      let imported =
-        match buffer_program b with
-        | Some program ->
-          List.filter_map (fun (_, target) -> List.find_opt (fun (c : buffer) -> c.name = target) all) (imports_in program)
-        | None -> []
-      in
-      let _, done_ = List.fold_left go (b.id :: visiting, done_) imported in
-      visiting, done_ @ [b]
-  in
-  snd (go ([], []) b)
-
-(* Saves the buffer open as a file, which its name then refers to, and the
-   drafts it imports by name that have changed, each as the file it'd be,
-   with what it imports by name as hashes. A name that refers to another
-   file than the one a buffer's based on is only changed if that's meant. *)
-let save_file st =
+(* The file open, made the project's file it's a version of again, as it's
+   edited, importing what the files it imported are in the project now, or
+   if it's not a version of one, a copy of it in scratch. The prelude's
+   copied too. *)
+let restore st =
   match !opened with
-  | In_file _ | In_prelude -> ()
-  | In_buffer id ->
-    Option.iter (leave st) st.replacing;
-    save st;
-    Option.iter (fun b ->
-        match freeze [] b with
-        | Error why -> st.message <- "can't save it: " ^ describe_unresolved why
-        | Ok _ ->
-          let saving =
-            List.filter_map (fun (d : buffer) ->
-                Result.to_option (Result.map (fun hash -> d, hash, name_of d) (freeze [] d)))
-              (drafts_of b)
-          in
-          let changes (_, hash, n) = Option.bind n current <> Some hash in
-          let others = List.filter (fun ((d : buffer), _, _ as s) -> d.id <> id && changes s) saving in
-          let replaces ((d : buffer), hash, n) =
-            match Option.bind n current with
-            | Some file -> file <> hash && Some file <> d.base
-            | None -> false
-          in
-          let names ds = String.concat ", " (List.map (fun ((d : buffer), _, _) -> d.name) ds) in
-          if (others = [] || confirm ("This imports " ^ names others ^ ", which have changed too. Save them as well?"))
-          && List.for_all (fun ((d : buffer), _, _ as s) ->
-              not (replaces s) || confirm ("\"" ^ d.name ^ "\" refers to another file. Make it refer to this one instead?"))
-            saving
-          then
-            List.iter (fun ((d : buffer), hash, n) ->
-                if get_item (file_key hash) = None then set_item (file_key hash) (Hashtbl.find frozen hash);
-                let name_id =
-                  match n with
-                  | Some n when current n = Some hash -> n.name_id
-                  | Some n -> point n ?from:d.base (Some hash); n.name_id
-                  | None -> add_name d.name ?from:d.base hash
-                in
-                save_buffers (List.map (fun (c : buffer) ->
-                    if c.id = d.id then {c with base = Some hash; drafts = Some name_id} else c) (buffers ())))
-              saving)
-      (List.find_opt (fun (b : buffer) -> b.id = id) (buffers ()))
-
-(* Deletes a buffer. If it's open, the one after it's opened, or before
-   it, or if there's none, a new one. *)
-let delete_buffer st id =
-  if !opened = In_buffer id then begin
-    let rec neighbour = function
-      | a :: b :: _ when a.id = id -> Some b
-      | a :: b :: _ when b.id = id -> Some a
-      | _ :: rest -> neighbour rest
-      | [] -> None
+  | In_file hash ->
+    (* As of the newest commit it's in, whose files it imports *)
+    let files = Option.fold ~none:[] ~some:(fun c -> c.files)
+        (List.find_opt (fun (c : commit) -> List.exists (fun (_, _, f) -> f = hash) c.files) (log ()))
     in
-    match neighbour (buffers ()) with
-    | Some b -> switch st (In_buffer b.id)
-    | None -> ignore (new_buffer st "_")
-  end;
-  save_buffers (List.filter (fun b -> b.id <> id) (buffers ()));
-  remove_item (buffer_key id);
-  Hashtbl.remove sessions (key_of (In_buffer id))
+    begin match versions_of hash with
+      | (e, v, count) :: _ ->
+        set_item (work_key e.file_id) (view files hash);
+        Hashtbl.remove sessions (key_of (In_tree e.file_id));
+        switch st (In_tree e.file_id);
+        if v < count then st.message <- Printf.sprintf "%s is as it was at v%d, until it's committed" e.called v
+      | [] -> ignore (new_scratch st ~name:"copy" (view files hash))
+    end
+  | In_prelude -> ignore (new_scratch st ~name:"prelude" (source_of !opened))
+  | In_tree _ | In_scratch _ -> ()
 
-(* A file's names, or the first it was a version of, or if it has none,
-   that *)
+(* Commits the project, with what it's for, if that's given *)
+let commit_project st =
+  Option.iter (leave st) st.replacing;
+  save st;
+  if not (uncommitted ()) then st.message <- "nothing's changed since the last commit"
+  else
+    Js.Opt.iter (Dom_html.window##prompt (Js.string "Commit the project. What's changed? (This can be left empty.)")
+                   (Js.string ""))
+      (fun message ->
+         let message = String.trim (Js.to_string message) in
+         match commit ?message:(if message = "" then None else Some message) () with
+         | Ok () -> st.message <- "committed"
+         | Error why -> st.message <- "can't commit: " ^ why)
+
+(* What's imported by one name imported by another instead, in each
+   program, as it's changed, or kept while the page is open, where it's
+   written by name *)
+let rename_imports st before after =
+  let fix target = if target = before then after else target in
+  let rewrite key =
+    Option.iter (fun text ->
+        Option.iter (fun program -> set_item key (print untyped (E (map_imports fix program)))) (program_of text))
+      (get_item key)
+  in
+  List.iter (fun e -> rewrite (work_key e.file_id)) (tree ());
+  List.iter (fun s -> rewrite (scratch_text_key s.scratch_id)) (scratches ());
+  Hashtbl.filter_map_inplace (fun _ (doc, undo, cursor) -> Some (map_imports fix doc, undo, cursor)) sessions;
+  st.doc <- map_imports fix st.doc;
+  save st
+
+(* After the program open is gone, another, or a new scratch one *)
+let open_another st =
+  match tree (), scratches () with
+  | e :: _, _ -> switch st (In_tree e.file_id)
+  | [], s :: _ -> switch st (In_scratch s.scratch_id)
+  | [], [] -> ignore (new_scratch st "_")
+
+(* Removes a file from the project, as it'll be in the next commit. Its
+   versions are still saved, in the commits before. *)
+let delete_file st id =
+  save_tree (List.filter (fun e -> e.file_id <> id) (tree ()));
+  remove_item (work_key id);
+  Hashtbl.remove sessions (key_of (In_tree id));
+  if !opened = In_tree id then open_another st
+
+let delete_scratch st id =
+  save_scratches (List.filter (fun s -> s.scratch_id <> id) (scratches ()));
+  remove_item (scratch_text_key id);
+  Hashtbl.remove sessions (key_of (In_scratch id));
+  if !opened = In_scratch id then open_another st
+
+(* Moves the scratch program open into the project, as a new file *)
+let add_to_project st =
+  match !opened with
+  | In_scratch id ->
+    save st;
+    let name = Option.fold ~none:"untitled" ~some:(fun s -> s.scratch_name)
+        (List.find_opt (fun s -> s.scratch_id = id) (scratches ())) in
+    let source = source_of !opened in
+    let name = if is_symbol name then name else "untitled" in
+    ignore (new_file st ~name source);
+    save_scratches (List.filter (fun s -> s.scratch_id <> id) (scratches ()));
+    remove_item (scratch_text_key id);
+    Hashtbl.remove sessions (key_of (In_scratch id))
+  | _ -> ()
+
+(* A file's title: the project's file it's a version of, and which *)
 let file_title hash =
   match versions_of hash with
-  | [] -> "Unnamed file"
-  | all ->
-    match List.filter (fun (_, _, newest) -> newest) all with
-    | [] -> let n, v, _ = List.hd all in Printf.sprintf "%s v%d" n.called v
-    | newest -> String.concat ", " (List.map (fun (n, _, _) -> n.called) newest)
+  | (e, v, count) :: _ -> if v = count then e.called else Printf.sprintf "%s v%d" e.called v
+  | [] -> "File"
 
 let button ?(classes = "") label =
   let b = Dom_html.createButton ~_type:(Js.string "button") doc in
@@ -4516,6 +4638,9 @@ let span classes s =
   el##.className := Js.string classes;
   Dom.appendChild el (text s);
   el
+
+(* The commit whose files are listed, in the history *)
+let expanded : string option ref = ref None
 
 (* The programs, beside the editor: the one open picked out, each opened by
    clicking it, renamed by double-clicking it, or deleted *)
@@ -4583,197 +4708,176 @@ let rec draw_programs (st : state) =
       Dom.appendChild list item
     end
   in
-  let all = names () in
-  let live, removed = List.partition (fun n -> current n <> None) all in
-  let taken label n = List.exists (fun m -> m.called = label && m.name_id <> n.name_id) live in
-  (* A name's draft is renamed with it *)
-  let rename n label =
-    if label = n.called then ()
-    else if not (is_symbol label) then st.message <- not_symbol
-    else if taken label n then st.message <- "another file's named " ^ label
+  let entries = tree () in
+  let taken name e = List.exists (fun f -> f.called = name && f.file_id <> e.file_id) entries in
+  (* A project file's renamed, and what imports it by name imports it by
+     the new one *)
+  let rename e name =
+    if name = e.called then ()
+    else if not (is_symbol name) then st.message <- not_symbol
+    else if taken name e then st.message <- "another file's named " ^ name
     else begin
-      save_names (List.map (fun m -> if m.name_id = n.name_id then {m with called = label} else m) all);
-      save_buffers (List.map (fun (b : buffer) -> if b.drafts = Some n.name_id then {b with name = label} else b) (buffers ()))
+      save_tree (List.map (fun f -> if f.file_id = e.file_id then {f with called = name} else f) entries);
+      rename_imports st e.called name
     end
   in
-  let buffer_list = Dom_html.getElementById "buffer-list" and file_list = Dom_html.getElementById "file-list" in
-  buffer_list##.innerHTML := Js.string "";
-  file_list##.innerHTML := Js.string "";
-  List.iter (fun b ->
-      item buffer_list ~is_open:(!opened = In_buffer b.id) ~name:b.name ~renamed:(!renaming = Some (`Buffer b.id))
+  let project_list = Dom_html.getElementById "project-list"
+  and scratch_list = Dom_html.getElementById "scratch-list"
+  and history_list = Dom_html.getElementById "history-list" in
+  project_list##.innerHTML := Js.string "";
+  scratch_list##.innerHTML := Js.string "";
+  history_list##.innerHTML := Js.string "";
+  List.iter (fun e ->
+      let state = if e.base = None then Some "new" else if changed e then Some "changed" else None in
+      item project_list ~is_open:(!opened = In_tree e.file_id) ~name:e.called ?detail:state
+        ~renamed:(!renaming = Some (`Tree e.file_id))
         ~on_open:(fun () ->
-            if !opened = In_buffer b.id then renaming := Some (`Buffer b.id) else switch st (In_buffer b.id))
-        ~on_rename:(fun name ->
-            if name = b.name then ()
-            else if not (is_symbol name) then st.message <- not_symbol
-            else if List.exists (fun (c : buffer) -> c.name = name) (buffers ()) then
-              st.message <- "another buffer's named " ^ name
-            else
-              (* A draft's name is renamed with it, unless that's taken *)
-              match Option.bind b.drafts (fun id -> List.find_opt (fun n -> n.name_id = id) live) with
-              | Some n when taken name n -> st.message <- "another file's named " ^ name
-              | drafted ->
-                save_buffers (List.map (fun (c : buffer) -> if c.id = b.id then {c with name} else c) (buffers ()));
-                Option.iter (fun n -> rename n name) drafted)
-        ~delete:("Delete " ^ b.name, fun () ->
-            confirm ("Delete the buffer \"" ^ b.name ^ "\"? This can't be undone.") && (delete_buffer st b.id; true))
-        ())
-    (buffers ());
-  (* A name's versions are listed under it while one of them is open *)
-  let versions n =
-    let count = List.length n.versions in
-    let showing = List.exists (fun v -> match v.file with Some f -> !opened = In_file f | None -> false) n.versions in
-    if showing && count > 1 then
-      List.iteri (fun i v ->
-          let number = count - i in
-          match v.file with
-          | None ->
-            item file_list ~classes:"version removed" ~hint:("Removed " ^ when_of v.at) ~is_open:false
-              ~name:(Printf.sprintf "v%d" number) ~detail:"removed" ~renamed:false ~on_open:ignore ~on_rename:ignore ()
-          | Some file ->
-            (* Only the newest of a file's versions is picked out *)
-            let first = List.find_index (fun w -> w.file = Some file) n.versions = Some i in
-            item file_list ~classes:"version" ~hint:("File " ^ short file) ~is_open:(first && !opened = In_file file)
-              ~name:(Printf.sprintf "v%d" number) ~detail:(when_of v.at) ~renamed:false
-              ~on_open:(fun () -> switch st (In_file file)) ~on_rename:ignore
-              ?restore:(if i = 0 then None else Some ("Make " ^ n.called ^ " refer to this version again", fun () ->
-                  point n (Some file); true))
-              ())
-        n.versions
-  in
-  List.iter (fun n ->
-      let file = Option.get (current n) in
-      item file_list ~is_open:(!opened = In_file file) ~name:n.called ~detail:(short file)
-        ~renamed:(!renaming = Some (`Name n.name_id))
-        ~on_open:(fun () ->
-            if !opened = In_file file then renaming := Some (`Name n.name_id) else switch st (In_file file))
-        ~on_rename:(rename n)
-        ~delete:("Remove the name " ^ n.called, fun () ->
-            confirm ("Remove the name \"" ^ n.called ^ "\"? Its files are still saved, and it can be restored.")
-            && (point n None; true))
+            if !opened = In_tree e.file_id then renaming := Some (`Tree e.file_id) else switch st (In_tree e.file_id))
+        ~on_rename:(rename e)
+        ~delete:("Delete " ^ e.called, fun () ->
+            confirm ("Delete \"" ^ e.called ^ "\" from the project? Its versions are still in the commits before.")
+            && (delete_file st e.file_id; true))
         ();
-      versions n)
-    live;
-  let removed_list = Dom_html.getElementById "removed-list" in
-  removed_list##.innerHTML := Js.string "";
-  List.iter (fun n ->
-      (* What it referred to last, which restoring it refers to again *)
-      let last = List.find_map (fun v -> v.file) n.versions in
-      item removed_list ~is_open:(Option.fold ~none:false ~some:(fun f -> !opened = In_file f) last) ~name:n.called
-        ?detail:(Option.map short last) ~renamed:false
-        ~on_open:(fun () -> Option.iter (fun f -> switch st (In_file f)) last) ~on_rename:ignore
-        ?restore:(Option.map (fun f -> "Restore the name " ^ n.called, fun () ->
-            if taken n.called n then (st.message <- "another file's named " ^ n.called ^ ", so rename it first"; true)
-            else (point n (Some f); true)) last)
+      (* Its versions, while it or one of them is open *)
+      let all = versions e.file_id in
+      let showing = !opened = In_tree e.file_id || List.exists (fun (f, _) -> !opened = In_file f) all in
+      if showing && all <> [] then
+        List.iteri (fun i (file, (c : commit)) ->
+            item project_list ~classes:"version" ~hint:("File " ^ short file) ~is_open:(!opened = In_file file)
+              ~name:(Printf.sprintf "v%d" (List.length all - i)) ~detail:(when_of c.at) ~renamed:false
+              ~on_open:(fun () -> switch st (In_file file)) ~on_rename:ignore ())
+          all)
+    entries;
+  (Dom_html.getElementById "no-files")##.hidden := Js.bool (entries <> []);
+  List.iter (fun s ->
+      item scratch_list ~is_open:(!opened = In_scratch s.scratch_id) ~name:s.scratch_name
+        ~renamed:(!renaming = Some (`Scratch s.scratch_id))
+        ~on_open:(fun () ->
+            if !opened = In_scratch s.scratch_id then renaming := Some (`Scratch s.scratch_id)
+            else switch st (In_scratch s.scratch_id))
+        ~on_rename:(fun name ->
+            if name <> "" then
+              save_scratches (List.map (fun t -> if t.scratch_id = s.scratch_id then {t with scratch_name = name} else t)
+                                (scratches ())))
+        ~delete:("Delete " ^ s.scratch_name, fun () ->
+            confirm ("Delete \"" ^ s.scratch_name ^ "\"? It isn't committed, so this can't be undone.")
+            && (delete_scratch st s.scratch_id; true))
         ())
-    removed;
-  (Dom_html.getElementById "removed")##.hidden := Js.bool (removed = []);
+    (scratches ());
+  List.iter (fun (c : commit) ->
+      let title = Option.value c.summary ~default:"Commit" in
+      item history_list ~classes:"commit" ~hint:("Commit " ^ short c.hash) ~is_open:false ~name:title
+        ~detail:(when_of c.at) ~renamed:false
+        ~on_open:(fun () -> expanded := if !expanded = Some c.hash then None else Some c.hash)
+        ~on_rename:ignore ();
+      if !expanded = Some c.hash then
+        List.iter (fun (_, called, file) ->
+            item history_list ~classes:"version" ~hint:("File " ^ short file) ~is_open:(!opened = In_file file)
+              ~name:called ~detail:(short file) ~renamed:false ~on_open:(fun () -> switch st (In_file file))
+              ~on_rename:ignore ())
+          c.files)
+    (log ());
+  (Dom_html.getElementById "no-commits")##.hidden := Js.bool (head () <> None);
   let built_in = Dom_html.getElementById "built-in-list" in
   built_in##.innerHTML := Js.string "";
   item built_in ~is_open:(!opened = In_prelude) ~name:"Prelude" ~renamed:false
-    ~on_open:(fun () -> if !opened <> In_prelude then switch st In_prelude) ~on_rename:ignore ();
-  (Dom_html.getElementById "no-files")##.hidden := Js.bool (live <> [])
+    ~on_open:(fun () -> if !opened <> In_prelude then switch st In_prelude) ~on_rename:ignore ()
 
-(* Above the program: what it is, and whether it can change. A buffer's
-   saved as a file, and a file's copied into a buffer. *)
+(* Above the program: what it is, and whether it can change, and the
+   project's commit *)
 let draw_bar st =
   let bar = Dom_html.getElementById "program-bar" in
   bar##.innerHTML := Js.string "";
   let add el = Dom.appendChild bar el in
+  let action label ?(title = "") ?(disabled = false) act =
+    let b = button ~classes:"action" label in
+    b##.title := Js.string title;
+    b##.disabled := Js.bool disabled;
+    b##.onclick := Dom_html.handler (fun _ -> act (); draw_programs st; !redraw (); Js._true);
+    add b
+  in
+  let commit_action () =
+    action "Commit" ~title:"Ctrl+S" ~disabled:(not (uncommitted ())) (fun () -> commit_project st)
+  in
   let title =
     match !opened with
+    | In_tree id ->
+      let e = entry id in
+      let name = Option.fold ~none:"" ~some:(fun e -> e.called) e in
+      add (span "title" name);
+      add (span "state" (match e with
+          | Some {base = None; _} -> "New, not committed yet"
+          | Some e when changed e -> "Changed since the last commit"
+          | _ -> "As it was at the last commit"));
+      commit_action ();
+      name
+    | In_scratch id ->
+      let name = Option.fold ~none:"" ~some:(fun s -> s.scratch_name)
+          (List.find_opt (fun s -> s.scratch_id = id) (scratches ())) in
+      add (span "title" name);
+      add (span "state" "Scratch, which isn't committed");
+      action "Add to the project" (fun () -> add_to_project st);
+      name
     | In_file hash ->
       let name = file_title hash in
       add (span "title" name);
       add (span "hash" (short hash));
       add (span "state" "File, which can't change");
-      (* An older version of a name, which refers to a newer one now *)
       begin match versions_of hash with
-        | (n, v, false) :: _ when List.for_all (fun (_, _, newest) -> not newest) (versions_of hash) ->
-          let count = List.length n.versions in
-          add (span "state" (Printf.sprintf "v%d of %d" v count));
-          Option.iter (fun newest ->
-              let b = button ~classes:"action" ("Open v" ^ string_of_int count) in
-              b##.title := Js.string (n.called ^ " refers to it now");
-              b##.onclick := Dom_html.handler (fun _ -> switch st (In_file newest); draw_programs st; !redraw (); Js._true);
-              add b)
-            (current n)
-        | _ -> ()
+        | (e, v, count) :: _ ->
+          if v < count then add (span "state" (Printf.sprintf "v%d of %d" v count));
+          action ("Restore it to " ^ e.called) ~title:"e" (fun () -> restore st)
+        | [] -> action "Edit a copy" ~title:"e" (fun () -> restore st)
       end;
-      let b = button ~classes:"action" "Edit a copy" in
-      b##.title := Js.string "e";
-      b##.onclick := Dom_html.handler (fun _ -> copy st; draw_programs st; !redraw (); Js._true);
-      add b;
       name
     | In_prelude ->
       add (span "title" "Prelude");
       add (span "state" "Built in, and in scope in every program, which can't change");
-      let b = button ~classes:"action" "Edit a copy" in
-      b##.title := Js.string "e";
-      b##.onclick := Dom_html.handler (fun _ -> copy st; draw_programs st; !redraw (); Js._true);
-      add b;
+      action "Edit a copy" ~title:"e" (fun () -> restore st);
       "Prelude"
-    | In_buffer id ->
-      let b = List.find_opt (fun b -> b.id = id) (buffers ()) in
-      let name = Option.fold ~none:"" ~some:(fun b -> b.name) b in
-      let base = Option.bind b (fun b -> b.base) in
-      (* What it'd be saved as, with what it imports by name as hashes *)
-      let hash =
-        match Option.map (freeze []) b with
-        | Some (Ok hash) -> hash
-        | _ -> hash_of (print untyped (root st))
-      in
-      add (span "title" name);
-      let saved = base = Some hash && Option.bind (Option.bind b name_of) current = Some hash in
-      add (span "state" (match base with
-          | None -> "Buffer, not saved as a file yet"
-          | Some base when base = hash -> "Buffer, saved as file " ^ short base
-          | Some base -> "Buffer, changed since file " ^ short base));
-      let save = button ~classes:"action" "Save as a file" in
-      save##.title := Js.string "Ctrl+S";
-      save##.disabled := Js.bool saved;
-      save##.onclick := Dom_html.handler (fun _ -> save_file st; draw_programs st; !redraw (); Js._true);
-      add save;
-      name
   in
   let program = Dom_html.getElementById "program" in
   begin match !opened with
     | In_file _ | In_prelude -> program##.classList##add (Js.string "read-only")
-    | In_buffer _ -> program##.classList##remove (Js.string "read-only")
+    | In_tree _ | In_scratch _ -> program##.classList##remove (Js.string "read-only")
   end;
   doc##.title := Js.string (if title = "" then "Mu" else title ^ " · Mu")
 
 (* The program to open: the one open before, or if there's none, the
-   buffer saved before there could be several, or one to start with *)
+   project's first file, or scratch, or one to start with *)
 let start_programs () =
-  let all = buffers () in
+  migrate ();
   let exists = function
-    | In_buffer id -> List.exists (fun b -> b.id = id) all
+    | In_tree id -> entry id <> None
+    | In_scratch id -> List.exists (fun s -> s.scratch_id = id) (scratches ())
     | In_file hash -> get_item (file_key hash) <> None
     | In_prelude -> true
   in
   let before =
     Option.map (fun key ->
+        let after i = String.sub key (i + 1) (String.length key - i - 1) in
         match String.index_opt key ':' with
-        | Some i when String.sub key 0 i = "file" -> In_file (String.sub key (i + 1) (String.length key - i - 1))
-        | Some i when String.sub key 0 i = "buffer" -> In_buffer (String.sub key (i + 1) (String.length key - i - 1))
+        | Some i when String.sub key 0 i = "tree" -> In_tree (after i)
+        | Some i when String.sub key 0 i = "file" -> In_file (after i)
+        | Some i when String.sub key 0 i = "buffer" -> In_scratch (after i)
         | None when key = "prelude" -> In_prelude
-        | _ -> In_buffer key)
+        | _ -> In_scratch key)
       (get_item open_key)
   in
-  match before, all with
-  | Some target, _ when exists target -> target
-  | _, b :: _ -> In_buffer b.id
-  | _, [] ->
-    let id = fresh_id () in
-    set_item (buffer_key id) (Option.value (get_item "mu-workspace") ~default:"let id x = x in id #hello");
-    save_buffers [{id; name = "untitled"; base = None; drafts = None}];
+  match before, tree (), scratches () with
+  | Some target, _, _ when exists target -> target
+  | _, e :: _, _ -> In_tree e.file_id
+  | _, [], s :: _ -> In_scratch s.scratch_id
+  | _, [], [] ->
+    let scratch_id = fresh_id () in
+    set_item (scratch_text_key scratch_id) (Option.value (get_item "mu-workspace") ~default:"let id x = x in id #hello");
+    save_scratches [{scratch_id; scratch_name = "untitled"}];
     remove_item "mu-workspace";
-    In_buffer id
+    In_scratch scratch_id
 
 let () =
   opened := start_programs ();
-  import_shown := (match !opened with In_file _ -> import_label | In_buffer _ | In_prelude -> Fun.id);
+  import_shown := (match !opened with In_file _ -> import_label | In_tree _ | In_scratch _ | In_prelude -> Fun.id);
   let program, message = read_program !opened in
   let area = Dom_html.createSpan doc in
   area##.className := Js.string "cell";
@@ -4833,12 +4937,17 @@ let () =
   draw_programs st;
   let programs_pane = Dom_html.getElementById "programs" in
   programs_pane##.onkeydown := Dom_html.handler (fun ev -> Dom_html.stopPropagation ev; Js._true);
-  (Dom_html.getElementById "new-program")##.onclick := Dom_html.handler (fun _ ->
-      renaming := Some (`Buffer (new_buffer st "_"));
-      draw_programs st;
-      draw st;
-      Js._true);
-  (Dom_html.getElementById "new-program")##.onmousedown := Dom_html.handler (fun _ -> Js._false);
+  let new_button id make =
+    let b = Dom_html.getElementById id in
+    b##.onclick := Dom_html.handler (fun _ ->
+        renaming := Some (make ());
+        draw_programs st;
+        draw st;
+        Js._true);
+    b##.onmousedown := Dom_html.handler (fun _ -> Js._false)
+  in
+  new_button "new-file" (fun () -> `Tree (new_file st "_"));
+  new_button "new-scratch" (fun () -> `Scratch (new_scratch st "_"));
   (* Programs made, renamed or deleted in another window *)
   ignore (Dom_html.addEventListener Dom_html.window (Dom_html.Event.make "storage")
             (Dom_html.handler (fun (ev : Dom_html.event Js.t) ->
@@ -4846,7 +4955,7 @@ let () =
                  let key : Js.js_string Js.t Js.opt = Js.Unsafe.get ev "key" in
                  if Js.Opt.case key (fun () -> true) (fun k ->
                      let k = Js.to_string k in
-                     List.mem k [buffers_key; names_key] || String.starts_with ~prefix:(history_key "") k)
+                     List.mem k [scratch_key; tree_key; head_key] || String.starts_with ~prefix:(work_key "") k)
                  && !renaming = None then
                    draw_programs st;
                  Js._true))
@@ -4869,9 +4978,10 @@ let () =
       let modified = Js.to_bool ev##.ctrlKey || Js.to_bool ev##.metaKey || Js.to_bool ev##.altKey in
       let handled =
         match st.replacing with
-        (* Saving a buffer as a file, rather than the page, even while typing *)
+        (* Committing the project, rather than saving the page, even while
+           typing *)
         | _ when (Js.to_bool ev##.ctrlKey || Js.to_bool ev##.metaKey) && String.lowercase_ascii key = "s" ->
-          save_file st;
+          commit_project st;
           draw_programs st;
           true
         | Some r ->
@@ -4881,8 +4991,8 @@ let () =
           end
         (* Alt with h or l, wherever they are, whatever character it makes *)
         | None when st.picked <> None -> picked_key st key
-        | None when key = "e" && not modified && (match !opened with In_file _ | In_prelude -> true | In_buffer _ -> false) ->
-          copy st;
+        | None when key = "e" && not modified && (match !opened with In_file _ | In_prelude -> true | _ -> false) ->
+          restore st;
           draw_programs st;
           true
         (* Only the source is edited *)

@@ -28,8 +28,8 @@
     #programs header { display: flex; align-items: center; justify-content: space-between; padding: 0 8px 8px; }
     #programs h2 { margin: 0; font-size: inherit; font-weight: 600; }
     :where(#programs) button { font: inherit; color: inherit; background: transparent; border: none; cursor: pointer; }
-    #new-program { padding: 2px 10px; color: var(--dim); border: 1px solid var(--border); border-radius: 6px; }
-    #new-program:hover { background: var(--hover); color: var(--fg); }
+    #programs .new { padding: 2px 10px; color: var(--dim); border: 1px solid var(--border); border-radius: 6px; }
+    #programs .new:hover { background: var(--hover); color: var(--fg); }
     #programs section + section { margin-top: 20px; }
     .program-list { list-style: none; margin: 0; padding: 0; }
     .program { display: flex; align-items: center; border-radius: 6px; }
@@ -38,6 +38,7 @@
     .program .name { flex: 1; min-width: 0; display: flex; gap: 1ch; padding: 4px 8px; text-align: left; }
     .program .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .program .detail, #program-bar .hash { color: var(--dim); }
+    .program .detail { flex: none; white-space: nowrap; }
     /* Deleting and restoring, shown for the program open, and the one the
        pointer's over */
     .program :is(.delete, .restore) { flex: none; padding: 0 8px; color: var(--dim); visibility: hidden; }
@@ -47,8 +48,7 @@
     /* A name's versions, under it */
     .program.version { margin-left: 2ch; font-size: 13px; }
     .program.version .label { flex: none; }
-    .program.version.removed .name { cursor: default; color: var(--dim); }
-    #removed summary { padding: 0 8px 4px; color: var(--dim); }
+
     .program .rename { flex: 1; min-width: 0; margin: 2px 4px; padding: 1px 4px; font: inherit; color: var(--fg);
                        background: var(--bg); border: 1px solid var(--mark); border-radius: 4px; outline: none; }
     #programs .help { margin: 12px 8px 0; font-size: 12px; }
@@ -238,34 +238,31 @@
 <body>
   <nav id="programs" aria-label="Programs">
     <section>
-      <header><h2>Buffers</h2><button type="button" id="new-program">New</button></header>
-      <ul id="buffer-list" class="program-list"></ul>
+      <header><h2>Project</h2><button type="button" class="new" id="new-file">New</button></header>
+      <ul id="project-list" class="program-list"></ul>
+      <p id="no-files" class="help">No files yet.</p>
     </section>
     <section>
-      <header><h2>Files</h2></header>
-      <ul id="file-list" class="program-list"></ul>
-      <p id="no-files" class="help">None yet. A buffer saved as a file is listed here.</p>
+      <header><h2>Scratch</h2><button type="button" class="new" id="new-scratch">New</button></header>
+      <ul id="scratch-list" class="program-list"></ul>
     </section>
-    <section id="removed" hidden>
-      <details>
-        <summary>Removed names</summary>
-        <ul id="removed-list" class="program-list"></ul>
-      </details>
+    <section>
+      <header><h2>History</h2></header>
+      <ul id="history-list" class="program-list"></ul>
+      <p id="no-commits" class="help">Nothing's committed yet.</p>
     </section>
     <section>
       <header><h2>Built in</h2></header>
       <ul id="built-in-list" class="program-list"></ul>
     </section>
     <p class="help">
-      Buffers can change, and are kept in this browser as they do. A file can't: it's known by the
-      hash of what's in it, and a name refers to it, which saving a buffer as a file makes refer to the
-      new one. A name keeps the files it's referred to as its versions, listed under it while one's
-      open, and any can be made its newest again with ↶, as a removed name can be restored. A file's
-      copied into a buffer to change it. A buffer imports another program by its name, as in
-      <code>import parser</code>, which is a buffer of that name, if there is one, or else the file
-      it refers to; saving it saves the buffers it imports too, and makes each import a hash.
-      Double-click a name to rename it. The prelude, whose fields are in scope in every program,
-      can't change either.
+      The project's files can change, as they're edited, and committing them, with Ctrl+S, keeps
+      them as they are then, each as a file, known by the hash of what's in it, which can't change.
+      A file imports another by its name, as in <code>import parser</code>, which is what that is
+      now, so committing one commits what imports it too. A file's versions are listed under it
+      while it's open, and an old one can be restored. Scratch programs aren't in the project, nor
+      committed. Double-click a name to rename it. The prelude, whose fields are in scope in every
+      program, can't change.
     </p>
   </nav>
   <main>
@@ -288,7 +285,7 @@
       H/L or Shift+←/→: move the selected rows to the previous/next position &middot;
       o/O: insert a row after/before &middot;
       n: choose a literal's notation &middot; u: undo &middot;
-      Ctrl+S: save a buffer as a file &middot; e: edit a copy of a file, which can't change &middot;
+      Ctrl+S: commit the project &middot; e: restore a file, which can't change, to the project, or edit a copy of it &middot;
       v, or clicking: select what's shown beside it, whose parts hjkl move between &middot;
       Esc, or clicking away: select nothing, until an arrow, hjkl or Enter selects it again
     </p>
