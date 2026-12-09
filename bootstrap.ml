@@ -586,66 +586,19 @@ module Type = struct
     go abs.repr view;
     List.map snd !found
 
-  (* A type shown as a stream of text, with groups that are drawn on one
-     line if they fit, or else broken, a part to a line, lined up under
-     where the group starts, and the spans of the parts *)
+  (* A type shown as a stream of text, with where its parts start and stop *)
   type layout =
     | Text of string
-    | Open
-    | Close
-    (* What separates parts, [flat] within a line, or [broken], after a line
-       break if [newline] *)
-    | Sep of {flat : string; broken : string; newline : bool}
     | Start of int list
     | Stop of int list
-    (* Columns something drawn there takes up, which isn't text *)
-    | Room of int
 
-  (* The text of [items] laid out in [width] columns, each text taking up
-     the columns [measure] says, and the spans of their parts. A text with a
-     line break in it is a part that's laid out already, which doesn't
-     fit in a line. What doesn't fit, even broken, goes past it. *)
-  let lay_out ?(measure = String.length) width items =
-    let items = Array.of_list items in
-    let n = Array.length items in
-    (* Each group's width on one line *)
-    let flat = Array.make n 0 in
-    let opens = ref [] in
-    Array.iteri (fun i item ->
-        let len =
-          match item with
-          | Text t when String.contains t '\n' -> 1 lsl 40
-          | Text t -> measure t
-          | Sep {flat; _} -> measure flat
-          | Room n -> n
-          | _ -> 0
-        in
-        List.iter (fun o -> flat.(o) <- flat.(o) + len) !opens;
-        match item with
-        | Open -> opens := i :: !opens
-        | Close -> opens := List.tl !opens
-        | _ -> ())
-      items;
+  (* The text of [items], and the spans of its parts *)
+  let lay_out items =
     let buf = Buffer.create 64 and spans = ref [] and starts = ref [] in
-    let col = ref 0 and groups = ref [] in
-    let add t =
-      Buffer.add_string buf t;
-      match String.rindex_opt t '\n' with
-      | Some i -> col := measure (String.sub t (i + 1) (String.length t - i - 1))
-      | None -> col := !col + measure t
-    in
-    Array.iteri (fun i item ->
-        match item, !groups with
-        | Text t, _ -> add t
-        | Open, _ -> groups := (flat.(i) > width - !col, !col) :: !groups
-        | Close, _ -> groups := List.tl !groups
-        | Sep {broken; newline; _}, (true, indent) :: _ ->
-          if newline then begin Buffer.add_char buf '\n'; col := 0; add (String.make indent ' ') end;
-          add broken
-        | Sep {flat; _}, _ -> add flat
-        | Room n, _ -> col := !col + n
-        | Start path, _ -> starts := (path, Buffer.length buf) :: !starts
-        | Stop path, _ -> spans := (path, (List.assoc path !starts, Buffer.length buf)) :: !spans)
+    List.iter (function
+        | Text t -> Buffer.add_string buf t
+        | Start path -> starts := (path, Buffer.length buf) :: !starts
+        | Stop path -> spans := (path, (List.assoc path !starts, Buffer.length buf)) :: !spans)
       items;
     Buffer.contents buf, !spans
 
@@ -653,11 +606,10 @@ module Type = struct
      nothing after `..`, since its name would say nothing. So the variables
      are counted first, then shown. Types shown all together share their
      variables' names, and a variable appears once if it does in all of
-     them. Each comes with the spans of its parts, by their paths, and is
-     laid out in its width in [widths], if it has one, as [measure]
-     measures text. *)
-  let show_all_spans ?measure ?(widths = []) tys =
-    let items = ref [] in
+     them. Each comes with the spans of its parts, by their paths, and the
+     parts that are groups. *)
+  let show_all_parts tys =
+    let items = ref [] and groups = ref [] in
     let emit item = items := item :: !items in
     let add t = emit (Text t) in
     let count = ref 0 and vars = ref [] and recs = ref [] in
@@ -668,26 +620,24 @@ module Type = struct
       if n < 26 then Printf.sprintf "'%c" (Char.chr (97 + n))
       else Printf.sprintf "'t%i" n
     in
-    (* Parts between brackets, which broken go a part to a line, each after
-       the separator, with the closing bracket on a line of its own *)
-    let bracketed opening closing each parts =
-      if parts = [] then add (opening ^ closing)
-      else begin
-        emit Open;
-        add opening;
-        emit (Sep {flat = ""; broken = " "; newline = false});
-        List.iteri (fun i part ->
-            if i <> 0 then emit (Sep {flat = ", "; broken = ", "; newline = true});
-            each part)
-          parts;
-        emit (Sep {flat = ""; broken = ""; newline = true});
-        add closing;
-        emit Close
-      end
-    in
     (* Each type within one shown is a part of the one it's shown within,
        numbered in order, with its span *)
     let within = ref None in
+    (* Parts between brackets, separated by commas *)
+    let bracketed opening closing each parts =
+      if parts = [] then add (opening ^ closing)
+      else begin
+        (* The part it's of is a group, whose items can be laid out a line
+           to each *)
+        if not !counting then groups := Option.fold ~none:[] ~some:fst !within :: !groups;
+        add opening;
+        List.iteri (fun i part ->
+            if i <> 0 then add ", ";
+            each part)
+          parts;
+        add closing
+      end
+    in
     let rec go ty =
       let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
       let outer = !within in
@@ -746,12 +696,11 @@ module Type = struct
       | Present ty -> go ty
       | Absent -> add "absent"
 
-      (* A function's parameters and its result, broken a step to a line *)
+      (* A function's parameters and its result *)
       | Function {input; exists; output} ->
-        emit Open;
         let rec steps input exists output =
           atom input;
-          emit (Sep {flat = " -> "; broken = "-> "; newline = true});
+          add " -> ";
           if exists <> [] then
             add (Printf.sprintf "exists %s. " (String.concat ", " (List.map (fun abs -> abs.name) exists)));
           match (prune output).shape with
@@ -766,8 +715,7 @@ module Type = struct
             within := outer
           | _ -> go output
         in
-        steps input exists output;
-        emit Close
+        steps input exists output
 
       | Recurs r ->
         match List.assq_opt r !recs with
@@ -853,12 +801,17 @@ module Type = struct
     counting := false;
     count := 0;
     vars := [];
-    List.mapi (fun i ty ->
+    List.map (fun ty ->
         items := [];
+        groups := [];
         recs := [];
         go ty;
-        lay_out ?measure (Option.value (List.nth_opt widths i) ~default:max_int) (List.rev !items))
+        let text, spans = lay_out (List.rev !items) in
+        text, spans, !groups)
       tys
+
+  (* Each type's text and the spans of its parts *)
+  let show_all_spans tys = List.map (fun (text, spans, _) -> text, spans) (show_all_parts tys)
 
   let show_all tys = List.map fst (show_all_spans tys)
   let show ty = List.hd (show_all [ty])

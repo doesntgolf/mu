@@ -2643,10 +2643,8 @@ let rec type_layout depth path (e : path Type.expr) =
    slot outside any function is shown together with those within it, so a
    type variable has the same name in each. A type that's an error isn't
    shown, and nor are the [hidden] slots', which have none, so a variable
-   that appears once in those shown is shown as one. A type too long for
-   the columns [width] gives its slot, by its path and depth, after its
-   name, is laid out on more than one line. *)
-let type_items ?(hidden = []) ?(width = fun _ _ -> max_int) program =
+   that appears once in those shown is shown as one. *)
+let type_items ?(hidden = []) program =
   let rec groups = function
     | [] -> []
     | slot :: rest ->
@@ -2655,15 +2653,16 @@ let type_items ?(hidden = []) ?(width = fun _ _ -> max_int) program =
   in
   let show group =
     let shown_at path ty = not (List.mem path hidden || Type.is_error (Type.prune ty)) in
-    let tys = List.concat_map (fun ((path, (_, depth)), bound) -> List.filter_map (fun (name, ty) ->
-        let named = match name with Some n -> String.length n + 3 | None -> 2 in
-        if shown_at path ty then Some (ty, width path depth - named) else None) bound) group in
-    let shown = ref (Type.show_all_spans ~measure:columns ~widths:(List.map snd tys) (List.map fst tys)) in
+    let tys = List.concat_map (fun ((path, _), bound) ->
+        List.filter_map (fun (_, ty) -> if shown_at path ty then Some ty else None) bound) group in
+    (* On one line, with its groups, which are drawn a line to each item if
+       they're blocks *)
+    let shown = ref (Type.show_all_parts tys) in
     List.map (fun ((path, (_, depth)), bound) ->
         let each (name, ty) =
           if not (shown_at path ty) then None
           else match !shown with
-            | (text, parts) :: rest -> shown := rest; Some (name, {(plain text) with parts})
+            | (text, parts, groups) :: rest -> shown := rest; Some (name, {(plain text) with parts; groups})
             | [] -> None
         in
         path, (depth, List.filter_map each bound))
@@ -2671,21 +2670,8 @@ let type_items ?(hidden = []) ?(width = fun _ _ -> max_int) program =
   in
   List.concat_map show (groups (type_layout 0 [] program))
 
-(* [s], with each of its lines after the first [col] columns further in *)
-let further col s =
-  if col = 0 || not (String.contains s.text '\n') then s
-  else
-    (* How many lines start before each offset *)
-    let n = String.length s.text in
-    let before = Array.make (n + 1) 0 in
-    String.iteri (fun i c -> before.(i + 1) <- before.(i) + if c = '\n' then 1 else 0) s.text;
-    let shift o = o + col * before.(max 0 (min o n)) in
-    {s with text = String.concat ("\n" ^ String.make col ' ') (String.split_on_char '\n' s.text);
-            parts = List.map (fun (p, (a, b)) -> p, (shift a, shift b)) s.parts}
-
 (* Pieces of text one after another, where those shown are each a part,
-   numbered in order, and the whole is one too. One shown alone is itself.
-   One shown on more than one line has its lines lined up with its first. *)
+   numbered in order, and the whole is one too. One shown alone is itself. *)
 let concat = function
   | [`Shown s] -> s
   | pieces ->
@@ -2694,9 +2680,6 @@ let concat = function
     List.iter (function
         | `Text t -> Buffer.add_string buf t
         | `Shown s ->
-          let line = Buffer.contents buf in
-          let line = match String.rindex_opt line '\n' with Some i -> String.sub line (i + 1) (String.length line - i - 1) | None -> line in
-          let s = further (columns line) s in
           let n = Buffer.length buf in
           Buffer.add_string buf s.text;
           let whole = if List.mem_assoc [] s.parts then [] else [[], (0, String.length s.text)] in
@@ -2718,20 +2701,12 @@ let combined types values =
     | [] -> List.map (fun (name, v) -> name, None, Some v) values
     | _ -> List.map (fun (name, ty) -> name, Some ty, List.assoc_opt name values) types
   in
-  (* A type on more than one line has the value on a line after it, with
-     the `=` under the `:` *)
   let item (name, ty, value) =
     let named = name <> None in
-    let equals =
-      match ty with
-      | Some t when String.contains t.text '\n' ->
-        "\n" ^ String.make (Option.fold ~none:0 ~some:(fun n -> columns n + 1) name) ' ' ^ "= "
-      | _ -> " = "
-    in
     concat (Option.to_list (Option.map (fun n -> `Text n) name)
             @ (match ty with Some t -> [`Text (if named then " : " else ": "); `Shown t] | None -> [])
             @ (match value with
-                | Some v -> (if named || ty <> None then [`Text equals] else []) @ [`Shown v]
+                | Some v -> (if named || ty <> None then [`Text " = "] else []) @ [`Shown v]
                 | None -> []))
   in
   listed ~sep:"" (List.map (fun i -> None, item i) items)
@@ -2826,90 +2801,6 @@ let rec called ev s =
         in
         splice s part span (function_shown {fn with returned} r))
     s fns
-
-(* A part of what's shown, by its path and span, and the parts within it,
-   last first, as they're found *)
-type part_tree = Part_tree of int list * int * int * part_tree list ref
-
-(* [s] laid out in [width] columns: each tuple or record in it that doesn't
-   fit on a line has its items a line to each, after their commas, lined
-   up under its bracket, and each function, its inputs and what it
-   returns, before their arrows, lined up under its first input, as types
-   are. An input takes up the room of what's typed in it, or of its
-   parameter's type. *)
-let lay_out width s =
-  if s.groups = [] && s.fns = [] || width = max_int then s
-  else begin
-    let items = ref [] in
-    let emit item = items := item :: !items in
-    let text a b = if a < b then emit (Type.Text (String.sub s.text a (b - a))) in
-    (* The parts as a tree, by their spans, those with the same span
-       within the one with the shorter path *)
-    let sorted =
-      List.sort (fun (p, (a, b)) (q, (c, d)) -> compare (a, -b, List.length p) (c, -d, List.length q)) s.parts
-    in
-    let top = ref [] and open_ = ref [] in
-    List.iter (fun (path, (a, b)) ->
-        let rec close () =
-          match !open_ with
-          | Part_tree (_, c, d, _) :: rest when not (c <= a && b <= d) -> open_ := rest; close ()
-          | _ -> ()
-        in
-        close ();
-        let node = Part_tree (path, a, b, ref []) in
-        (match !open_ with Part_tree (_, _, _, kids) :: _ -> kids := node :: !kids | [] -> top := node :: !top);
-        open_ := node :: !open_)
-      sorted;
-    let room (fn : fn) i expected =
-      let typed = Option.value (Hashtbl.find_opt inputs (param_key fn.key i)) ~default:"" in
-      max 1 (if typed <> "" then String.length typed else columns expected)
-    in
-    let rec range a b kids =
-      let pos = List.fold_left (fun pos (Part_tree (_, c, d, _) as kid) -> text pos c; node kid; d) a kids in
-      text pos b
-    and node (Part_tree (path, a, b, kids)) =
-      let kids = List.rev !kids in
-      emit (Start path);
-      begin match kids, List.assoc_opt path s.fns with
-        | _, Some fn ->
-          emit Open;
-          List.iteri (fun i expected ->
-              let mark = a + i * (String.length input_mark + 4) in
-              emit (Room (room fn i expected));
-              text mark (mark + String.length input_mark);
-              emit (Sep {flat = " -> "; broken = "-> "; newline = true}))
-            (fst (signature ~n:fn.arity fn.ty));
-          range (a + fn.arity * (String.length input_mark + 4)) b kids;
-          emit Close
-        | Part_tree (_, first, _, _) :: _, None when List.mem path s.groups && (s.text.[a] = '{' || s.text.[a] = '(') ->
-          emit Open;
-          text a (a + 1);
-          emit (Sep {flat = ""; broken = " "; newline = false});
-          text (a + 1) first;
-          let last = List.fold_left (fun pos (Part_tree (_, c, d, _) as kid) ->
-              if pos > a + 1 then begin
-                let between = String.sub s.text pos (c - pos) in
-                if String.starts_with ~prefix:", " between then begin
-                  emit (Sep {flat = ", "; broken = ", "; newline = true});
-                  text (pos + 2) c
-                end
-                else text pos c
-              end;
-              node kid;
-              d)
-              (a + 1) kids
-          in
-          emit (Sep {flat = ""; broken = ""; newline = true});
-          text last b;
-          emit Close
-        | _ -> range a b kids
-      end;
-      emit (Stop path)
-    in
-    range 0 (String.length s.text) (List.rev !top);
-    let text, parts = Type.lay_out ~measure:columns width (List.rev !items) in
-    {s with text; parts}
-  end
 
 (* The free variables of each node, by path *)
 let free_variables (program : path Type.expr) =
@@ -3244,11 +3135,10 @@ let run ev = timed "evaluate (slices)" @@ fun () ->
 (* The elements values are shown in, by path, as last drawn, so they can be
    filled in as they're found: the slot, and what in it shows the value *)
 let slot_elements : (path * (Dom_html.element Js.t * Dom_html.element Js.t)) list ref = ref []
-let elements_index = index ()
 
-(* Where each slot's value goes, by its path, if it's too wide to be beside
-   the program: under the line it's on *)
-let slot_unders : (path * Dom_html.element Js.t) list ref = ref []
+(* Each slot's line's values, which it's in unless it's a block, by path *)
+let slot_lines : Dom.node Js.t Paths.t = Paths.create 64
+let elements_index = index ()
 
 (* What each slot shows, by its path, as it was last drawn *)
 let slot_shown : shown Paths.t = Paths.create 256
@@ -3291,79 +3181,6 @@ let draw_document blocks =
   div##.className := Js.string "doc";
   List.iter (fun b -> Dom.appendChild div (block b)) blocks;
   div
-
-(* Values beside the program that are too wide for the room there go under
-   the lines they're on, which is as wide as the program. Those in another's
-   slot, or covered by one, stay where they are. Values only move under, as
-   they're found; drawing again starts them beside the program again. *)
-(* Where the room for the program and what's beside it ends *)
-let program_right () =
-  let program = Dom_html.getElementById "program" in
-  let padding = Js.to_float (Js.parseFloat (Dom_html.window##getComputedStyle program)##.paddingRight) in
-  Js.to_float (program##getBoundingClientRect)##.left +. float program##.clientLeft
-  +. float program##.clientWidth -. padding
-
-(* How many columns a type has beside the program, after a slot's margin
-   at a depth, and under a line, in the program's characters. With too few
-   beside it, a value goes under, so it has those. *)
-let slot_widths () =
-  let editor = Dom_html.getElementById "editor" in
-  let probe = Dom_html.createSpan doc in
-  Dom.appendChild probe (text (String.make 10 '0'));
-  Dom.appendChild editor probe;
-  let ch = Js.to_float (probe##getBoundingClientRect)##.width /. 10. in
-  Dom.removeChild editor probe;
-  let box = editor##getBoundingClientRect and right = program_right () in
-  let columns px = if ch > 0. then int_of_float (px /. ch) else max_int in
-  let under = columns (right -. Js.to_float box##.left) - 4 in
-  let room = columns (right -. Js.to_float box##.right) in
-  (fun depth -> let beside = room - 5 - 2 * depth in if beside < 30 then under else beside), under
-
-(* Moves values beside the program that don't fit there under their lines:
-   those too wide, and those on more than one line that run into the next
-   one down. Returns where they are. The program is made as tall as those
-   left beside it, which can go on past its last line. *)
-let place_values () =
-  let editor = Dom_html.getElementById "editor" in
-  editor##.style##.minHeight := Js.string "";
-  let right = program_right () in
-  let room = right -. Js.to_float (editor##getBoundingClientRect)##.right in
-  ignore (editor##.style##setProperty (Js.string "--room") (Js.string (Printf.sprintf "%gpx" room)) Js.undefined);
-  let has (el : Dom_html.element Js.t) name = Js.to_bool (el##.classList##contains (Js.string name)) in
-  let beside (outer : Dom_html.element Js.t) =
-    Js.Opt.case (Js.Opt.bind outer##.parentNode Dom_html.CoerceTo.element)
-      (fun () -> false) (fun parent -> not (has parent "value" || has parent "under"))
-    && not (has outer "covered")
-  in
-  let besides =
-    List.filter_map (fun (path, ((outer : Dom_html.element Js.t), _)) ->
-        if beside outer then Some (path, outer, outer##getBoundingClientRect) else None)
-      !slot_elements
-    |> List.sort (fun (_, _, a) (_, _, b) -> Float.compare (Js.to_float a##.top) (Js.to_float b##.top))
-  in
-  let rec moved = function
-    | (path, _, box) :: rest ->
-      let wide = Js.to_float box##.right > right +. 0.5 in
-      (* By more than an input sticking out of its line *)
-      let runs_into = List.exists (fun (_, _, below) ->
-          Js.to_float below##.top > Js.to_float box##.top +. 0.5
-          && Js.to_float below##.top < Js.to_float box##.bottom -. 4.) rest in
-      (if wide || runs_into then [path] else []) @ moved rest
-    | [] -> []
-  in
-  let moved = moved besides in
-  List.iter (fun path ->
-      Option.iter (fun under ->
-          Option.iter (fun (outer, _) -> Dom.appendChild under outer) (assoc elements_index path !slot_elements))
-        (List.assoc_opt path !slot_unders))
-    moved;
-  let top = Js.to_float (editor##getBoundingClientRect)##.top in
-  let bottom = List.fold_left (fun bottom (path, (outer : Dom_html.element Js.t), _) ->
-      if List.mem path moved then bottom else Float.max bottom (Js.to_float (outer##getBoundingClientRect)##.bottom))
-      top besides
-  in
-  editor##.style##.minHeight := Js.string (Printf.sprintf "%gpx" (bottom -. top));
-  moved
 
 (* Set below, to find the program's values again once arguments change *)
 let arguments_changed = ref (fun () -> ())
@@ -3415,7 +3232,8 @@ let argument_input st fn index expected =
   let key = param_key fn index in
   let fit (input : Dom_html.inputElement Js.t) =
     let typed = String.length (Js.to_string input##.value) in
-    input##.style##.width := Js.string (Printf.sprintf "%dch" (max 1 (if typed > 0 then typed else columns expected)))
+    (* No wider than a few words, so what it's in can wrap around it *)
+    input##.style##.width := Js.string (Printf.sprintf "%dch" (max 1 (min 40 (if typed > 0 then typed else columns expected))))
   in
   match Hashtbl.find_opt argument_inputs key with
   | Some input ->
@@ -3513,55 +3331,178 @@ let argument_input st fn index expected =
    the part, and a function with an input for its arguments, and then what
    it returns. A document is drawn in place of its text, with no parts
    within it. Gives the parts drawn. *)
-let draw_parts ?(each = fun _ _ -> ()) st (el : Dom_html.element Js.t) s =
-  el##.innerHTML := Js.string "";
-  let add parent a b = if a < b then Dom.appendChild parent (text (arrows (String.sub s.text a (b - a)))) in
-  (* The parts from [pos] to [stop] in [parent], which are next in order of
-     where they start, the longest first. Returns those after them. *)
-  let rec build parent pos stop = function
-    | (part, (a, b)) :: rest when pos <= a && b <= stop ->
-      add parent pos a;
-      let span = Dom_html.createSpan doc in
-      span##.className := Js.string "part";
-      each part span;
-      let rest =
-        match List.assoc_opt part s.docs, List.assoc_opt part s.fns with
-        | Some blocks, _ ->
-          Dom.appendChild span (draw_document blocks);
-          List.filter (fun (_, (c, d)) -> not (a <= c && d <= b)) rest
-        (* An input at each of its marks, and then what it returns *)
-        | None, Some fn ->
-          Hashtbl.replace argument_paths fn.key fn.site;
-          let params = Array.of_list (fst (signature ~n:fn.arity fn.ty)) in
-          let r = match List.assoc_opt (part @ [0]) s.parts with Some (r, _) -> r | None -> b in
-          List.iteri (fun i piece ->
-              if i > 0 then Dom.appendChild span (argument_input st fn.key (i - 1) params.(i - 1));
-              if piece <> "" then Dom.appendChild span (code piece))
-            (String.split_on_char input_mark.[0] (String.sub s.text a (r - a)));
-          let returned = Dom_html.createSpan doc in
-          returned##.className := Js.string (match fn.returned with
-              | `Pending -> "returned pending" | `Wrong -> "returned wrong"
-              | `Not_called -> "returned type" | `Returned -> "returned");
-          Dom.appendChild span returned;
-          build returned r b rest
-        | None, None -> build span a b rest
-      in
-      Dom.appendChild parent span;
-      build parent b stop rest
-    | parts -> add parent pos stop; parts
-  in
-  let parts =
-    List.filter (fun (part, (a, b)) ->
-        (part <> [] || List.mem_assoc part s.docs || List.mem_assoc part s.fns)
-        && (a < b || List.mem_assoc part s.fns))
-      s.parts
-    |> List.sort (fun (_, (a, b)) (_, (c, d)) -> compare (a, -b) (c, -d))
-  in
-  ignore (build el 0 (String.length s.text) parts);
-  parts
+(* What's shown, as a tree to draw: its text, and its parts, each by its
+   path, which can be picked, and of a kind: a document, a function with
+   inputs for its arguments, then what it returns, or a group, whose items
+   are a line to each if it's a block *)
+type display = Shown_text of string | Piece of piece
 
-(* Draws [s] in [el], the slot at [path], each part of which is selected if
-   it's picked, and picks it when it's clicked *)
+and piece = {part : int list; form : piece_form; contents : display list}
+
+and piece_form =
+  | Plain
+  | Document of Doc.block list
+  (* The text before what it returns, between its inputs, and the types
+     its parameters have, for the inputs *)
+  | Inputs of {key : string list; texts : string list; params : string list;
+               returned : [`Not_called | `Pending | `Returned | `Wrong]}
+  | Group of {block : bool; opening : string; items : display list list; closing : string}
+
+(* A part, by its path and span, with those within it, in order *)
+type nested = Nested of int list * (int * int) * nested list ref
+
+(* [s] as a tree, and whether it has a block in it. A group's a block if it
+   has more than a few items, or a block within it, or it's a record with
+   a function in it. *)
+let display_of s =
+  let table entries = let t = Paths.create 16 in List.iter (fun (k, v) -> Paths.replace t k v) entries; t in
+  let docs = table s.docs and fns = table s.fns and groups = table (List.map (fun g -> g, ()) s.groups) in
+  let spans = table (List.rev s.parts) in
+  let drawn =
+    List.filter (fun (part, (a, b)) ->
+        (part <> [] || Paths.mem docs part || Paths.mem fns part || Paths.mem groups part)
+        && (a < b || Paths.mem fns part))
+      s.parts
+    |> List.sort (fun (p, (a, b)) (q, (c, d)) -> compare (a, -b, List.length p) (c, -d, List.length q))
+  in
+  (* The parts nested, each with those within it, in order *)
+  let top = ref [] and open_ = ref [] in
+  List.iter (fun (part, (a, b)) ->
+      let rec close () =
+        match !open_ with
+        | Nested (_, (c, d), _) :: rest when not (c <= a && b <= d) -> open_ := rest; close ()
+        | _ -> ()
+      in
+      close ();
+      let node = Nested (part, (a, b), ref []) in
+      (match !open_ with Nested (_, _, kids) :: _ -> kids := node :: !kids | [] -> top := node :: !top);
+      open_ := node :: !open_)
+    drawn;
+  let sub a b = String.sub s.text a (b - a) in
+  let arrow a b = let rec go i = i + 1 < b && (s.text.[i] = '-' && s.text.[i + 1] = '>' || go (i + 1)) in go a in
+  (* The text from [a] to [b], with [kids] in it, and whether it has a block
+     or a function in it *)
+  let rec span a b kids =
+    let items, pos, block, fn =
+      List.fold_left (fun (items, pos, block, fn) (Nested (_, (c, d), _) as kid) ->
+          let p, kid_block, kid_fn = piece kid in
+          let items = if pos < c then Shown_text (sub pos c) :: items else items in
+          Piece p :: items, d, block || kid_block, fn || kid_fn || arrow pos c)
+        ([], a, false, false) kids
+    in
+    let items = if pos < b then Shown_text (sub pos b) :: items else items in
+    List.rev items, block, fn || arrow pos b
+  and piece (Nested (part, (a, b), kids)) =
+    let kids = List.rev !kids in
+    match Paths.find_opt docs part, Paths.find_opt fns part with
+    | Some blocks, _ -> {part; form = Document blocks; contents = []}, false, false
+    | None, Some fn ->
+      Hashtbl.replace argument_paths fn.key fn.site;
+      let r = match Paths.find_opt spans (part @ [0]) with Some (r, _) -> r | None -> b in
+      let contents, block, _ = span r b (List.filter (fun (Nested (_, (c, _), _)) -> c >= r) kids) in
+      {part; contents;
+       form = Inputs {key = fn.key; texts = String.split_on_char input_mark.[0] (sub a r);
+                      params = fst (signature ~n:fn.arity fn.ty); returned = fn.returned}},
+      block, true
+    | None, None when Paths.mem groups part && b - a >= 2 ->
+      (* Its items are between its brackets, and the commas that aren't
+         within its parts *)
+      let rec cut start i kids acc =
+        match kids with
+        | (Nested (_, (c, d), _) as kid) :: rest when c <= i -> cut start d rest (kid :: acc)
+        | _ when i + 1 >= b - 1 -> [(start, b - 1, List.rev acc)]
+        | _ when s.text.[i] = ',' && s.text.[i + 1] = ' ' -> (start, i, List.rev acc) :: cut (i + 2) (i + 2) kids []
+        | _ -> cut start (i + 1) kids acc
+      in
+      let items = List.map (fun (c, d, kids) -> span c d kids) (cut (a + 1) (a + 1) kids []) in
+      let inner = List.exists (fun (_, block, _) -> block) items in
+      let fn = List.exists (fun (_, _, fn) -> fn) items in
+      let block = List.length items > 4 || inner || s.text.[a] = '{' && fn in
+      {part; contents = [];
+       form = Group {block; opening = sub a (a + 1); items = List.map (fun (d, _, _) -> d) items; closing = sub (b - 1) b}},
+      block, fn
+    | None, None ->
+      let contents, block, fn = span a b kids in
+      {part; form = Plain; contents}, block, fn
+  in
+  let contents, block, _ = span 0 (String.length s.text) (List.rev !top) in
+  contents, block
+
+(* The pieces of [d], each with those within it, in order *)
+let rec pieces d =
+  List.concat_map (function
+      | Shown_text _ -> []
+      | Piece p ->
+        let within = match p.form with Group g -> List.concat g.items | _ -> p.contents in
+        p :: pieces within)
+    d
+
+(* Draws [d] in [el], each piece a span, with [each] given its part and
+   span. A piece drawn before, in [before], the same as it is now, is drawn
+   with the span it was, rather than a new one. Gives what's drawn, by
+   part, for next time. *)
+let draw_display ?(each = fun _ _ -> ()) ?(before = []) st (el : Dom_html.element Js.t) d =
+  el##.innerHTML := Js.string "";
+  let drawn = ref [] in
+  let rec draw_in (parent : Dom_html.element Js.t) d =
+    List.iter (function
+        | Shown_text t -> Dom.appendChild parent (text (arrows t))
+        | Piece p ->
+          match List.assoc_opt p.part before with
+          | Some (old, span) when old = p ->
+            (* What's within it is as it was, too *)
+            drawn := List.filter (fun (part, _) -> is_prefix p.part part) before @ !drawn;
+            Dom.appendChild parent span
+          | _ -> Dom.appendChild parent (piece p))
+      d
+  and piece p =
+    let span = Dom_html.createSpan doc in
+    span##.className := Js.string "part";
+    each p.part span;
+    drawn := (p.part, (p, span)) :: !drawn;
+    begin match p.form with
+      | Plain -> draw_in span p.contents
+      | Document blocks -> Dom.appendChild span (draw_document blocks)
+      (* An input at each of its marks, and then what it returns *)
+      | Inputs {key; texts; params; returned} ->
+        let params = Array.of_list params in
+        List.iteri (fun i piece ->
+            if i > 0 then Dom.appendChild span (argument_input st key (i - 1) params.(i - 1));
+            if piece <> "" then Dom.appendChild span (code piece))
+          texts;
+        let r = Dom_html.createSpan doc in
+        r##.className := Js.string (match returned with
+            | `Pending -> "returned pending" | `Wrong -> "returned wrong"
+            | `Not_called -> "returned type" | `Returned -> "returned");
+        draw_in r p.contents;
+        Dom.appendChild span r
+      (* Its items, each on a line of its own, after its comma, if it's a
+         block, and its closing bracket too *)
+      | Group {block; opening; items; closing} ->
+        span##.className := Js.string (if block then "part group block" else "part group");
+        Dom.appendChild span (text (if block then opening ^ " " else opening));
+        List.iteri (fun i item ->
+            let el = Dom_html.createSpan doc in
+            el##.className := Js.string "item";
+            if i > 0 then Dom.appendChild el (text ", ");
+            draw_in el item;
+            Dom.appendChild span el)
+          items;
+        let close = Dom_html.createSpan doc in
+        if block then close##.className := Js.string "close";
+        Dom.appendChild close (text closing);
+        Dom.appendChild span close
+    end;
+    span
+  in
+  draw_in el d;
+  !drawn
+
+(* Draws [s] in [el], anew, and gives the parts drawn *)
+let draw_parts ?each st el s = List.map fst (draw_display ?each st el (fst (display_of s)))
+
+(* Draws [s], what the slot at [path] shows, in [el], each part of which is
+   selected if it's picked, and picks it when it's clicked *)
 let draw_shown st path (el : Dom_html.element Js.t) s =
   let pick part (el : Dom_html.element Js.t) =
     if st.picked = Some (path, part) then el##.classList##add (Js.string "selected");
@@ -3575,13 +3516,23 @@ let draw_shown st path (el : Dom_html.element Js.t) s =
         !redraw ();
         Js._false)
   in
-  let parts = draw_parts ~each:pick st el s in
+  (* What it showed before is drawn again only where it's changed, unless
+     what's picked is in it, now or before *)
+  let whole = match st.picked with Some (p, _) -> p = path | None -> false in
+  let before : (path * (display list * (int list * (piece * Dom_html.element Js.t)) list)) Js.Optdef.t =
+    Js.Unsafe.get el "muShown"
+  in
+  let drawn =
+    match Js.Optdef.to_option before with
+    | Some (p, (shown, drawn)) when p = path && not whole && shown = s -> drawn
+    | Some (p, (_, drawn)) when p = path && not whole -> draw_display ~each:pick ~before:drawn st el s
+    | _ -> draw_display ~each:pick st el s
+  in
+  Js.Unsafe.set el "muShown" (if whole then Js.Unsafe.inject Js.undefined else Js.Unsafe.inject (path, (s, drawn)));
   el##.classList##add (Js.string "part");
   pick [] el;
-  Paths.replace slot_parts path ([] :: List.map fst parts)
+  Paths.replace slot_parts path ([] :: List.map fst drawn)
 
-(* The columns a slot has, by its path and depth, as last drawn *)
-let slot_width = ref (fun _ _ -> max_int)
 
 let fill_slot st ev path ((outer, el) : Dom_html.element Js.t * Dom_html.element Js.t) =
   let pending = ev.rest <> None in
@@ -3629,30 +3580,12 @@ let fill_slot st ev path ((outer, el) : Dom_html.element Js.t * Dom_html.element
         (if shown.text = "" then shown else concat [`Shown shown; `Text " = "]), "evaluating", "value pending"
       | None, _ -> combined types [], "", "value"
   in
-  let depth = Option.fold ~none:0 ~some:snd (assoc slots_index path ev.slots) in
-  let width = !slot_width path depth in
-  let shown = lay_out width shown in
+  let display, _ = display_of shown in
   el##.className := Js.string name;
   el##.title := Js.string (arrows tooltip);
   Paths.replace slot_shown path shown;
-  (* It's drawn again only if it's changed: what it shows, where it is, or
-     whether what's picked is in it *)
+  draw_shown st path el display;
   let whole = match st.picked with Some (p, _) -> p = path | None -> false in
-  let summary =
-    path, shown.text, shown.parts, shown.groups, shown.docs,
-    List.map (fun (part, fn) -> part, fn.key, fn.arity, fn.returned) shown.fns
-  in
-  let before : (_ * int list list) Js.Optdef.t = Js.Unsafe.get el "muShown" in
-  begin match Js.Optdef.to_option before with
-    | Some (drawn, parts) when not whole && drawn = summary ->
-      List.iter (fun (_, fn) -> Hashtbl.replace argument_paths fn.key fn.site) shown.fns;
-      Paths.replace slot_parts path parts
-    | _ ->
-      draw_shown st path el shown;
-      Js.Unsafe.set el "muShown"
-        (if whole then Js.Unsafe.inject Js.undefined
-         else Js.Unsafe.inject (summary, Option.value (Paths.find_opt slot_parts path) ~default:[]))
-  end;
   (* What's selected is shown whole, rather than cut off *)
   if whole then outer##.classList##add (Js.string "picked") else outer##.classList##remove (Js.string "picked")
 
@@ -3672,10 +3605,9 @@ let refocus =
       input##.selectionStart := start;
       input##.selectionEnd := stop)
 
-(* Each value is shown in the gutter, level with the line its node starts,
-   and those within calls a little further in, or if it's too wide for
-   that, under the line, in the block returned with it. A call's
-   slot has an input for its arguments. *)
+(* Each value is shown with the line its node starts on, and those within
+   calls a little further in. A call's slot has an input for its
+   arguments. *)
 let slot st ev path =
   let el = Dom_html.createSpan doc in
   let depth d = ignore (el##.style##setProperty (Js.string "--depth") (Js.string (string_of_int d)) Js.undefined) in
@@ -3694,12 +3626,9 @@ let slot st ev path =
       el
     | None -> el
   in
-  fill_slot st ev path (el, shown);
+  (* It's filled once the program's drawn, and its types are known *)
   slot_elements := (path, (el, shown)) :: !slot_elements;
-  let under = Dom_html.createDiv doc in
-  under##.className := Js.string "under";
-  slot_unders := (path, under) :: !slot_unders;
-  el, shown, under
+  el, shown
 
 (* A problem's message, and whether it's only a warning *)
 type notice = {message : string; warning : bool}
@@ -3730,9 +3659,8 @@ type context = {
      of a chain, which nothing goes after *)
   mutable rows : (path * (Dom_html.element Js.t * [`Down | `Across | `Last])) list;
   mutable line_comments : (path * Dom_html.element Js.t) list; (* on chains' rows, by the row's path *)
-  (* Where the values on the line being drawn go if they're too wide to be
-     beside it, which go under it, wherever it ends *)
-  mutable unders : Dom_html.element Js.t list;
+  (* Where the values of the line being drawn go *)
+  mutable values : Dom.node Js.t;
 }
 
 (* Draws a node, giving [report] its errors and those of the inline nodes
@@ -3819,6 +3747,19 @@ let parenthesized st path drawn =
 (* Each node's element, by path, as last drawn *)
 let node_elements : Dom_html.element Js.t Paths.t = Paths.create 256
 
+(* A line: its code, and the values beside it, which CSS puts beside it if
+   there's room, and under it if not *)
+let make_line indent =
+  let div = Dom_html.createDiv doc and code = Dom_html.createSpan doc and values = Dom_html.createSpan doc in
+  div##.className := Js.string (if indent then "line indent" else "line");
+  code##.className := Js.string "code";
+  values##.className := Js.string "values";
+  (* The values first, so they're level with its first line *)
+  Dom.appendChild div values;
+  Dom.appendChild div code;
+  div, code, values
+
+
 (* Each node a node's drawn with, as it's drawn: the node, with its slot,
    if it has one, beside it, kept so that if it's drawn again from the same
    node, with the same problems and slots within it, its elements can be
@@ -3833,14 +3774,14 @@ type drawn_node = {
   flags : flags;
   within : (path * item) list; (* the problems, warnings, and slots within it, by relative path *)
   dom : Dom.node Js.t;
-  slot_of : (Dom_html.element Js.t * Dom_html.element Js.t * Dom_html.element Js.t) option; (* outer, shown, under *)
+  slot_of : (Dom_html.element Js.t * Dom_html.element Js.t) option; (* outer, shown *)
+  mutable values_at : Dom.node Js.t; (* where its slot goes, beside the line it starts on, as last drawn *)
   rows_of : (path * (Dom_html.element Js.t * [`Down | `Across | `Last])) list;
   comments_of : (path * Dom_html.element Js.t) list;
   element : Dom_html.element Js.t option;
   reported : notice list; (* problems told to what's around it, oldest first *)
-  pending : Dom_html.element Js.t list; (* places for values under its lines, for what's around it *)
   parts_of : (int * drawn_node) list;
-  reusable : bool; (* drawn with nothing being typed in it, nor a decorated cursor, nor values from around it *)
+  reusable : bool; (* drawn with nothing being typed in it, nor a decorated cursor *)
 }
 
 (* What's noted as a node's drawn *)
@@ -3981,11 +3922,6 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
     let line = ref (el :> Dom.node Js.t) and indented = ref false in
     let pending = ref [] in
     let flush () =
-      List.iter (fun (under : Dom_html.element Js.t) ->
-          if !indented then under##.classList##add (Js.string "indent");
-          Dom.appendChild el under)
-        (List.rev ctx.unders);
-      ctx.unders <- [];
       List.iter (fun notice -> Dom.appendChild el (problem_block !indented notice)) (List.rev !pending);
       pending := []
     in
@@ -4004,10 +3940,10 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
           if indent then lead##.classList##add (Js.string "indent");
           Dom.appendChild el lead)
         lead;
-      let div = Dom_html.createDiv doc in
-      div##.className := Js.string (if indent then "line indent" else "line");
+      let div, code, values = make_line indent in
       Dom.appendChild el div;
-      line := (div :> Dom.node Js.t)
+      line := (code :> Dom.node Js.t);
+      ctx.values <- (values :> Dom.node Js.t)
     in
     (* What's after a block starts a line, as the block's lines do, where
        it would be drawn anyway, with this one's indent if it's on a line of
@@ -4083,9 +4019,7 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
             | _ -> false
           in
           let flags = Some (shows_sugar typed node i), keywords, continues, down, last, item, comment_drawn in
-          let beside, dom = draw_part st ctx ~report flags i p child unchecked_parts.(i) in
-          Option.iter (Dom.appendChild !line) beside;
-          Dom.appendChild !line dom;
+          Dom.appendChild !line (draw_part st ctx ~report flags i p child unchecked_parts.(i));
           (* What's being typed after what it ends *)
           if typed_after st p then begin
             ctx.placed <- true;
@@ -4112,16 +4046,15 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
 
 (* A node's part, at [p], with its slot, if it has one: drawn again from
    what was drawn of the same part before, if it can be, or else anew. What
-   was drawn where text is being typed, or the cursor's decorated, or of
-   values under lines from around it, can't be used again. *)
+   was drawn where text is being typed, or the cursor's decorated, can't be
+   used again. *)
 and draw_part st ctx ~report flags i p child unchecked =
   let within = items_within p in
   let settled = not (List.exists (fun u -> is_prefix p u) !unsettled) in
-  let clean = ctx.unders = [] in
   let key = identity unchecked in
   let usable (d : drawn_node) = d.reusable && same_fragment d.fragment unchecked && d.flags = flags && d.within = within in
   let found =
-    if not (settled && clean) then None
+    if not settled then None
     else Option.bind key (fun key -> List.find_opt usable (candidates !drawn_before key))
   in
   let d =
@@ -4132,18 +4065,19 @@ and draw_part st ctx ~report flags i p child unchecked =
           ignore (Js.Unsafe.meth_call !drawn_before "set"
                     [|key; Js.Unsafe.inject (List.filter (fun c -> c != d) (candidates !drawn_before key))|]))
         key;
-      replay ctx p d;
+      replay ctx ~values:ctx.values p d;
       List.iter report d.reported;
-      ctx.unders <- d.pending;
       d
     | None ->
       let frame = {at = p; rows_in = []; comments_in = []; element_in = None; parts_in = []} in
       frames := frame :: !frames;
+      let values_at = ctx.values in
       let slot_of =
         if mem_assoc slots_index p ctx.evaluation.slots then begin
-          let outer, shown, under = slot st ctx.evaluation p in
-          ctx.unders <- under :: ctx.unders;
-          Some (outer, shown, under)
+          Paths.replace slot_lines p values_at;
+          let outer, shown = slot st ctx.evaluation p in
+          Dom.appendChild values_at outer;
+          Some (outer, shown)
         end
         else None
       in
@@ -4154,26 +4088,30 @@ and draw_part st ctx ~report flags i p child unchecked =
           ~comment_drawn p child unchecked
       in
       frames := List.tl !frames;
-      {fragment = unchecked; flags; within; dom; slot_of; rows_of = frame.rows_in; comments_of = frame.comments_in;
-       element = frame.element_in; reported = List.rev !told; pending = (if clean then ctx.unders else []);
-       parts_of = List.rev frame.parts_in; reusable = settled && clean}
+      {fragment = unchecked; flags; within; dom; slot_of; values_at; rows_of = frame.rows_in; comments_of = frame.comments_in;
+       element = frame.element_in; reported = List.rev !told;
+       parts_of = List.rev frame.parts_in; reusable = settled}
   in
   (match !frames with f :: _ -> f.parts_in <- (i, d) :: f.parts_in | [] -> ());
-  Option.map (fun (outer, _, _) -> (outer :> Dom.node Js.t)) d.slot_of, d.dom
+  d.dom
 
-(* Notes again what drawing a node noted, at its path now, and puts its
-   slot back beside its line, wherever values were moved to *)
-and replay ctx p (d : drawn_node) =
-  Option.iter (fun ((outer : Dom_html.element Js.t), shown, under) ->
+(* Notes again what drawing a node noted, at its path now, with its slot
+   in [values], beside the line it starts on, as are the slots within it
+   that were on the line it started on before *)
+and replay ctx ~values p (d : drawn_node) =
+  let before = d.values_at in
+  d.values_at <- values;
+  Option.iter (fun ((outer : Dom_html.element Js.t), shown) ->
       slot_elements := (p, (outer, shown)) :: !slot_elements;
-      slot_unders := (p, under) :: !slot_unders;
-      outer##.classList##remove (Js.string "covered");
-      Js.Opt.iter d.dom##.parentNode (fun line -> Dom.insertBefore line outer (Js.some d.dom)))
+      Paths.replace slot_lines p values;
+      Dom.appendChild values outer)
     d.slot_of;
   List.iter (fun (rel, row) -> ctx.rows <- (p @ rel, row) :: ctx.rows) d.rows_of;
   List.iter (fun (rel, el) -> ctx.line_comments <- (p @ rel, el) :: ctx.line_comments) d.comments_of;
   Option.iter (fun el -> Paths.replace node_elements p el; set_path el p) d.element;
-  List.iter (fun (i, part) -> replay ctx (p @ [i]) part) d.parts_of
+  List.iter (fun (i, (part : drawn_node)) ->
+      replay ctx ~values:(if part.values_at == before then values else part.values_at) (p @ [i]) part)
+    d.parts_of
 
 (* The text typed in place of the node being replaced, and its selection,
    as the browser has them *)
@@ -4257,15 +4195,6 @@ let draw_result st (a : analysis) =
     el
   in
   let note s = Dom.appendChild (add "note") (text s) in
-  (* How many characters wide [el] is *)
-  let width el =
-    let probe = Dom_html.createSpan doc in
-    Dom.appendChild probe (text "0000000000");
-    Dom.appendChild el probe;
-    let ch = Js.to_float (probe##getBoundingClientRect)##.width /. 10. in
-    Dom.removeChild el probe;
-    if ch > 0. then int_of_float (float el##.clientWidth /. ch) else max_int
-  in
   match !tab with
   | Source_tab -> ()
   | Value_tab ->
@@ -4274,14 +4203,12 @@ let draw_result st (a : analysis) =
     let typed () =
       if Type.is_error (Type.prune a.program.ty) then note "The program's type isn't known."
       else begin
-        (* After the `: ` *)
-        let el = add "type" in
-        let shown, _ = List.hd (Type.show_all_spans ~measure:columns ~widths:[width el - 2] [a.program.ty]) in
-        Dom.appendChild el (text (arrows (": " ^ String.concat "\n  " (String.split_on_char '\n' shown))))
+        let text, parts, groups = List.hd (Type.show_all_parts [a.program.ty]) in
+        ignore (draw_parts st (add "type") (after_text ": " {(plain text) with parts; groups}))
       end
     in
     begin match ev.outside with
-      | Some shown -> let el = add "shown" in ignore (draw_parts st el (lay_out (width el) (called ev shown)))
+      | Some shown -> let el = add "shown" in ignore (draw_parts st el (called ev shown))
       | None when ev.rest <> None -> typed (); Dom.appendChild (add "note pending") (text "Evaluating")
       | None -> typed (); note "The program has no value."
     end;
@@ -4322,7 +4249,6 @@ let rec continue_later st ev =
             st.drawing <- true;
             Fun.protect ~finally:(fun () -> st.drawing <- false) (fun () ->
                 List.iter (fun (path, el) -> fill_slot st ev path el) slots;
-                ignore (place_values ());
                 if !tab = Value_tab then draw_result st a;
                 refocus focused)
           end
@@ -4609,7 +4535,6 @@ and draw_whole st = timed "draw" @@ fun () ->
   editor##.innerHTML := Js.string "";
   (Dom_html.getElementById "result-menu")##.innerHTML := Js.string "";
   slot_elements := [];
-  slot_unders := [];
   Paths.reset slot_shown;
   (* The rest of a chain can't be selected, so its first line is *)
   if continues_chain (E st.doc) st.cursor then begin
@@ -4617,18 +4542,20 @@ and draw_whole st = timed "draw" @@ fun () ->
     st.anchor <- None
   end;
   let selected = if shows_cursor st then selection st else [] in
-  let ctx = {evaluation; problems = problems @ values.problems; warnings; selected; placed = false; rows = []; line_comments = []; unders = []} in
+  let ctx = {evaluation; problems = problems @ values.problems; warnings; selected; placed = false; rows = []; line_comments = [];
+             values = (Dom_html.createSpan doc :> Dom.node Js.t)} in
   let comment = comment_part st ctx [] root in
   note_line_comment ctx [] root comment;
   Option.iter (Dom.appendChild editor) comment;
   (* The program's first line, which its other lines are within *)
-  let first = Dom_html.createDiv doc in
-  first##.className := Js.string "line";
-  Dom.appendChild editor first;
+  let div, first, first_values = make_line false in
+  Dom.appendChild editor div;
+  ctx.values <- (first_values :> Dom.node Js.t);
+  Paths.reset slot_lines;
   if mem_assoc slots_index [] evaluation.slots then begin
-    let beside, _, under = slot st evaluation [] in
-    Dom.appendChild first beside;
-    ctx.unders <- [under]
+    Paths.replace slot_lines [] ctx.values;
+    let beside, _ = slot st evaluation [] in
+    Dom.appendChild first_values beside
   end;
   let pending = ref [] in
   let around c = if grouped st [] > 0 then Dom.appendChild first (code (String.make (grouped st []) c)) in
@@ -4663,18 +4590,14 @@ and draw_whole st = timed "draw" @@ fun () ->
     Dom.appendChild first st.area
   end;
   if st.replacing <> None && not ctx.placed then Dom.appendChild first st.area;
-  List.iter (Dom.appendChild editor) (List.rev ctx.unders);
   List.iter (fun notice -> Dom.appendChild editor (problem_block false notice)) (List.rev !pending);
   (* What a call returns is shown in its slot if its body's last expression
      is on the same line *)
-  let top path = Option.map (fun (el, _) -> (el##getBoundingClientRect)##.top) (assoc elements_index path !slot_elements) in
+  let line_of path = Paths.find_opt slot_lines path in
+  let same_line p q = match line_of p, line_of q with Some a, Some b -> a == b | _ -> false in
   merged := List.filter_map (fun (path, (slot, _)) ->
       match slot with
-      | Call {returns = Some r; _} ->
-        begin match top path, top r with
-          | Some a, Some b when Float.abs (Js.to_float a -. Js.to_float b) < 1. -> Some r
-          | _ -> None
-        end
+      | Call {returns = Some r; _} when same_line path r -> Some r
       | _ -> None)
       evaluation.slots;
   List.iter (fun r ->
@@ -4690,39 +4613,23 @@ and draw_whole st = timed "draw" @@ fun () ->
           call
       | _ -> ())
     !merged;
-  (* The type of a function's body not called, on the line its type is on,
-     is the output of that type, so it isn't shown again over it *)
-  let covered = ref [] in
-  (* Where they all are is found first, and then those covered are hidden,
-     so the page isn't laid out again after each *)
-  let tops = List.map (fun (path, ((el : Dom_html.element Js.t), _)) ->
-      path, el, Js.to_float (el##getBoundingClientRect)##.top)
-      (List.rev !slot_elements)
-  in
-  ignore (List.fold_left (fun shown (path, (el : Dom_html.element Js.t), top) ->
-      if is_static evaluation path && List.exists (fun t -> Float.abs (t -. top) < 1.) shown then begin
+  (* The type of a function's body not called, on a line where something's
+     shown already, is the output of that one's type, so it isn't shown
+     again *)
+  let covered = ref [] and shown_on = ref [] in
+  List.iter (fun (path, ((el : Dom_html.element Js.t), _)) ->
+      el##.classList##remove (Js.string "covered");
+      match line_of path with
+      | Some line when is_static evaluation path && List.exists (fun l -> l == line) !shown_on ->
         el##.classList##add (Js.string "covered");
-        covered := path :: !covered;
-        shown
-      end
-      else top :: shown)
-      [] tops);
-  (* The types are named by those shown, and laid out in the room beside
-     the program, or under it, for those that go there *)
-  let beside, under = slot_widths () in
-  let types moved =
-    slot_width := (fun path depth -> if List.mem path moved then under else beside depth);
-    evaluation.types <-
-      List.map (fun (path, (_, items)) -> path, items)
-        (type_items ~hidden:(!covered @ !merged) program ~width:!slot_width)
-  in
-  types [];
+        covered := path :: !covered
+      | Some line -> shown_on := line :: !shown_on
+      | None -> ())
+    (List.rev !slot_elements);
+  (* The types are named by those shown *)
+  evaluation.types <-
+    List.map (fun (path, (_, items)) -> path, items) (type_items ~hidden:(!covered @ !merged) program);
   List.iter (fun (path, els) -> fill_slot st evaluation path els) !slot_elements;
-  let moved = place_values () in
-  if moved <> [] then begin
-    types moved;
-    List.iter (fun path -> Option.iter (fill_slot st evaluation path) (assoc elements_index path !slot_elements)) moved
-  end;
   (* The document picked beside the program, or that the part picked is in
      or has in it, drawn whole under the program, since beside it there's
      only a line *)

@@ -71,40 +71,43 @@
        nothing wider than it */
     #program { overflow-x: auto; padding: 12px 16px; border: 1px solid var(--border);
                border-radius: 8px; container-type: inline-size; }
-    /* Leaving room for the values, a line too long wraps, between tokens,
-       and what's wrapped is further in than a line within it would be. A
-       line within another is drawn from where that one starts, rather than
-       where its text wraps to. With too little room for both, the program
-       has it all, and the values go under its lines. */
-    #editor { display: inline-block; position: relative; vertical-align: top;
-              max-width: calc(100% - 44ch); white-space: pre-wrap; overflow-wrap: anywhere;
-              min-width: 1ch; min-height: 1.6em; }
-    @container (width < 84ch) { #editor { max-width: 100%; } .cell { max-width: 100cqw; } }
-    @property --wrap { syntax: "<length>"; inherits: true; initial-value: 0px; }
-    /* The room right of the program, for what's beside it, as last drawn */
+    /* The program, and right of it, the room for its values. A line too
+       long wraps, between tokens, and what's wrapped is further in than a
+       line within it would be. A line within another is drawn from where
+       that one starts, rather than where its text wraps to. */
     @property --room { syntax: "<length>"; inherits: true; initial-value: 0px; }
+    @property --wrap { syntax: "<length>"; inherits: true; initial-value: 0px; }
     @property --indent { syntax: "<length>"; inherits: true; initial-value: 0px; }
+    #editor { position: relative; margin-right: var(--room); white-space: pre-wrap; overflow-wrap: anywhere;
+              min-width: 1ch; min-height: 1.6em; }
     /* In the program's characters, even in smaller text, like a problem's */
-    #editor { --wrap: 4ch; --indent: 2ch; }
+    #editor { --room: 44ch; --wrap: 4ch; --indent: 2ch; }
     #editor .line { padding-left: var(--wrap); text-indent: calc(-1 * var(--wrap)); }
     #editor .line.indent { padding-left: calc(var(--wrap) + var(--indent)); }
-    #editor .line :is(.line, .comment, .problem, .under) { margin-left: calc(-1 * var(--wrap)); }
-    #editor .line :is(.problem, .under).indent { margin-left: calc(var(--indent) - var(--wrap)); }
-    #editor :is(.comment, .problem, .under, .value, .cell, .arguments, .menu) { text-indent: 0; }
-    /* Level with the line their node starts on, and those within calls a
-       little further in */
-    .value { position: absolute; left: 100%; margin-left: calc(4ch + 2ch * var(--depth, 0)); white-space: pre;
-             color: var(--dim); }
-    /* Or if a value's too wide for that, under the line, in the room the
-       program and what's beside it have, without widening the program. Only
-       its first lines are shown, unless it's picked. */
-    .under { margin: 0 calc(-1 * var(--room)) 2px 0; padding-left: 1ch; border-left: 2px solid var(--border);
-             contain: inline-size; }
-    .under:empty { display: none; }
-    .under.indent { padding-left: 1ch; }
-    .under > .value { position: static; margin-left: 0; white-space: pre-wrap;
-                      overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
-    .under > .value.picked { display: block; }
+    #editor .line :is(.line, .comment, .problem) { margin-left: calc(-1 * var(--wrap)); }
+    #editor .line .problem.indent { margin-left: calc(var(--indent) - var(--wrap)); }
+    #editor :is(.comment, .problem, .values, .cell, .arguments, .menu) { text-indent: 0; }
+    /* A line's code, and beside it, in the room, its values, level with
+       it, and those within calls a little further in. A value too long
+       for the room wraps, and what's after it, even within its line,
+       starts below it. Only a value's first lines are shown, unless it's
+       picked. */
+    #editor .line > .code { display: block; }
+    #editor .line > .values { float: right; width: var(--room); margin-right: calc(-1 * var(--room)); color: var(--dim); }
+    #editor .line > .values:empty { display: none; }
+    #editor :is(.line, .comment, .problem) { clear: right; }
+    .values > .value { display: block; margin-left: calc(4ch + 2ch * var(--depth, 0)); white-space: pre-wrap;
+                       overflow: hidden; max-height: 4.8em; }
+    .values > .value.picked { max-height: none; }
+    .value { color: var(--dim); }
+    /* With too little room, the program has it all, and the values go
+       above their lines */
+    @container (width < 84ch) {
+      #editor { --room: 0px; }
+      #editor .line > .values { display: block; float: none; width: auto; margin: 0 0 2px calc(-1 * var(--wrap));
+                                padding-left: 1ch; border-left: 2px solid var(--border); }
+      .values > .value { margin-left: calc(2ch * var(--depth, 0)); }
+    }
     /* A function's arguments, typed in to call it */
     .arguments { max-width: 100%; font: inherit; color: var(--fg); background: transparent; padding: 0;
                  border: none; border-bottom: 1px solid var(--dim); outline: none; }
@@ -115,16 +118,20 @@
     /* A value or type beside the program, or a part of one, picked to look at */
     .part { cursor: default; }
     .part.selected { background: var(--select); color: var(--fg); border-radius: 3px; }
-    .value.picked { z-index: 1; }
     /* A type that another on its line already shows */
     .value.covered { display: none; }
+    /* A group that's a block has its items a line to each, after their
+       commas, lined up under its opening bracket, and its closing bracket
+       on a line of its own */
+    .group.block { display: inline-block; vertical-align: top; }
+    .group.block > :is(.item + .item, .close) { display: block; }
     /* A value still being found: dots, from one to three and round again */
     .pending::after { content: "..."; display: inline-block; vertical-align: bottom;
                       overflow: hidden; width: 3ch; animation: dots 1.2s steps(3, end) infinite; }
     @keyframes dots { from { width: 1ch; } to { width: 4ch; } }
     @media (prefers-reduced-motion: reduce) { .pending::after { animation: none; } }
     /* A function returned, called right after the call that returned it */
-    .value .value { position: static; margin-left: 0; }
+    .value .value { margin-left: 0; }
     /* A document: beside the program, on its line, with its blocks run
        together, and when it's picked, laid out whole under the program */
     .doc { font-family: system-ui, sans-serif; color: var(--fg); }
@@ -165,10 +172,10 @@
     /* What clicking selects: the innermost node under the pointer, with its
        lines, or a row and the comment on its line, where either is under it */
     :where(.node:hover:not(:has(.node:hover)), .node.hover),
-    :where(.node:hover:not(:has(.node:hover)), .node.hover) :is(.line, .comment) { background: var(--hover); }
-    .node.selected, .node.selected :is(.line, .comment) { background: var(--select); }
+    :where(.node:hover:not(:has(.node:hover)), .node.hover) :is(.line > .code, .comment) { background: var(--hover); }
+    .node.selected, .node.selected :is(.line > .code, .comment) { background: var(--select); }
     /* Selected rows other than the cursor's, which the selection moves from */
-    .node.selected.with-cursor, .node.selected.with-cursor :is(.line, .comment) { background: var(--select-also); }
+    .node.selected.with-cursor, .node.selected.with-cursor :is(.line > .code, .comment) { background: var(--select-also); }
     /* Where rows are inserted, before and after the selected one */
     .row-mark { position: absolute; background: var(--mark); border-radius: 1px; pointer-events: none; }
     /* A comment, on a line before what it's on */
@@ -191,7 +198,7 @@
        wide as its text, rather than its line's box, which is narrower than
        its first line by the indent of what wraps, up to the room the
        program has. */
-    .cell { display: inline-block; width: max-content; max-width: calc(100cqw - 44ch);
+    .cell { display: inline-block; width: max-content; max-width: calc(100cqw - var(--room));
             min-width: 1ch; vertical-align: top; white-space: pre-wrap;
             outline: none; border-radius: 3px; background: var(--hover);
             box-shadow: inset 0 -1px var(--dim); }
