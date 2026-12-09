@@ -406,7 +406,7 @@ module Type = struct
   and notes = notes_cell ref
 
   and notes_cell =
-    | Notations of {set : note list; mutable level : int} (* Decimal first *)
+    | Notations of {set : note list; mutable level : int; id : int} (* Decimal first, and an id to find it by *)
     | Merged of notes
 
   and var =
@@ -447,7 +447,9 @@ module Type = struct
     let rank = function Decimal -> 0 | Read _ -> 1 in
     List.stable_sort (fun a b -> Int.compare (rank a) (rank b)) all
 
-  let notes ?(level = !level) set = ref (Notations {set = union [] set; level})
+  let notes ?(level = !level) set =
+    incr counter;
+    ref (Notations {set = union [] set; level; id = !counter})
 
   (* The cell that a merged one is part of *)
   let rec root notes =
@@ -948,13 +950,13 @@ module Type = struct
     go
 
   let memo () =
-    let table = ref [] in
-    fun id make ->
-      match List.assoc_opt id !table with
+    let table = Hashtbl.create 16 in
+    fun (id : int) make ->
+      match Hashtbl.find_opt table id with
       | Some ty -> ty
       | None ->
         let ty = make () in
-        table := (id, ty) :: !table;
+        Hashtbl.add table id ty;
         ty
 
   let generalize ty =
@@ -970,20 +972,16 @@ module Type = struct
 
   (* Copies only when needed, so recursive types keep their identity *)
   let instantiate ty =
-    let fresh_for = memo () and copies = ref [] in
+    let fresh_for = memo () and copies = memo () in
     let is_generic ty =
       level_of ty.notes = generic
       || match ty.shape with Var {contents = Unbound u} -> u.level = generic | _ -> false
     in
     let copy_notes cell =
       let cell = root cell in
-      if level_of cell <> generic then cell
-      else match List.assq_opt cell !copies with
-        | Some copy -> copy
-        | None ->
-          let copy = notes (set_of cell) in
-          copies := (cell, copy) :: !copies;
-          copy
+      match !cell with
+      | Notations {level; id; set} when level = generic -> copies id (fun () -> notes set)
+      | _ -> cell
     in
     let generic_var ty =
       match ty.shape with
@@ -1082,9 +1080,35 @@ module Type = struct
      function's parameters, so recursive types stay strictly positive. Looking
      through abstract types forbids recursion via their underlying types. *)
   let occurs var ty =
+    let lv, fl = match !var with Unbound u -> u.level, u.fun_level | Link _ -> generic, max_int in
+    (* Through underlying types too, so an abstract type can't carry a
+       `recur` index out of its scope. Notes are lowered like variables.
+       What's lowered is saved only if it is, so the walk allocates little. *)
+    let lower ty =
+      begin match ty.shape with
+        | Var {contents = Unbound u} when u.level > lv || u.fun_level > fl ->
+          let level = u.level and fun_level = u.fun_level in
+          save (fun () -> u.level <- level; u.fun_level <- fun_level);
+          u.level <- min level lv;
+          u.fun_level <- min fun_level fl
+        | Rigid {abs; _} when abs.fun_level > fl ->
+          let fun_level = abs.fun_level in
+          save (fun () -> abs.fun_level <- fun_level);
+          abs.fun_level <- fl
+        | _ -> ()
+      end;
+      match !(root ty.notes) with
+      | Notations n when n.level > lv ->
+        let level = n.level in
+        save (fun () -> n.level <- level);
+        n.level <- lv
+      | _ -> ()
+    in
     let seen = ref [] in
     let rec go guarded positive ty =
-      match (prune ty).shape with
+      let ty = prune ty in
+      lower ty;
+      match ty.shape with
       | Var v when v == var ->
         if not (guarded && positive) then raise (Fail "infinite type")
       | Tuple items -> List.iter (go guarded positive) items
@@ -1102,32 +1126,7 @@ module Type = struct
       | Present ty -> go guarded positive ty
       | _ -> ()
     in
-    go false true ty;
-    (* Through underlying types too, so an abstract type can't carry a `recur`
-       index out of its scope. Notes are lowered like variables. *)
-    match !var with
-    | Unbound {level = lv; fun_level = fl; _} ->
-      iter (fun ty ->
-          begin match ty.shape with
-            | Var {contents = Unbound u} ->
-              let level = u.level and fun_level = u.fun_level in
-              save (fun () -> u.level <- level; u.fun_level <- fun_level);
-              u.level <- min level lv;
-              u.fun_level <- min fun_level fl
-            | Rigid {abs; _} ->
-              let fun_level = abs.fun_level in
-              save (fun () -> abs.fun_level <- fun_level);
-              abs.fun_level <- min fun_level fl
-            | _ -> ()
-          end;
-          match !(root ty.notes) with
-          | Notations n ->
-            let level = n.level in
-            save (fun () -> n.level <- level);
-            n.level <- min level lv
-          | Merged _ -> ())
-        ty
-    | Link _ -> ()
+    go false true ty
 
   (* Merges two types' notes, into a cell with the union of their
      notations *)
@@ -1138,7 +1137,7 @@ module Type = struct
       | Notations x, Notations y ->
         let old_a = !a and old_b = !b in
         save (fun () -> a := old_a; b := old_b);
-        a := Notations {set = union x.set y.set; level = min x.level y.level};
+        a := Notations {set = union x.set y.set; level = min x.level y.level; id = x.id};
         b := Merged a
       | _ -> assert false
 
@@ -2104,6 +2103,18 @@ module Type = struct
           node (Import hash) ty (expect expected ty)
         | None -> node (Import hash) expected (Some (Unimportable {hash; why = "it isn't there"}))
       end
+
+    (* A field of a variable whose type is known to be a record with it:
+       only the field's type is instantiated, rather than the whole
+       record's, like a module's for each of its functions used *)
+    | Field ({expr = Var v; loc; comment}, name)
+      when (match Option.map prune (List.assoc_opt v scope.vars) with
+          | Some {shape = Record r; _} -> List.mem_assoc name (members `Record r)
+          | _ -> false) ->
+      let row = match (prune (List.assoc v scope.vars)).shape with Record r -> r | _ -> assert false in
+      let ty = instantiate (List.assoc name (members `Record row)) in
+      let left = mark scope {expr = Var v; ty = record [name, ty] ~rest:(fresh ()); loc; comment} None in
+      node (Field (left, name)) ty (expect expected ty)
 
     | Field (left, name) ->
       let left = check scope (fresh ()) left in
