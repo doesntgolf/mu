@@ -809,12 +809,13 @@ let buffers () =
 let save_buffers buffers =
   write_entries buffers_key (List.map (fun b -> ["id", Some b.id; "name", Some b.name; "base", b.base]) buffers)
 
-(* The program that's open, and its key, which is saved too *)
-type opened = In_buffer of string | In_file of string
+(* The program that's open, and its key, which is saved too. The prelude
+   can be opened like a file, which can't change either. *)
+type opened = In_buffer of string | In_file of string | In_prelude
 
 let opened = ref (In_buffer "")
 let open_key = "mu-program-open"
-let key_of = function In_buffer id -> "buffer:" ^ id | In_file hash -> "file:" ^ hash
+let key_of = function In_buffer id -> "buffer:" ^ id | In_file hash -> "file:" ^ hash | In_prelude -> "prelude"
 
 (* A new buffer's id, which no other has *)
 let fresh_id () =
@@ -844,7 +845,7 @@ let show_tab t =
 let save st =
   match !opened with
   | In_buffer id -> set_item (buffer_key id) (print untyped (root st))
-  | In_file _ -> ()
+  | In_file _ | In_prelude -> ()
 
 (* Whether the program open can change, which a file can't, and if it
    can't, saying so *)
@@ -852,6 +853,7 @@ let editable st =
   match !opened with
   | In_buffer _ -> true
   | In_file _ -> st.message <- "a file can't change, but e edits a copy of it"; false
+  | In_prelude -> st.message <- "the prelude can't change, but e edits a copy of it"; false
 
 (* [text], with each `?` in it, outside literals and comments, as the
    variable [name] *)
@@ -4118,6 +4120,7 @@ let normal_key st key ~shift =
 let source_of = function
   | In_buffer id -> Option.value (get_item (buffer_key id)) ~default:"_"
   | In_file hash -> Option.value (get_item (file_key hash)) ~default:"_"
+  | In_prelude -> String.trim Prelude.source
 
 (* A program saved, read, or if it doesn't read, as in an older syntax, a
    hole, with its text kept in the message, so it isn't lost *)
@@ -4174,6 +4177,7 @@ let copy st =
   | In_file hash ->
     let name = match List.filter (fun r -> r.hash = hash) (refs ()) with [r] -> Some r.ref_name | _ -> None in
     ignore (new_buffer st ?name ~base:hash (source_of !opened))
+  | In_prelude -> ignore (new_buffer st ~name:"Prelude" (source_of !opened))
   | In_buffer _ -> ()
 
 let confirm question = Js.to_bool (Dom_html.window##confirm (Js.string question))
@@ -4182,7 +4186,7 @@ let confirm question = Js.to_bool (Dom_html.window##confirm (Js.string question)
    that's another file than the one it's based on, and that's not meant *)
 let save_file st =
   match !opened with
-  | In_file _ -> ()
+  | In_file _ | In_prelude -> ()
   | In_buffer id ->
     Option.iter (leave st) st.replacing;
     Option.iter (fun b ->
@@ -4242,7 +4246,7 @@ let span classes s =
 (* The programs, beside the editor: the one open picked out, each opened by
    clicking it, renamed by double-clicking it, or deleted *)
 let rec draw_programs st =
-  let item (list : Dom_html.element Js.t) ~is_open ~name ?detail ~renamed ~on_open ~on_rename ~delete_label ~on_delete () =
+  let item (list : Dom_html.element Js.t) ~is_open ~name ?detail ~renamed ~on_open ~on_rename ?delete () =
     let item = Dom_html.createLi doc in
     item##.className := Js.string (if is_open then "program open" else "program");
     if renamed then begin
@@ -4286,17 +4290,19 @@ let rec draw_programs st =
           end;
           Js._true);
       open_button##.ondblclick := Dom_html.handler (fun _ -> on_open (); draw_programs st; Js._true);
-      let remove = button ~classes:"delete" "×" in
-      remove##.title := Js.string delete_label;
-      remove##setAttribute (Js.string "aria-label") (Js.string delete_label);
-      remove##.onclick := Dom_html.handler (fun _ ->
-          if on_delete () then begin
-            draw_programs st;
-            !redraw ()
-          end;
-          Js._true);
       Dom.appendChild item open_button;
-      Dom.appendChild item remove;
+      Option.iter (fun (label, on_delete) ->
+          let remove = button ~classes:"delete" "×" in
+          remove##.title := Js.string label;
+          remove##setAttribute (Js.string "aria-label") (Js.string label);
+          remove##.onclick := Dom_html.handler (fun _ ->
+              if on_delete () then begin
+                draw_programs st;
+                !redraw ()
+              end;
+              Js._true);
+          Dom.appendChild item remove)
+        delete;
       Dom.appendChild list item
     end
   in
@@ -4309,8 +4315,7 @@ let rec draw_programs st =
             if !opened = In_buffer b.id then renaming := Some (`Buffer b.id) else switch st (In_buffer b.id))
         ~on_rename:(fun name ->
             save_buffers (List.map (fun c -> if c.id = b.id then {c with name} else c) (buffers ())))
-        ~delete_label:("Delete " ^ b.name)
-        ~on_delete:(fun () ->
+        ~delete:("Delete " ^ b.name, fun () ->
             confirm ("Delete the buffer \"" ^ b.name ^ "\"? This can't be undone.") && (delete_buffer st b.id; true))
         ())
     (buffers ());
@@ -4324,12 +4329,15 @@ let rec draw_programs st =
             if ref_name <> r.ref_name && List.exists (fun q -> q.ref_name = ref_name) all then
               st.message <- "another file's named " ^ ref_name
             else save_refs (List.map (fun q -> if q.ref_name = r.ref_name then {q with ref_name} else q) all))
-        ~delete_label:("Remove the name " ^ r.ref_name)
-        ~on_delete:(fun () ->
+        ~delete:("Remove the name " ^ r.ref_name, fun () ->
             confirm ("Remove the name \"" ^ r.ref_name ^ "\"? The file it refers to is still saved, by its hash, though it isn't listed.")
             && (save_refs (List.filter (fun q -> q.ref_name <> r.ref_name) (refs ())); true))
         ())
     (refs ());
+  let built_in = Dom_html.getElementById "built-in-list" in
+  built_in##.innerHTML := Js.string "";
+  item built_in ~is_open:(!opened = In_prelude) ~name:"Prelude" ~renamed:false
+    ~on_open:(fun () -> if !opened <> In_prelude then switch st In_prelude) ~on_rename:ignore ();
   (Dom_html.getElementById "no-files")##.hidden := Js.bool (refs () <> [])
 
 (* Above the program: what it is, and whether it can change. A buffer's
@@ -4350,6 +4358,14 @@ let draw_bar st =
       b##.onclick := Dom_html.handler (fun _ -> copy st; draw_programs st; !redraw (); Js._true);
       add b;
       name
+    | In_prelude ->
+      add (span "title" "Prelude");
+      add (span "state" "Built in, and in scope in every program, which can't change");
+      let b = button ~classes:"action" "Edit a copy" in
+      b##.title := Js.string "e";
+      b##.onclick := Dom_html.handler (fun _ -> copy st; draw_programs st; !redraw (); Js._true);
+      add b;
+      "Prelude"
     | In_buffer id ->
       let b = List.find_opt (fun b -> b.id = id) (buffers ()) in
       let name = Option.fold ~none:"" ~some:(fun b -> b.name) b in
@@ -4370,7 +4386,7 @@ let draw_bar st =
   in
   let program = Dom_html.getElementById "program" in
   begin match !opened with
-    | In_file _ -> program##.classList##add (Js.string "read-only")
+    | In_file _ | In_prelude -> program##.classList##add (Js.string "read-only")
     | In_buffer _ -> program##.classList##remove (Js.string "read-only")
   end;
   doc##.title := Js.string (if title = "" then "Mu" else title ^ " · Mu")
@@ -4382,12 +4398,14 @@ let start_programs () =
   let exists = function
     | In_buffer id -> List.exists (fun b -> b.id = id) all
     | In_file hash -> get_item (file_key hash) <> None
+    | In_prelude -> true
   in
   let before =
     Option.map (fun key ->
         match String.index_opt key ':' with
         | Some i when String.sub key 0 i = "file" -> In_file (String.sub key (i + 1) (String.length key - i - 1))
         | Some i when String.sub key 0 i = "buffer" -> In_buffer (String.sub key (i + 1) (String.length key - i - 1))
+        | None when key = "prelude" -> In_prelude
         | _ -> In_buffer key)
       (get_item open_key)
   in
@@ -4508,7 +4526,7 @@ let () =
           end
         (* Alt with h or l, wherever they are, whatever character it makes *)
         | None when st.picked <> None -> picked_key st key
-        | None when key = "e" && not modified && (match !opened with In_file _ -> true | In_buffer _ -> false) ->
+        | None when key = "e" && not modified && (match !opened with In_file _ | In_prelude -> true | In_buffer _ -> false) ->
           copy st;
           draw_programs st;
           true
