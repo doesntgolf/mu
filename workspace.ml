@@ -152,7 +152,11 @@ and atomic_annotation = function
    before it for each of its lines, unless [comments] is false. *)
 type ('e, 'p) part = Text of string | Part of ('e, 'p) node
 
-let parts ?(sugared = false) ?(comments = true) s node =
+(* How what's imported is shown: as it's written, or, in a file, which
+   imports only hashes and can't change, by the names of the files *)
+let import_shown : (string -> string) ref = ref Fun.id
+
+let parts ?(sugared = false) ?(comments = true) ?(imports = Fun.id) s node =
   let sep_by sep groups =
     List.concat (List.mapi (fun i group -> if i = 0 then group else Text sep :: group) groups)
   in
@@ -214,7 +218,7 @@ let parts ?(sugared = false) ?(comments = true) s node =
       | Var name -> [Text name]
       | Hole -> [Text "_"]
       | Literal n -> [Text (write_literal n)]
-      | Import hash -> [Text ("import " ^ hash)]
+      | Import target -> [Text ("import " ^ imports target)]
       | Tuple items -> Text "(" :: sep_by ", " (List.map (fun x -> [Part (E x)]) items) @ [Text ")"]
       | Record {fields; rest} ->
         let entries = List.map (fun (name, x) -> [Part (Entry (name, E x))]) fields in
@@ -348,14 +352,14 @@ let valid root path =
   go root [] path
 
 (* Text, and where each node within it is, by path *)
-let print_spans ?sugared ?comments s node =
+let print_spans ?sugared ?comments ?imports s node =
   let buf = Buffer.create 64 and spans = ref [] in
   let rec go ?sugared path node =
     let start = Buffer.length buf in
     ignore (List.fold_left (fun i -> function
         | Text t -> Buffer.add_string buf t; i
         | Part child -> go ~sugared:(shows_sugar s node i) (path @ [i]) child; i + 1)
-        0 (parts ?sugared ?comments s node));
+        0 (parts ?sugared ?comments ?imports s node));
     spans := (path, (start, Buffer.length buf)) :: !spans
   in
   go ?sugared [] node;
@@ -370,7 +374,8 @@ let sugared root path =
   | Some (parent, i) -> shows_sugar untyped (get untyped root parent) i
   | None -> false
 
-let print_spans_at ?comments root path = print_spans ~sugared:(sugared root path) ?comments untyped (get untyped root path)
+let print_spans_at ?comments root path =
+  print_spans ~sugared:(sugared root path) ?comments ~imports:!import_shown untyped (get untyped root path)
 let print_at ?comments root path = fst (print_spans_at ?comments root path)
 
 (* A node with new children, which must be the kinds of node it can hold, and
@@ -775,14 +780,13 @@ let short hash = String.sub hash 0 8
 (* Files imported so far, which can't change, so they're kept *)
 let imported = files ()
 
-(* The prelude, with what a program imports from the files in scope too *)
-let linked (located : path Expr.untyped) = link prelude (fun hash -> get_item (file_key hash)) imported located
-
 (* Buffers: programs being written, which can change, in the order they were
-   made, each with a name, and the file it was last saved as or copied from,
-   if any. Each one's text is saved apart, so saving one doesn't write the
-   others. They were the only programs once, which their keys still say. *)
-type buffer = {id : string; name : string; base : string option}
+   made, each with a name, the file it was last saved as or copied from, if
+   any, and the id of the name it's a draft of, which saving it makes refer
+   to what it's saved as, once it has one. Each one's text is saved apart,
+   so saving one doesn't write the others. They were the only programs
+   once, which their keys still say. *)
+type buffer = {id : string; name : string; base : string option; drafts : string option}
 
 let buffers_key = "mu-programs"
 let buffer_key id = "mu-program-" ^ id
@@ -790,12 +794,13 @@ let buffer_key id = "mu-program-" ^ id
 let buffers () =
   List.filter_map (fun get ->
       match get "id", get "name" with
-      | Some id, Some name -> Some {id; name; base = get "base"}
+      | Some id, Some name -> Some {id; name; base = get "base"; drafts = get "drafts"}
       | _ -> None)
     (read_entries buffers_key)
 
 let save_buffers buffers =
-  write_entries buffers_key (List.map (fun b -> ["id", Some b.id; "name", Some b.name; "base", b.base]) buffers)
+  write_entries buffers_key (List.map (fun b -> ["id", Some b.id; "name", Some b.name; "base", b.base; "drafts", b.drafts])
+                              buffers)
 
 (* The program that's open, and its key, which is saved too. The prelude
    can be opened like a file, which can't change either. *)
@@ -869,7 +874,8 @@ let point n ?from file = save_history n.name_id ({file; at = now (); from} :: n.
 let add_name label ?from file =
   let name_id = fresh_id () in
   save_history name_id [{file = Some file; at = now (); from}];
-  save_names ({name_id; called = label; versions = []} :: names ())
+  save_names ({name_id; called = label; versions = []} :: names ());
+  name_id
 
 (* Each name a file is a version of, with its newest version that is,
    numbered from the first, and whether that's the name's newest *)
@@ -885,11 +891,148 @@ let when_of at =
   let months = [|"Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec"|] in
   Printf.sprintf "%s %d %02d:%02d" months.(d##getMonth) d##getDate d##getHours d##getMinutes
 
-(* A new buffer's name, unlike the others' *)
-let fresh_name (buffers : buffer list) =
+(* A name, which a program imports a file by, is a symbol, like a
+   variable's *)
+let is_symbol name = name <> "" && String.for_all Parsing.is_symbol_char name
+let not_symbol = "a name is letters, digits, - and _"
+
+(* The live name called [label], or if there's none, a removed one *)
+let name_called label =
+  let all = List.filter (fun n -> n.called = label) (names ()) in
+  match List.find_opt (fun n -> current n <> None) all with
+  | Some n -> Some n
+  | None -> List.nth_opt all 0
+
+(* The name a buffer's a draft of, or will be once it's saved *)
+let name_of (b : buffer) =
+  match Option.bind b.drafts (fun id -> List.find_opt (fun n -> n.name_id = id) (names ())) with
+  | Some n -> Some n
+  | None -> name_called b.name
+
+(* A buffer is a draft: what's imported by its name is it, rather than the
+   file the name refers to, if any, since that's what the name will refer
+   to once it's saved. A draft's imported as the file it would be saved as,
+   with what it imports by name as hashes in turn, which is kept by its hash
+   while the page is open. *)
+let frozen : (string, string) Hashtbl.t = Hashtbl.create 8
+
+let store hash = match Hashtbl.find_opt frozen hash with Some text -> Some text | None -> get_item (file_key hash)
+
+(* What's imported where in a program *)
+let imports_in (e : 'loc Expr.untyped) =
+  let found = ref [] in
+  ignore (Expr.free (fun (e : 'loc Expr.untyped) -> e.expr) (fun (p : 'loc Pat.untyped) -> p.pat) e
+            ~each:(fun (e : 'loc Expr.untyped) _ ->
+                match e.expr with Import target -> found := (e.loc, target) :: !found | _ -> ()));
+  List.rev !found
+
+let rec map_imports f (e : expr) : expr =
+  {e with expr = match e.expr with Import target -> Import (f target) | x -> Expr.map (map_imports f) Fun.id x}
+
+(* A buffer's program, as it's saved *)
+let buffer_program (b : buffer) =
+  try Some (strip (Parsing.parse (Option.value (get_item (buffer_key b.id)) ~default:"_")))
+  with Parsing.Syntax_error _ -> None
+
+(* Why what a name refers to can't be imported: there's nothing by it, or
+   importing it is a cycle, of the buffers importing each other by name *)
+type unresolved = Nothing | Cycle of string list
+
+let describe_unresolved = function
+  | Nothing -> "nothing's named that"
+  (* Like "it's a cycle: a imports b, which imports a" *)
+  | Cycle (first :: rest) ->
+    "it's a cycle: " ^ first
+    ^ String.concat "," (List.mapi (fun i name -> (if i = 0 then " imports " else " which imports ") ^ name) rest)
+  | Cycle [] -> "it's a cycle"
+
+(* The hash of the file [b] would be saved as, which is kept, with what it
+   imports by name as the hashes they [resolve] to. [through] is the
+   buffers being frozen, outermost first, which [b] importing one of would
+   be a cycle. What isn't named is left as it is, an error in [b]. *)
+let rec freeze through (b : buffer) =
+  match buffer_program b with
+  | None -> Error Nothing
+  | Some program ->
+    let through = through @ [b.name] in
+    let cycle = ref None in
+    let program =
+      map_imports (fun target ->
+          if Expr.is_hash target then target
+          else match resolve through target with
+            | Ok hash -> hash
+            | Error (Cycle names) -> if !cycle = None then cycle := Some names; target
+            | Error Nothing -> target)
+        program
+    in
+    match !cycle with
+    | Some names -> Error (Cycle names)
+    | None ->
+      let text = print untyped (E program) in
+      let hash = hash_of text in
+      Hashtbl.replace frozen hash text;
+      Ok hash
+
+(* The hash of the file the name [target] refers to: a buffer of that name,
+   frozen, or else the file the name refers to *)
+and resolve through target =
+  if List.mem target through then Error (Cycle (through @ [target]))
+  else match List.find_opt (fun (b : buffer) -> b.name = target) (buffers ()) with
+    | Some b -> freeze through b
+    | None ->
+      match Option.bind (name_called target) current with
+      | Some hash -> Ok hash
+      | None -> Error Nothing
+
+(* The buffer open's name, which it importing would be a cycle *)
+let open_names () =
+  match !opened with
+  | In_buffer id -> List.filter_map (fun (b : buffer) -> if b.id = id then Some b.name else None) (buffers ())
+  | In_file _ | In_prelude -> []
+
+(* The prelude, with what a program imports in scope too, by hash, or by
+   name, as what the name resolves to. A draft is imported even if it has
+   errors, with what it can. *)
+let linked (located : path Expr.untyped) =
+  let through = open_names () in
+  link prelude store imported located ~lenient:(Hashtbl.mem frozen)
+    ~resolve:(fun target ->
+        if Expr.is_hash target then Ok target
+        else Result.map_error describe_unresolved (resolve through target))
+
+(* Where a program imports what has errors, which it imports anyway, and
+   older versions of names *)
+let import_warnings (located : path Expr.untyped) =
+  let through = open_names () in
+  List.filter_map (fun (path, target) ->
+      if Expr.is_hash target then
+        match versions_of target with
+        | (n, v, false) :: _ when not (List.exists (fun (_, _, newest) -> newest) (versions_of target)) ->
+          Some (path, Printf.sprintf "%s v%d, which isn't its newest, v%d" n.called v (List.length n.versions))
+        | _ -> None
+      else
+        match resolve through target with
+        | Ok hash ->
+          begin match Hashtbl.find_opt imported hash with
+            | Some (Ok {errors = Some _; _}) -> Some (path, Type.describe (Has_errors target))
+            | _ -> None
+          end
+        | Error _ -> None)
+    (imports_in located)
+
+(* An import as a file shows it: by the name it's a version of *)
+let import_label target =
+  if not (Expr.is_hash target) then target
+  else match versions_of target with
+    | (n, _, true) :: _ -> n.called
+    | (n, v, false) :: _ -> Printf.sprintf "%s v%d" n.called v
+    | [] -> short target ^ "…"
+
+(* A name for a new buffer, [name] or like it, unlike the others' *)
+let fresh_name ?(name = "untitled") (buffers : buffer list) =
   let taken name = List.exists (fun b -> b.name = name) buffers in
-  let rec go n = let name = Printf.sprintf "Untitled %d" n in if taken name then go (n + 1) else name in
-  if taken "Untitled" then go 2 else "Untitled"
+  let rec go n = let numbered = Printf.sprintf "%s-%d" name n in if taken numbered then go (n + 1) else numbered in
+  if taken name then go 2 else name
 
 (* Which tab is shown: the program's source, with the types and values of
    what's in it beside it, or the type and value of the whole program, as
@@ -3547,7 +3690,7 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
     let drawn =
       match inferred st path node with
       | Some _ -> List.map (fun n -> Text (write_literal n)) (Option.to_list (literal_at st path))
-      | None -> parts ?sugared ~comments:false typed node
+      | None -> parts ?sugared ~comments:false ~imports:!import_shown typed node
     in
     (* A line's keywords, which are drawn with it *)
     let drawn = match keywords with Some (before, after) -> Text before :: drawn @ [Text after] | None -> drawn in
@@ -3764,16 +3907,20 @@ let analyse st =
   | Some a when a.of_doc == st.doc -> a
   | _ ->
     let holes = ref [] in
-    let program, errors =
+    let program, errors, imported =
       match locate [] (root st) with
-      | E located -> check ~vars:(linked located).vars located ~holes:(fun path vars _ expected -> holes := (path, (vars, expected)) :: !holes)
+      | E located ->
+        let program, errors =
+          check ~vars:(linked located).vars located ~holes:(fun path vars _ expected -> holes := (path, (vars, expected)) :: !holes)
+        in
+        program, errors, import_warnings located
       | _ -> invalid_arg "analyse"
     in
     last_checked := Some (st.doc, program);
     let warnings, problems = List.partition (fun (_, problem) -> is_warning problem) errors in
     let described = List.map (fun (path, problem) -> path, Type.describe problem) in
     let a = {
-      of_doc = st.doc; program; holes = !holes; problems = described problems; warnings = described warnings;
+      of_doc = st.doc; program; holes = !holes; problems = described problems; warnings = described warnings @ imported;
       evaluation = evaluation st.doc program (List.map fst errors);
     } in
     analysis := Some a;
@@ -4210,6 +4357,7 @@ let switch st target =
   in
   opened := target;
   set_item open_key (key_of target);
+  import_shown := (match target with In_file _ -> import_label | In_buffer _ | In_prelude -> Fun.id);
   st.doc <- doc;
   st.undo <- undo;
   st.cursor <- cursor;
@@ -4227,58 +4375,105 @@ let switch st target =
 let renaming : [`Buffer of string | `Name of string] option ref = ref None
 
 (* A new buffer, made after the others, which is opened *)
-let new_buffer st ?name ?base source =
+let new_buffer st ?name ?base ?drafts source =
   let all = buffers () in
   let id = fresh_id () in
-  save_buffers (all @ [{id; name = Option.value name ~default:(fresh_name all); base}]);
+  save_buffers (all @ [{id; name = fresh_name ?name all; base; drafts}]);
   set_item (buffer_key id) source;
   switch st (In_buffer id);
   id
 
 (* A copy of the file open, in a new buffer, named after the file, which
-   it's based on *)
+   it's based on, and a draft of the name it's a version of, unless that
+   has a buffer already, which is opened instead. What it imports of names'
+   newest versions is imported by name, so it's what the names refer to
+   from then on, as in any draft. *)
 let copy st =
   match !opened with
   | In_file hash ->
-    let name = match versions_of hash with (n, _, _) :: _ -> Some n.called | [] -> None in
-    ignore (new_buffer st ?name ~base:hash (source_of !opened))
-  | In_prelude -> ignore (new_buffer st ~name:"Prelude" (source_of !opened))
+    let owner = match versions_of hash with (n, _, _) :: _ -> Some n | [] -> None in
+    begin match Option.bind owner (fun n -> List.find_opt (fun b -> b.drafts = Some n.name_id) (buffers ())) with
+      | Some b ->
+        switch st (In_buffer b.id);
+        st.message <- b.name ^ " has a buffer already, which this is"
+      | None ->
+        let follow target =
+          match versions_of target with
+          | (n, _, true) :: _ when is_symbol n.called -> n.called
+          | _ -> target
+        in
+        let text = source_of !opened in
+        let source = try print untyped (E (map_imports follow (strip (Parsing.parse text)))) with Parsing.Syntax_error _ -> text in
+        ignore (new_buffer st ?name:(Option.map (fun n -> n.called) owner) ~base:hash
+                  ?drafts:(Option.map (fun n -> n.name_id) owner) source)
+    end
+  | In_prelude -> ignore (new_buffer st ~name:"prelude" (source_of !opened))
   | In_buffer _ -> ()
 
 let confirm question = Js.to_bool (Dom_html.window##confirm (Js.string question))
 
-(* Saves the buffer open as a file, which its name then refers to, unless
-   that's another file than the one it's based on, and that's not meant *)
+(* A buffer, the drafts it imports by name, and those they do, each once,
+   each after the drafts it imports *)
+let drafts_of (b : buffer) =
+  let all = buffers () in
+  let rec go (visiting, done_) (b : buffer) =
+    if List.mem b.id visiting || List.exists (fun (c : buffer) -> c.id = b.id) done_ then visiting, done_
+    else
+      let imported =
+        match buffer_program b with
+        | Some program ->
+          List.filter_map (fun (_, target) -> List.find_opt (fun (c : buffer) -> c.name = target) all) (imports_in program)
+        | None -> []
+      in
+      let _, done_ = List.fold_left go (b.id :: visiting, done_) imported in
+      visiting, done_ @ [b]
+  in
+  snd (go ([], []) b)
+
+(* Saves the buffer open as a file, which its name then refers to, and the
+   drafts it imports by name that have changed, each as the file it'd be,
+   with what it imports by name as hashes. A name that refers to another
+   file than the one a buffer's based on is only changed if that's meant. *)
 let save_file st =
   match !opened with
   | In_file _ | In_prelude -> ()
   | In_buffer id ->
     Option.iter (leave st) st.replacing;
+    save st;
     Option.iter (fun b ->
-        let text = print untyped (root st) in
-        let hash = hash_of text in
-        (* The name, if there's one, which a removed one is too *)
-        let n =
-          let all = List.filter (fun n -> n.called = b.name) (names ()) in
-          match List.find_opt (fun n -> current n <> None) all with
-          | Some n -> Some n
-          | None -> List.nth_opt all 0
-        in
-        let other =
-          match Option.bind n current with
-          | Some file -> file <> hash && Some file <> b.base
-          | None -> false
-        in
-        if not other || confirm ("\"" ^ b.name ^ "\" refers to another file. Make it refer to this one instead?") then begin
-          if get_item (file_key hash) = None then set_item (file_key hash) text;
-          begin match n with
-            | Some n when current n = Some hash -> ()
-            | Some n -> point n ?from:b.base (Some hash)
-            | None -> add_name b.name ?from:b.base hash
-          end;
-          save_buffers (List.map (fun c -> if c.id = id then {c with base = Some hash} else c) (buffers ()))
-        end)
-      (List.find_opt (fun b -> b.id = id) (buffers ()))
+        match freeze [] b with
+        | Error why -> st.message <- "can't save it: " ^ describe_unresolved why
+        | Ok _ ->
+          let saving =
+            List.filter_map (fun (d : buffer) ->
+                Result.to_option (Result.map (fun hash -> d, hash, name_of d) (freeze [] d)))
+              (drafts_of b)
+          in
+          let changes (_, hash, n) = Option.bind n current <> Some hash in
+          let others = List.filter (fun ((d : buffer), _, _ as s) -> d.id <> id && changes s) saving in
+          let replaces ((d : buffer), hash, n) =
+            match Option.bind n current with
+            | Some file -> file <> hash && Some file <> d.base
+            | None -> false
+          in
+          let names ds = String.concat ", " (List.map (fun ((d : buffer), _, _) -> d.name) ds) in
+          if (others = [] || confirm ("This imports " ^ names others ^ ", which have changed too. Save them as well?"))
+          && List.for_all (fun ((d : buffer), _, _ as s) ->
+              not (replaces s) || confirm ("\"" ^ d.name ^ "\" refers to another file. Make it refer to this one instead?"))
+            saving
+          then
+            List.iter (fun ((d : buffer), hash, n) ->
+                if get_item (file_key hash) = None then set_item (file_key hash) (Hashtbl.find frozen hash);
+                let name_id =
+                  match n with
+                  | Some n when current n = Some hash -> n.name_id
+                  | Some n -> point n ?from:d.base (Some hash); n.name_id
+                  | None -> add_name d.name ?from:d.base hash
+                in
+                save_buffers (List.map (fun (c : buffer) ->
+                    if c.id = d.id then {c with base = Some hash; drafts = Some name_id} else c) (buffers ())))
+              saving)
+      (List.find_opt (fun (b : buffer) -> b.id = id) (buffers ()))
 
 (* Deletes a buffer. If it's open, the one after it's opened, or before
    it, or if there's none, a new one. *)
@@ -4324,7 +4519,7 @@ let span classes s =
 
 (* The programs, beside the editor: the one open picked out, each opened by
    clicking it, renamed by double-clicking it, or deleted *)
-let rec draw_programs st =
+let rec draw_programs (st : state) =
   let item (list : Dom_html.element Js.t) ?(classes = "") ?(hint = "Double-click to rename") ~is_open ~name ?detail ~renamed
       ~on_open ~on_rename ?delete ?restore () =
     let item = Dom_html.createLi doc in
@@ -4388,6 +4583,19 @@ let rec draw_programs st =
       Dom.appendChild list item
     end
   in
+  let all = names () in
+  let live, removed = List.partition (fun n -> current n <> None) all in
+  let taken label n = List.exists (fun m -> m.called = label && m.name_id <> n.name_id) live in
+  (* A name's draft is renamed with it *)
+  let rename n label =
+    if label = n.called then ()
+    else if not (is_symbol label) then st.message <- not_symbol
+    else if taken label n then st.message <- "another file's named " ^ label
+    else begin
+      save_names (List.map (fun m -> if m.name_id = n.name_id then {m with called = label} else m) all);
+      save_buffers (List.map (fun (b : buffer) -> if b.drafts = Some n.name_id then {b with name = label} else b) (buffers ()))
+    end
+  in
   let buffer_list = Dom_html.getElementById "buffer-list" and file_list = Dom_html.getElementById "file-list" in
   buffer_list##.innerHTML := Js.string "";
   file_list##.innerHTML := Js.string "";
@@ -4396,18 +4604,21 @@ let rec draw_programs st =
         ~on_open:(fun () ->
             if !opened = In_buffer b.id then renaming := Some (`Buffer b.id) else switch st (In_buffer b.id))
         ~on_rename:(fun name ->
-            save_buffers (List.map (fun c -> if c.id = b.id then {c with name} else c) (buffers ())))
+            if name = b.name then ()
+            else if not (is_symbol name) then st.message <- not_symbol
+            else if List.exists (fun (c : buffer) -> c.name = name) (buffers ()) then
+              st.message <- "another buffer's named " ^ name
+            else
+              (* A draft's name is renamed with it, unless that's taken *)
+              match Option.bind b.drafts (fun id -> List.find_opt (fun n -> n.name_id = id) live) with
+              | Some n when taken name n -> st.message <- "another file's named " ^ name
+              | drafted ->
+                save_buffers (List.map (fun (c : buffer) -> if c.id = b.id then {c with name} else c) (buffers ()));
+                Option.iter (fun n -> rename n name) drafted)
         ~delete:("Delete " ^ b.name, fun () ->
             confirm ("Delete the buffer \"" ^ b.name ^ "\"? This can't be undone.") && (delete_buffer st b.id; true))
         ())
     (buffers ());
-  let all = names () in
-  let live, removed = List.partition (fun n -> current n <> None) all in
-  let taken label n = List.exists (fun m -> m.called = label && m.name_id <> n.name_id) live in
-  let rename n label =
-    if taken label n then st.message <- "another file's named " ^ label
-    else save_names (List.map (fun m -> if m.name_id = n.name_id then {m with called = label} else m) all)
-  in
   (* A name's versions are listed under it while one of them is open *)
   let versions n =
     let count = List.length n.versions in
@@ -4506,9 +4717,14 @@ let draw_bar st =
       let b = List.find_opt (fun b -> b.id = id) (buffers ()) in
       let name = Option.fold ~none:"" ~some:(fun b -> b.name) b in
       let base = Option.bind b (fun b -> b.base) in
-      let hash = hash_of (print untyped (root st)) in
+      (* What it'd be saved as, with what it imports by name as hashes *)
+      let hash =
+        match Option.map (freeze []) b with
+        | Some (Ok hash) -> hash
+        | _ -> hash_of (print untyped (root st))
+      in
       add (span "title" name);
-      let saved = base = Some hash && List.exists (fun n -> n.called = name && current n = Some hash) (names ()) in
+      let saved = base = Some hash && Option.bind (Option.bind b name_of) current = Some hash in
       add (span "state" (match base with
           | None -> "Buffer, not saved as a file yet"
           | Some base when base = hash -> "Buffer, saved as file " ^ short base
@@ -4551,12 +4767,13 @@ let start_programs () =
   | _, [] ->
     let id = fresh_id () in
     set_item (buffer_key id) (Option.value (get_item "mu-workspace") ~default:"let id x = x in id #hello");
-    save_buffers [{id; name = "Untitled"; base = None}];
+    save_buffers [{id; name = "untitled"; base = None; drafts = None}];
     remove_item "mu-workspace";
     In_buffer id
 
 let () =
   opened := start_programs ();
+  import_shown := (match !opened with In_file _ -> import_label | In_buffer _ | In_prelude -> Fun.id);
   let program, message = read_program !opened in
   let area = Dom_html.createSpan doc in
   area##.className := Js.string "cell";

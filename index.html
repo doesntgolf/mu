@@ -261,8 +261,11 @@
       hash of what's in it, and a name refers to it, which saving a buffer as a file makes refer to the
       new one. A name keeps the files it's referred to as its versions, listed under it while one's
       open, and any can be made its newest again with ↶, as a removed name can be restored. A file's
-      copied into a buffer to change it. Double-click a name to rename it. The prelude, whose fields
-      are in scope in every program, can't change either.
+      copied into a buffer to change it. A buffer imports another program by its name, as in
+      <code>import parser</code>, which is a buffer of that name, if there is one, or else the file
+      it refers to; saving it saves the buffers it imports too, and makes each import a hash.
+      Double-click a name to rename it. The prelude, whose fields are in scope in every program,
+      can't change either.
     </p>
   </nav>
   <main>

@@ -164,7 +164,9 @@ module Expr = struct
     | Function of {params : 'p list; body : 'e}
     (* `f a b`, which is `(f a) b` *)
     | Apply of {f : 'e; args : 'e list}
-    | Import of string (* `import <hash>`, the value of the file with that hash *)
+    (* `import <hash>`, the value of the file with that hash, or `import
+       <name>`, of the file a name in the environment refers to *)
+    | Import of string
 
     | Var of string
     | Let of {
@@ -257,6 +259,10 @@ module Expr = struct
      file's hash, under a name no variable can have *)
   let import_name hash = "import " ^ hash
   let is_import name = String.starts_with ~prefix:"import " name
+
+  (* Whether what's imported is a hash, 64 hexadecimal digits, rather than a
+     name *)
+  let is_hash s = String.length s = 64 && String.for_all (function '0'..'9' | 'a'..'f' -> true | _ -> false) s
 
   (* The variables free in an expression, given how to see the shapes of
      expressions and patterns, with the [import_name] of each file it
@@ -356,6 +362,7 @@ module Type = struct
     | Mismatch of {expected : t; found : t; why : string}
     | Unbound_variable of string
     | Unimportable of {hash : string; why : string} (* a file that can't be imported, and why *)
+    | Has_errors of string (* a file imported anyway, which has errors *)
     | Bound_twice of string
     | Or_binds (* the sides of an `or` bind different variables *)
     | Missing of string (* a value no pattern matches, written as a pattern *)
@@ -860,10 +867,14 @@ module Type = struct
   (* What literals like [written] are called *)
   let kind = function Number _ -> "numerals" | Char _ -> "characters" | String _ -> "strings"
 
+  (* What's imported, as it's written in errors: a hash by its first digits *)
+  let short s = if Expr.is_hash s then String.sub s 0 8 else s
+
   let describe = function
     | Mismatch {why; _} -> why
     | Unbound_variable name -> "unbound variable " ^ name
-    | Unimportable {hash; why} -> "can't import " ^ String.sub hash 0 8 ^ ": " ^ why
+    | Unimportable {hash; why} -> "can't import " ^ short hash ^ ": " ^ why
+    | Has_errors name -> short name ^ " has errors, so what it gives may not all be there"
     | Bound_twice name -> name ^ " is bound twice"
     | Or_binds -> "both sides of `or` must bind the same variables"
     | Missing w -> "patterns are not exhaustive, missing " ^ w
@@ -2765,14 +2776,13 @@ module Parsing = struct
       go (start + 1)
     in
 
-    (* `import`, and the hash of the file it imports, which is 64 hexadecimal
-       digits, as a part of it *)
+    (* `import`, and the hash or name of the file it imports, as a part of
+       it *)
     let imported pos =
       let start = skip input pos in
-      let hash, next = symbol start in
-      if String.length hash <> 64 || not (String.for_all (function '0'..'9' | 'a'..'f' -> true | _ -> false) hash)
-      then fail start "expected a file's hash, of 64 hexadecimal digits";
-      Import hash, next
+      match symbol start with
+      | _, next when next = start -> fail start "expected a file's hash or name"
+      | target, next -> Import target, next
     in
 
     let prefixed token =
@@ -4286,14 +4296,18 @@ let hash_of text = Digest.BLAKE256.to_hex (Digest.BLAKE256.string text)
 (* Where files come from: the text of the file with a hash, if it's there *)
 type store = string -> string option
 
-(* Files imported so far, by hash: each one's type, value, and notations, or
-   why it can't be imported. A file is checked and run once, however many
-   import it, so each import of it has the same abstract types. *)
-type files = (string, (Type.t * Runtime.value * Runtime.bindings, string) result) Hashtbl.t
+(* A file imported: its type, its value, and its notations, and its errors,
+   described, if it has any *)
+type file = {ty : Type.t; value : Runtime.value; bindings : Runtime.bindings; errors : string option}
+
+(* Files imported so far, by hash, or why they can't be. A file is checked
+   and run once, however many import it, so each import of it has the same
+   abstract types. *)
+type files = (string, (file, string) result) Hashtbl.t
 
 let files () : files = Hashtbl.create 8
 
-(* The hashes of the files a program imports *)
+(* What a program imports: hashes, and names *)
 let imports (e : _ Expr.untyped) =
   let prefix = String.length (Expr.import_name "") in
   Expr.free (fun (e : _ Expr.untyped) -> e.expr) (fun (p : _ Pat.untyped) -> p.pat) e
@@ -4301,16 +4315,31 @@ let imports (e : _ Expr.untyped) =
   |> List.map (fun name -> String.sub name prefix (String.length name - prefix))
   |> List.sort_uniq String.compare
 
+(* A name, which only the environment knows *)
+let unnamed name = if Expr.is_hash name then Ok name else Error "names are only known in the environment"
+
 (* [prelude] with what a program, [e], imports from [store] in scope too.
-   A file that can't be imported has an error as its type, saying why. *)
-let rec link : 'loc. prelude -> store -> files -> 'loc Expr.untyped -> prelude = fun prelude store files e ->
-  List.fold_left (fun scope hash ->
-      let name = Expr.import_name hash in
-      match load prelude store files hash with
-      | Ok (ty, value, bindings) ->
+   What it imports by name is the file [resolve] gives the hash of. A file
+   with errors can't be imported, unless it's [lenient] of it, which has
+   what it can. A file that can't be imported has an error as its type,
+   saying why. *)
+let rec link : 'loc. ?resolve:(string -> (string, string) result) -> ?lenient:(string -> bool) ->
+  prelude -> store -> files -> 'loc Expr.untyped -> prelude =
+  fun ?(resolve = unnamed) ?(lenient = fun _ -> false) prelude store files e ->
+  List.fold_left (fun scope target ->
+      let name = Expr.import_name target in
+      let file =
+        Result.bind (resolve target) (fun hash ->
+            Result.bind (load prelude store files hash) (fun file ->
+                match file.errors with
+                | Some errors when not (lenient hash) -> Error ("it has errors, " ^ errors)
+                | _ -> Ok file))
+      in
+      match file with
+      | Ok {ty; value; bindings; _} ->
         {vars = (name, ty) :: scope.vars; env = (name, value) :: scope.env;
          bindings = Runtime.join bindings scope.bindings}
-      | Error why -> {scope with vars = (name, Type.error (Unimportable {hash; why})) :: scope.vars})
+      | Error why -> {scope with vars = (name, Type.error (Unimportable {hash = target; why})) :: scope.vars})
     prelude (imports e)
 
 (* The file with [hash], checked and run with the prelude and its own
@@ -4326,13 +4355,25 @@ and load prelude store files hash =
       let file =
         if hash_of text <> hash then Error "what's there doesn't have that hash"
         else
-          let within msg = Error ("it has errors, " ^ msg) in
           match Parsing.parse text with
-          | exception Parsing.Syntax_error {pos; msg; _} -> within (Parsing.describe text pos msg)
+          | exception Parsing.Syntax_error {pos; msg; _} -> Error ("it has errors, " ^ Parsing.describe text pos msg)
           | e ->
-            match evaluate (link prelude store files e) text with
-            | Ok (e, value, literals) -> Ok (e.ty, value, Runtime.bindings literals)
-            | Error msg -> within msg
+            (* One with errors isn't run, since it might never end, so its
+               value is a hole *)
+            let scope = link prelude store files e in
+            let typed, type_errors = check ~vars:scope.vars e in
+            let broken errors =
+              Ok {ty = typed.ty; value = Runtime.hole; bindings = Runtime.no_bindings;
+                  errors = Some (describe_errors text errors)}
+            in
+            if type_errors <> [] then broken type_errors
+            else
+              let cache = once () in
+              match Runtime.finish (Runtime.read ~cache ~bindings:scope.bindings scope.vars scope.env typed) with
+              | _, (_ :: _ as unread) -> broken unread
+              | literals, [] ->
+                Ok {ty = typed.ty; value = Runtime.finish (Runtime.eval ~cache ~literals scope.env typed);
+                    bindings = Runtime.bindings literals; errors = None}
       in
       Hashtbl.replace files hash file;
       file
