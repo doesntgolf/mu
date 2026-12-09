@@ -67,9 +67,9 @@
       #programs #no-files:not([hidden]) { display: block; margin: 0; }
       main { padding-top: 16px; }
     }
-    /* The program, at its natural width, with the values beside it, and
-       nothing wider than it */
-    #program { overflow-x: auto; padding: 12px 16px; border: 1px solid var(--border);
+    /* The program, with its values beside it, and its menus, which can
+       reach past it */
+    #program { padding: 12px 16px; border: 1px solid var(--border);
                border-radius: 8px; container-type: inline-size; }
     /* The program, and right of it, the room for its values. A line too
        long wraps, between tokens, and what's wrapped is further in than a
@@ -78,7 +78,7 @@
     @property --room { syntax: "<length>"; inherits: true; initial-value: 0px; }
     @property --wrap { syntax: "<length>"; inherits: true; initial-value: 0px; }
     @property --indent { syntax: "<length>"; inherits: true; initial-value: 0px; }
-    #editor { position: relative; margin-right: var(--room); white-space: pre-wrap; overflow-wrap: anywhere;
+    #editor { margin-right: var(--room); white-space: pre-wrap; overflow-wrap: anywhere;
               min-width: 1ch; min-height: 1.6em; }
     /* In the program's characters, even in smaller text, like a problem's */
     #editor { --room: 44ch; --wrap: 4ch; --indent: 2ch; }
@@ -91,14 +91,14 @@
        it, and those within calls a little further in. A value too long
        for the room wraps, and what's after it, even within its line,
        starts below it. Only a value's first lines are shown, unless it's
-       picked. */
+       picked, or being typed in. */
     #editor .line > .code { display: block; }
     #editor .line > .values { float: right; width: var(--room); margin-right: calc(-1 * var(--room)); color: var(--dim); }
     #editor .line > .values:empty { display: none; }
     #editor :is(.line, .comment, .problem) { clear: right; }
     .values > .value { display: block; margin-left: calc(4ch + 2ch * var(--depth, 0)); white-space: pre-wrap;
                        overflow: hidden; max-height: 4.8em; }
-    .values > .value.picked { max-height: none; }
+    .values > .value:is(.picked, :focus-within) { max-height: none; overflow: visible; }
     .value { color: var(--dim); }
     /* With too little room, the program has it all, and the values go
        above their lines */
@@ -154,9 +154,10 @@
     #document .doc h2 { font-size: 1.25em; }
     #document .doc h3 { font-size: 1.1em; }
     /* Notations to choose from, under a literal, and what can be chosen to
-       type, under it, placed in the window, so the program's box doesn't
-       cut them off */
-    .menu { position: fixed; z-index: 1; min-width: 16ch; padding: 4px 0; white-space: pre;
+       type, under it, from the anchor it's drawn in */
+    .anchor { position: relative; }
+    .menu { position: absolute; top: 100%; left: 0; z-index: 1; min-width: 16ch; padding: 4px 0; white-space: pre;
+            color: var(--fg); font-style: normal; text-decoration: none;
             background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
             box-shadow: 0 2px 8px rgb(0 0 0 / 15%); }
     .choice { padding: 0 10px; cursor: pointer; }
@@ -176,8 +177,15 @@
     .node.selected, .node.selected :is(.line > .code, .comment) { background: var(--select); }
     /* Selected rows other than the cursor's, which the selection moves from */
     .node.selected.with-cursor, .node.selected.with-cursor :is(.line > .code, .comment) { background: var(--select-also); }
-    /* Where rows are inserted, before and after the selected one */
-    .row-mark { position: absolute; background: var(--mark); border-radius: 1px; pointer-events: none; }
+    /* Where rows are inserted, before and after the selected ones: lines
+       above and below them, or bars on either side */
+    :is(.mark-above, .mark-start, .mark-end) { position: relative; }
+    :is(.mark-above, .mark-start)::before, .mark-end::after, .mark-below::after {
+      content: ""; background: var(--mark); border-radius: 1px; pointer-events: none; }
+    .mark-above::before { position: absolute; left: 0; right: 0; top: -1px; height: 2px; }
+    .mark-start::before { position: absolute; left: -2px; top: 0; bottom: 0; width: 2px; }
+    .mark-end::after { position: absolute; left: 100%; top: 0; bottom: 0; width: 2px; }
+    .mark-below::after { display: block; height: 2px; margin: -1px 0 -1px calc(-1 * var(--wrap)); }
     /* A comment, on a line before what it's on */
     .comment { color: var(--dim); font-style: italic; }
     .error { text-decoration: underline wavy var(--error); text-underline-offset: 3px; }
@@ -281,7 +289,6 @@
     </div>
     <div id="program" role="tabpanel"><div id="editor"></div></div>
     <div id="result" role="tabpanel" hidden></div>
-    <div id="result-menu"></div>
     <div id="document"></div>
     <pre id="output"></pre>
     <p class="help">

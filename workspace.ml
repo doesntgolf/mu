@@ -762,6 +762,7 @@ type state = {
   mutable message : string;
   mutable undo : expr list;
   area : Dom_html.element Js.t; (* where the text is typed, kept across redraws *)
+  typing : Dom_html.element Js.t; (* the area, with what can be chosen to type under it *)
   mutable menu : menu option;
   (* The part of what's shown beside the program that's selected, if one is,
      in place of a node in it: the slot it's in, and its path there *)
@@ -3182,6 +3183,16 @@ let draw_document blocks =
   List.iter (fun b -> Dom.appendChild div (block b)) blocks;
   div
 
+(* What a menu goes under, which it's drawn in, so CSS puts it there *)
+let anchor () =
+  let el = Dom_html.createSpan doc in
+  el##.className := Js.string "anchor";
+  el
+
+(* The anchor [el] is in, which it's kept in from when it's made *)
+let anchor_of (el : #Dom.node Js.t) : Dom_html.element Js.t =
+  Js.Unsafe.coerce (Js.Opt.get el##.parentNode (fun () -> invalid_arg "anchor_of"))
+
 (* Set below, to find the program's values again once arguments change *)
 let arguments_changed = ref (fun () -> ())
 
@@ -3239,7 +3250,7 @@ let argument_input st fn index expected =
   | Some input ->
     input##.placeholder := Js.string (arrows expected);
     fit input;
-    input
+    anchor_of input
   | None ->
     let input = Dom_html.createInput doc in
     input##.className := Js.string "arguments";
@@ -3325,7 +3336,9 @@ let argument_input st fn index expected =
         !arguments_changed ();
         Js._true);
     Hashtbl.replace argument_inputs key input;
-    input
+    let around = anchor () in
+    Dom.appendChild around input;
+    around
 
 (* Draws [s] in [el], each part in a span of its own, given to [each] with
    the part, and a function with an input for its arguments, and then what
@@ -3683,7 +3696,7 @@ let comment_part st ctx path (node : checked) : Dom_html.element Js.t option =
     if writing then begin
       ctx.placed <- true;
       Dom.appendChild el (text "; ");
-      Dom.appendChild el st.area
+      Dom.appendChild el st.typing
     end
     else begin
       let lines = String.split_on_char '\n' (Option.value e.comment ~default:"") in
@@ -3883,10 +3896,10 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
       (* A line's text is from its keyword, and what's after it is still shown *)
       | Some (_, after) ->
         let span = Dom_html.createSpan doc in
-        Dom.appendChild span st.area;
+        Dom.appendChild span st.typing;
         Dom.appendChild span (code after);
         (span :> Dom.node Js.t)
-      | None -> (st.area :> Dom.node Js.t)
+      | None -> (st.typing :> Dom.node Js.t)
     end
   | _ ->
     let block = is_block node in
@@ -4024,7 +4037,7 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
           if typed_after st p then begin
             ctx.placed <- true;
             Dom.appendChild !line (text " ");
-            Dom.appendChild !line st.area
+            Dom.appendChild !line st.typing
           end;
           after_block := ends_block child;
           i + 1)
@@ -4285,16 +4298,29 @@ let analyse st = timed "analyse" @@ fun () ->
     if a.evaluation.rest <> None then continue_later st a.evaluation;
     a
 
-(* The menu of notations, under the literal it's for *)
+(* Takes away the menus drawn, and the anchors made for them alone, from
+   elements that may be drawn again *)
+let clear_menus () =
+  let menus = doc##querySelectorAll (Js.string ".menu") in
+  for i = 0 to menus##.length - 1 do
+    Js.Opt.iter (menus##item i) (fun m ->
+        Js.Opt.iter m##.parentNode (fun parent ->
+            let parent : Dom_html.element Js.t = Js.Unsafe.coerce parent in
+            if Js.to_bool (parent##.classList##contains (Js.string "for-menu")) then
+              Js.Opt.iter parent##.parentNode (fun outer -> Dom.removeChild outer parent)
+            else Dom.removeChild parent m))
+  done
+
+(* The menu of notations, under the literal it's for, from its start *)
 let draw_menu st (editor : Dom_html.element Js.t) =
   match st.menu with
   | Some m when m.where = st.cursor && shows_cursor st && literal_at st m.where <> None ->
     Js.Opt.iter (editor##querySelector (Js.string ".node.selected")) (fun node ->
-        let box = node##getBoundingClientRect in
+        let around = anchor () in
+        around##.classList##add (Js.string "for-menu");
+        Dom.insertBefore node around node##.firstChild;
         let el = Dom_html.createDiv doc in
         el##.className := Js.string "menu";
-        el##.style##.top := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.bottom));
-        el##.style##.left := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.left));
         List.iteri (fun i choice ->
             let item = Dom_html.createDiv doc in
             item##.className := Js.string (if i = m.picked then "choice picked" else "choice");
@@ -4307,7 +4333,7 @@ let draw_menu st (editor : Dom_html.element Js.t) =
                 Js._false);
             Dom.appendChild el item)
           m.choices;
-        Dom.appendChild editor el)
+        Dom.appendChild around el)
   | _ -> st.menu <- None
 
 (* A chain's line's comment, on a line before it, is the row's, so it's
@@ -4334,58 +4360,42 @@ let link_line_comments st ctx =
 (* Lines where `o` and `O` insert rows, before and after the selected rows:
    on either side of them if rows go across, or above and below them if they
    go down. Nothing goes after a chain's last expression. A chain's row
-   starts at the comment on its line, which goes with it. *)
-let draw_row_marks ctx (editor : Dom_html.element Js.t) =
+   starts at the comment on its line, which goes with it. They're classes,
+   which CSS draws. *)
+let row_marked : (Dom_html.element Js.t * string) list ref = ref []
+
+let draw_row_marks ctx =
+  List.iter (fun ((el : Dom_html.element Js.t), name) -> el##.classList##remove (Js.string name)) !row_marked;
+  row_marked := [];
+  let mark (el : Dom_html.element Js.t) name =
+    el##.classList##add (Js.string name);
+    row_marked := (el, name) :: !row_marked
+  in
   let rows = List.filter_map (fun path -> Option.map (fun row -> path, row) (assoc rows_index path ctx.rows)) ctx.selected in
-  if rows <> [] then begin
-    let outer = editor##getBoundingClientRect in
-    let boxes =
-      List.map (fun (path, ((el : Dom_html.element Js.t), _)) ->
-          let box = el##getBoundingClientRect in
-          let top =
-            match assoc comments_index path ctx.line_comments with
-            | Some comment -> (comment##getBoundingClientRect)##.top
-            | None -> box##.top
-          in
-          Js.to_float box##.left -. Js.to_float outer##.left, Js.to_float box##.right -. Js.to_float outer##.left,
-          Js.to_float top -. Js.to_float outer##.top, Js.to_float box##.bottom -. Js.to_float outer##.top)
-        rows
-    in
-    let fold f pick = List.fold_left (fun acc box -> f acc (pick box)) (pick (List.hd boxes)) boxes in
-    let left = fold Float.min (fun (l, _, _, _) -> l) and right = fold Float.max (fun (_, r, _, _) -> r)
-    and top = fold Float.min (fun (_, _, t, _) -> t) and bottom = fold Float.max (fun (_, _, _, b) -> b) in
-    let mark left top width height =
-      let el = Dom_html.createDiv doc in
-      el##.className := Js.string "row-mark";
-      let px n = Js.string (Printf.sprintf "%gpx" n) in
-      el##.style##.left := px left;
-      el##.style##.top := px top;
-      el##.style##.width := px width;
-      el##.style##.height := px height;
-      Dom.appendChild editor el
-    in
-    let kind (_, (_, kind)) = kind in
-    if kind (List.hd rows) <> `Across then begin
-      mark left (top -. 1.) (right -. left) 2.;
-      if kind (List.nth rows (List.length rows - 1)) <> `Last then mark left (bottom -. 1.) (right -. left) 2.
-    end
-    else begin
-      mark (left -. 2.) top 2. (bottom -. top);
-      mark right top 2. (bottom -. top)
-    end
-  end
+  match rows, List.rev rows with
+  | (_, (first, `Across)) :: _, (_, (last, _)) :: _ ->
+    mark first "mark-start";
+    mark last "mark-end"
+  | (path, (first, _)) :: _, (_, (last, kind)) :: _ ->
+    (* Above the line it starts, or the comment on that *)
+    begin match assoc comments_index path ctx.line_comments with
+      | Some comment -> mark comment "mark-above"
+      | None ->
+        Js.Opt.iter (Js.Unsafe.meth_call first "closest" [|Js.Unsafe.inject (Js.string ".line")|])
+          (fun line -> mark line "mark-above")
+    end;
+    if kind <> `Last then mark last "mark-below"
+  | _ -> ()
 
 (* The completions matching what's typed in place of a node, as a menu under
-   it, with the one picked out highlighted, and how many more there are *)
-let draw_completions (editor : Dom_html.element Js.t) (p : prompt) options (under : Dom_html.element Js.t) choose =
+   it, in its [anchor], with the one picked out highlighted, and how many
+   more there are *)
+let draw_completions (anchor : Dom_html.element Js.t) (p : prompt) options choose =
   match options with
   | [] -> ()
   | options ->
-    let box = under##getBoundingClientRect in
     let el = Dom_html.createDiv doc in
     el##.className := Js.string "menu completions";
-    el##.style##.top := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.bottom));
-    el##.style##.left := Js.string (Printf.sprintf "%gpx" (Js.to_float box##.left));
     List.iteri (fun i c ->
         let item = Dom_html.createDiv doc in
         item##.className := Js.string (if i = p.choice then "choice picked" else "choice");
@@ -4409,7 +4419,7 @@ let draw_completions (editor : Dom_html.element Js.t) (p : prompt) options (unde
       Dom.appendChild item (text (Printf.sprintf "%d more, which typing narrows down" more));
       Dom.appendChild el item
     end;
-    Dom.appendChild editor el
+    Dom.appendChild anchor el
 
 (* What can be chosen to type where the input is, from what the program's
    checked finds at its hole *)
@@ -4500,15 +4510,10 @@ and draw_now st =
   | _ -> draw_whole st
 
 and draw_selection st d =
-  let editor = Dom_html.getElementById "editor" in
   let selected = if shows_cursor st then selection st else [] in
   let ctx = {d.ctx with selected} in
   mark_selection st ctx;
-  let marks = editor##querySelectorAll (Js.string ".row-mark") in
-  for i = 0 to marks##.length - 1 do
-    Js.Opt.iter (marks##item i) (fun m -> Js.Opt.iter m##.parentNode (fun parent -> Dom.removeChild parent m))
-  done;
-  draw_row_marks ctx editor;
+  draw_row_marks ctx;
   last_drawn := Some {d with ctx; was_cursor = st.cursor};
   (Dom_html.getElementById "output")##.textContent :=
     Js.some (Js.string (String.concat "\n" (List.filter (( <> ) "") [prelude_error; st.message])));
@@ -4532,8 +4537,9 @@ and draw_whole st = timed "draw" @@ fun () ->
   let editor = Dom_html.getElementById "editor" in
   (* An input for arguments being typed in stays focused *)
   let focused = focused_arguments () in
+  (* While what's drawn again is still in the page, to be found *)
+  clear_menus ();
   editor##.innerHTML := Js.string "";
-  (Dom_html.getElementById "result-menu")##.innerHTML := Js.string "";
   slot_elements := [];
   Paths.reset slot_shown;
   (* The rest of a chain can't be selected, so its first line is *)
@@ -4587,9 +4593,9 @@ and draw_whole st = timed "draw" @@ fun () ->
   if typed_after st [] then begin
     ctx.placed <- true;
     Dom.appendChild first (text " ");
-    Dom.appendChild first st.area
+    Dom.appendChild first st.typing
   end;
-  if st.replacing <> None && not ctx.placed then Dom.appendChild first st.area;
+  if st.replacing <> None && not ctx.placed then Dom.appendChild first st.typing;
   List.iter (fun notice -> Dom.appendChild editor (problem_block false notice)) (List.rev !pending);
   (* What a call returns is shown in its slot if its body's last expression
      is on the same line *)
@@ -4650,7 +4656,7 @@ and draw_whole st = timed "draw" @@ fun () ->
   link_line_comments st ctx;
   !after_draw ();
   draw_result st a;
-  draw_row_marks ctx editor;
+  draw_row_marks ctx;
   last_drawn := Some {analysed = a; ctx; was_cursor = st.cursor; found_problems = values.problems; was_tab = !tab;
                       was_arguments = st.arguments; was_picked = st.picked;
                       plain = st.replacing = None && st.menu = None;
@@ -4659,17 +4665,14 @@ and draw_whole st = timed "draw" @@ fun () ->
   (* What can be chosen to type in place of a node, or for a call's arguments *)
   begin match st.replacing, st.arguments with
     | Some r, _ when not r.comment ->
-      draw_completions editor r.prompt (options r) st.area (fun c ->
+      draw_completions st.typing r.prompt (options r) (fun c ->
           read_text st r;
           choose_completion r.prompt c;
           relive st r;
           !redraw ())
     | _, Some (key, a) ->
       Option.iter (fun (input : Dom_html.inputElement Js.t) ->
-          (* Under an input in a tab other than the source, in that tab's
-             pane, which values filling in don't draw again *)
-          let pane = if !tab = Source_tab then editor else Dom_html.getElementById "result-menu" in
-          draw_completions pane a.typed (matching a.typed) (input :> Dom_html.element Js.t) (fun c ->
+          draw_completions (anchor_of input) a.typed (matching a.typed) (fun c ->
               choose_completion a.typed c;
               input##.value := Js.string a.typed.text;
               input##setSelectionRange a.typed.anchor a.typed.caret;
@@ -4689,12 +4692,8 @@ let draw_typed st (r : replacing) =
   match !last_drawn, !analysis with
   | Some {was_typed = Some (where, grouped); _}, Some a when where = placement r && grouped = r.grouped && not r.comment ->
     refresh_completions st a.holes r;
-    let editor = Dom_html.getElementById "editor" in
-    let menus = editor##querySelectorAll (Js.string ".menu.completions") in
-    for i = 0 to menus##.length - 1 do
-      Js.Opt.iter (menus##item i) (fun m -> Js.Opt.iter m##.parentNode (fun parent -> Dom.removeChild parent m))
-    done;
-    draw_completions editor r.prompt (options r) st.area (fun c ->
+    clear_menus ();
+    draw_completions st.typing r.prompt (options r) (fun c ->
         read_text st r;
         choose_completion r.prompt c;
         relive st r;
@@ -5233,7 +5232,9 @@ let () =
   area##.className := Js.string "cell";
   area##setAttribute (Js.string "contenteditable") (Js.string "plaintext-only");
   area##setAttribute (Js.string "spellcheck") (Js.string "false");
-  let st = {doc = program; cursor = []; anchor = None; active = true; picked = None; arguments = None; drawing = false; replacing = None; message; undo = []; area; menu = None} in
+  let typing = anchor () in
+  Dom.appendChild typing area;
+  let st = {doc = program; cursor = []; anchor = None; active = true; picked = None; arguments = None; drawing = false; replacing = None; message; undo = []; area; typing; menu = None} in
   redraw := (fun () -> draw st);
   arguments_changed := (fun () -> analysis := None; draw st);
   let composing ev = Js.to_bool (Js.Unsafe.coerce ev)##.isComposing in
@@ -5310,8 +5311,10 @@ let () =
                    draw_programs st;
                  Js._true))
             Js._false);
-  (* Which values fit beside the program depends on how wide it is *)
-  Dom_html.window##.onresize := Dom_html.handler (fun _ -> last_drawn := None; forget_drawn (); draw st; Js._true);
+  (* Drawing it all anew, to compare with drawing again, which reuses
+     what it can *)
+  if profiling then
+    Js.Unsafe.set Dom_html.window "muDrawAnew" (Js.wrap_callback (fun () -> last_drawn := None; forget_drawn (); draw st));
   let inside = Dom_html.handler (fun ev -> Dom_html.stopPropagation ev; Js._true) in
   area##.onclick := inside;
   area##.ondblclick := inside;
