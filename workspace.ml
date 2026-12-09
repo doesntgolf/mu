@@ -778,23 +778,6 @@ let imported = files ()
 (* The prelude, with what a program imports from the files in scope too *)
 let linked (located : path Expr.untyped) = link prelude (fun hash -> get_item (file_key hash)) imported located
 
-(* Names that refer to files, which can be made to refer to others, in
-   order by name *)
-type reference = {ref_name : string; hash : string}
-
-let refs_key = "mu-refs"
-
-let refs () =
-  List.filter_map (fun get ->
-      match get "label", get "hash" with
-      | Some ref_name, Some hash -> Some {ref_name; hash}
-      | _ -> None)
-    (read_entries refs_key)
-
-let save_refs refs =
-  let refs = List.sort (fun a b -> compare a.ref_name b.ref_name) refs in
-  write_entries refs_key (List.map (fun r -> ["label", Some r.ref_name; "hash", Some r.hash]) refs)
-
 (* Buffers: programs being written, which can change, in the order they were
    made, each with a name, and the file it was last saved as or copied from,
    if any. Each one's text is saved apart, so saving one doesn't write the
@@ -822,10 +805,85 @@ let opened = ref (In_buffer "")
 let open_key = "mu-program-open"
 let key_of = function In_buffer id -> "buffer:" ^ id | In_file hash -> "file:" ^ hash | In_prelude -> "prelude"
 
-(* A new buffer's id, which no other has *)
+let now () = Js.to_float (new%js Js.date_now)##getTime
+
+(* A new buffer's or name's id, which no other has *)
 let fresh_id () =
   Random.self_init ();
-  Printf.sprintf "%.0f-%06x" (Js.to_float (new%js Js.date_now)##getTime) (Random.bits () land 0xffffff)
+  Printf.sprintf "%.0f-%06x" (now ()) (Random.bits () land 0xffffff)
+
+(* Names that refer to files, each with its history: its versions, newest
+   first, each the file it referred to from then on, and the file it was
+   saved from a copy of, if it was. The newest is the one it refers to. A
+   name has an id, so renaming it keeps its history, and removing it is a
+   version that refers to no file, so it can be restored. Each name's
+   history is saved apart, so a new version doesn't write the others'. *)
+type version = {file : string option; at : float; from : string option}
+type name = {name_id : string; called : string; versions : version list}
+
+let names_key = "mu-names"
+let history_key id = "mu-name-" ^ id
+
+let save_history id versions =
+  write_entries (history_key id) (List.map (fun v ->
+      ["file", v.file; "at", Some (Printf.sprintf "%.0f" v.at); "from", v.from]) versions)
+
+let save_names names = write_entries names_key (List.map (fun n -> ["id", Some n.name_id; "label", Some n.called]) names)
+
+(* Names were once only what they referred to, each a version to start *)
+let migrate_refs () =
+  if get_item names_key = None then begin
+    let at = now () in
+    save_names (List.filter_map (fun get ->
+        match get "label", get "hash" with
+        | Some label, Some hash ->
+          let name_id = fresh_id () in
+          save_history name_id [{file = Some hash; at; from = None}];
+          Some {name_id; called = label; versions = []}
+        | _ -> None)
+        (read_entries "mu-refs"));
+    remove_item "mu-refs"
+  end
+
+(* Every name, removed or not, in order by name *)
+let names () =
+  migrate_refs ();
+  List.filter_map (fun get ->
+      match get "id", get "label" with
+      | Some name_id, Some label ->
+        let versions = List.filter_map (fun get ->
+            Option.map (fun at -> {file = get "file"; at; from = get "from"}) (Option.bind (get "at") float_of_string_opt))
+            (read_entries (history_key name_id))
+        in
+        Some {name_id; called = label; versions}
+      | _ -> None)
+    (read_entries names_key)
+  |> List.sort (fun a b -> compare a.called b.called)
+
+(* The file a name refers to, unless it's been removed *)
+let current n = match n.versions with v :: _ -> v.file | [] -> None
+
+(* [n] made to refer to [file], or to none, as a new version *)
+let point n ?from file = save_history n.name_id ({file; at = now (); from} :: n.versions)
+
+let add_name label ?from file =
+  let name_id = fresh_id () in
+  save_history name_id [{file = Some file; at = now (); from}];
+  save_names ({name_id; called = label; versions = []} :: names ())
+
+(* Each name a file is a version of, with its newest version that is,
+   numbered from the first, and whether that's the name's newest *)
+let versions_of hash =
+  List.filter_map (fun n ->
+      Option.map (fun i -> n, List.length n.versions - i, i = 0)
+        (List.find_index (fun v -> v.file = Some hash) n.versions))
+    (names ())
+
+(* When a version was made, like "Dec 9 10:40" *)
+let when_of at =
+  let d = new%js Js.date_fromTimeValue (Js.float at) in
+  let months = [|"Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec"|] in
+  Printf.sprintf "%s %d %02d:%02d" months.(d##getMonth) d##getDate d##getHours d##getMinutes
 
 (* A new buffer's name, unlike the others' *)
 let fresh_name (buffers : buffer list) =
@@ -4166,7 +4224,7 @@ let switch st target =
   analysis := None
 
 (* A name being typed, for a buffer, by its id, or a file, by the name *)
-let renaming : [`Buffer of string | `Ref of string] option ref = ref None
+let renaming : [`Buffer of string | `Name of string] option ref = ref None
 
 (* A new buffer, made after the others, which is opened *)
 let new_buffer st ?name ?base source =
@@ -4182,7 +4240,7 @@ let new_buffer st ?name ?base source =
 let copy st =
   match !opened with
   | In_file hash ->
-    let name = match List.filter (fun r -> r.hash = hash) (refs ()) with [r] -> Some r.ref_name | _ -> None in
+    let name = match versions_of hash with (n, _, _) :: _ -> Some n.called | [] -> None in
     ignore (new_buffer st ?name ~base:hash (source_of !opened))
   | In_prelude -> ignore (new_buffer st ~name:"Prelude" (source_of !opened))
   | In_buffer _ -> ()
@@ -4199,15 +4257,25 @@ let save_file st =
     Option.iter (fun b ->
         let text = print untyped (root st) in
         let hash = hash_of text in
-        let all = refs () in
+        (* The name, if there's one, which a removed one is too *)
+        let n =
+          let all = List.filter (fun n -> n.called = b.name) (names ()) in
+          match List.find_opt (fun n -> current n <> None) all with
+          | Some n -> Some n
+          | None -> List.nth_opt all 0
+        in
         let other =
-          match List.find_opt (fun r -> r.ref_name = b.name) all with
-          | Some r -> r.hash <> hash && Some r.hash <> b.base
+          match Option.bind n current with
+          | Some file -> file <> hash && Some file <> b.base
           | None -> false
         in
         if not other || confirm ("\"" ^ b.name ^ "\" refers to another file. Make it refer to this one instead?") then begin
           if get_item (file_key hash) = None then set_item (file_key hash) text;
-          save_refs ({ref_name = b.name; hash} :: List.filter (fun r -> r.ref_name <> b.name) all);
+          begin match n with
+            | Some n when current n = Some hash -> ()
+            | Some n -> point n ?from:b.base (Some hash)
+            | None -> add_name b.name ?from:b.base hash
+          end;
           save_buffers (List.map (fun c -> if c.id = id then {c with base = Some hash} else c) (buffers ()))
         end)
       (List.find_opt (fun b -> b.id = id) (buffers ()))
@@ -4230,11 +4298,15 @@ let delete_buffer st id =
   remove_item (buffer_key id);
   Hashtbl.remove sessions (key_of (In_buffer id))
 
-(* A file's names, or if it has none, that *)
+(* A file's names, or the first it was a version of, or if it has none,
+   that *)
 let file_title hash =
-  match List.filter (fun r -> r.hash = hash) (refs ()) with
+  match versions_of hash with
   | [] -> "Unnamed file"
-  | names -> String.concat ", " (List.map (fun r -> r.ref_name) names)
+  | all ->
+    match List.filter (fun (_, _, newest) -> newest) all with
+    | [] -> let n, v, _ = List.hd all in Printf.sprintf "%s v%d" n.called v
+    | newest -> String.concat ", " (List.map (fun (n, _, _) -> n.called) newest)
 
 let button ?(classes = "") label =
   let b = Dom_html.createButton ~_type:(Js.string "button") doc in
@@ -4253,9 +4325,10 @@ let span classes s =
 (* The programs, beside the editor: the one open picked out, each opened by
    clicking it, renamed by double-clicking it, or deleted *)
 let rec draw_programs st =
-  let item (list : Dom_html.element Js.t) ~is_open ~name ?detail ~renamed ~on_open ~on_rename ?delete () =
+  let item (list : Dom_html.element Js.t) ?(classes = "") ?(hint = "Double-click to rename") ~is_open ~name ?detail ~renamed
+      ~on_open ~on_rename ?delete ?restore () =
     let item = Dom_html.createLi doc in
-    item##.className := Js.string (if is_open then "program open" else "program");
+    item##.className := Js.string ("program " ^ classes ^ if is_open then " open" else "");
     if renamed then begin
       let input = Dom_html.createInput doc in
       input##.className := Js.string "rename";
@@ -4287,7 +4360,7 @@ let rec draw_programs st =
       let open_button = button ~classes:"name" "" in
       Dom.appendChild open_button (span "label" name);
       Option.iter (fun d -> Dom.appendChild open_button (span "detail" d)) detail;
-      open_button##.title := Js.string "Double-click to rename";
+      open_button##.title := Js.string hint;
       if is_open then open_button##setAttribute (Js.string "aria-current") (Js.string "true");
       open_button##.onclick := Dom_html.handler (fun _ ->
           if not is_open then begin
@@ -4298,18 +4371,20 @@ let rec draw_programs st =
           Js._true);
       open_button##.ondblclick := Dom_html.handler (fun _ -> on_open (); draw_programs st; Js._true);
       Dom.appendChild item open_button;
-      Option.iter (fun (label, on_delete) ->
-          let remove = button ~classes:"delete" "×" in
-          remove##.title := Js.string label;
-          remove##setAttribute (Js.string "aria-label") (Js.string label);
-          remove##.onclick := Dom_html.handler (fun _ ->
-              if on_delete () then begin
-                draw_programs st;
-                !redraw ()
-              end;
-              Js._true);
-          Dom.appendChild item remove)
-        delete;
+      let action classes glyph (label, act) =
+        let b = button ~classes glyph in
+        b##.title := Js.string label;
+        b##setAttribute (Js.string "aria-label") (Js.string label);
+        b##.onclick := Dom_html.handler (fun _ ->
+            if act () then begin
+              draw_programs st;
+              !redraw ()
+            end;
+            Js._true);
+        Dom.appendChild item b
+      in
+      Option.iter (action "delete" "×") delete;
+      Option.iter (action "restore" "↶") restore;
       Dom.appendChild list item
     end
   in
@@ -4326,26 +4401,67 @@ let rec draw_programs st =
             confirm ("Delete the buffer \"" ^ b.name ^ "\"? This can't be undone.") && (delete_buffer st b.id; true))
         ())
     (buffers ());
-  List.iter (fun r ->
-      item file_list ~is_open:(!opened = In_file r.hash) ~name:r.ref_name ~detail:(short r.hash)
-        ~renamed:(!renaming = Some (`Ref r.ref_name))
+  let all = names () in
+  let live, removed = List.partition (fun n -> current n <> None) all in
+  let taken label n = List.exists (fun m -> m.called = label && m.name_id <> n.name_id) live in
+  let rename n label =
+    if taken label n then st.message <- "another file's named " ^ label
+    else save_names (List.map (fun m -> if m.name_id = n.name_id then {m with called = label} else m) all)
+  in
+  (* A name's versions are listed under it while one of them is open *)
+  let versions n =
+    let count = List.length n.versions in
+    let showing = List.exists (fun v -> match v.file with Some f -> !opened = In_file f | None -> false) n.versions in
+    if showing && count > 1 then
+      List.iteri (fun i v ->
+          let number = count - i in
+          match v.file with
+          | None ->
+            item file_list ~classes:"version removed" ~hint:("Removed " ^ when_of v.at) ~is_open:false
+              ~name:(Printf.sprintf "v%d" number) ~detail:"removed" ~renamed:false ~on_open:ignore ~on_rename:ignore ()
+          | Some file ->
+            (* Only the newest of a file's versions is picked out *)
+            let first = List.find_index (fun w -> w.file = Some file) n.versions = Some i in
+            item file_list ~classes:"version" ~hint:("File " ^ short file) ~is_open:(first && !opened = In_file file)
+              ~name:(Printf.sprintf "v%d" number) ~detail:(when_of v.at) ~renamed:false
+              ~on_open:(fun () -> switch st (In_file file)) ~on_rename:ignore
+              ?restore:(if i = 0 then None else Some ("Make " ^ n.called ^ " refer to this version again", fun () ->
+                  point n (Some file); true))
+              ())
+        n.versions
+  in
+  List.iter (fun n ->
+      let file = Option.get (current n) in
+      item file_list ~is_open:(!opened = In_file file) ~name:n.called ~detail:(short file)
+        ~renamed:(!renaming = Some (`Name n.name_id))
         ~on_open:(fun () ->
-            if !opened = In_file r.hash then renaming := Some (`Ref r.ref_name) else switch st (In_file r.hash))
-        ~on_rename:(fun ref_name ->
-            let all = refs () in
-            if ref_name <> r.ref_name && List.exists (fun q -> q.ref_name = ref_name) all then
-              st.message <- "another file's named " ^ ref_name
-            else save_refs (List.map (fun q -> if q.ref_name = r.ref_name then {q with ref_name} else q) all))
-        ~delete:("Remove the name " ^ r.ref_name, fun () ->
-            confirm ("Remove the name \"" ^ r.ref_name ^ "\"? The file it refers to is still saved, by its hash, though it isn't listed.")
-            && (save_refs (List.filter (fun q -> q.ref_name <> r.ref_name) (refs ())); true))
+            if !opened = In_file file then renaming := Some (`Name n.name_id) else switch st (In_file file))
+        ~on_rename:(rename n)
+        ~delete:("Remove the name " ^ n.called, fun () ->
+            confirm ("Remove the name \"" ^ n.called ^ "\"? Its files are still saved, and it can be restored.")
+            && (point n None; true))
+        ();
+      versions n)
+    live;
+  let removed_list = Dom_html.getElementById "removed-list" in
+  removed_list##.innerHTML := Js.string "";
+  List.iter (fun n ->
+      (* What it referred to last, which restoring it refers to again *)
+      let last = List.find_map (fun v -> v.file) n.versions in
+      item removed_list ~is_open:(Option.fold ~none:false ~some:(fun f -> !opened = In_file f) last) ~name:n.called
+        ?detail:(Option.map short last) ~renamed:false
+        ~on_open:(fun () -> Option.iter (fun f -> switch st (In_file f)) last) ~on_rename:ignore
+        ?restore:(Option.map (fun f -> "Restore the name " ^ n.called, fun () ->
+            if taken n.called n then (st.message <- "another file's named " ^ n.called ^ ", so rename it first"; true)
+            else (point n (Some f); true)) last)
         ())
-    (refs ());
+    removed;
+  (Dom_html.getElementById "removed")##.hidden := Js.bool (removed = []);
   let built_in = Dom_html.getElementById "built-in-list" in
   built_in##.innerHTML := Js.string "";
   item built_in ~is_open:(!opened = In_prelude) ~name:"Prelude" ~renamed:false
     ~on_open:(fun () -> if !opened <> In_prelude then switch st In_prelude) ~on_rename:ignore ();
-  (Dom_html.getElementById "no-files")##.hidden := Js.bool (refs () <> [])
+  (Dom_html.getElementById "no-files")##.hidden := Js.bool (live <> [])
 
 (* Above the program: what it is, and whether it can change. A buffer's
    saved as a file, and a file's copied into a buffer. *)
@@ -4360,6 +4476,19 @@ let draw_bar st =
       add (span "title" name);
       add (span "hash" (short hash));
       add (span "state" "File, which can't change");
+      (* An older version of a name, which refers to a newer one now *)
+      begin match versions_of hash with
+        | (n, v, false) :: _ when List.for_all (fun (_, _, newest) -> not newest) (versions_of hash) ->
+          let count = List.length n.versions in
+          add (span "state" (Printf.sprintf "v%d of %d" v count));
+          Option.iter (fun newest ->
+              let b = button ~classes:"action" ("Open v" ^ string_of_int count) in
+              b##.title := Js.string (n.called ^ " refers to it now");
+              b##.onclick := Dom_html.handler (fun _ -> switch st (In_file newest); draw_programs st; !redraw (); Js._true);
+              add b)
+            (current n)
+        | _ -> ()
+      end;
       let b = button ~classes:"action" "Edit a copy" in
       b##.title := Js.string "e";
       b##.onclick := Dom_html.handler (fun _ -> copy st; draw_programs st; !redraw (); Js._true);
@@ -4379,7 +4508,7 @@ let draw_bar st =
       let base = Option.bind b (fun b -> b.base) in
       let hash = hash_of (print untyped (root st)) in
       add (span "title" name);
-      let saved = base = Some hash && List.exists (fun r -> r.ref_name = name && r.hash = hash) (refs ()) in
+      let saved = base = Some hash && List.exists (fun n -> n.called = name && current n = Some hash) (names ()) in
       add (span "state" (match base with
           | None -> "Buffer, not saved as a file yet"
           | Some base when base = hash -> "Buffer, saved as file " ^ short base
@@ -4498,7 +4627,9 @@ let () =
             (Dom_html.handler (fun (ev : Dom_html.event Js.t) ->
                  (* A key of none is everything cleared *)
                  let key : Js.js_string Js.t Js.opt = Js.Unsafe.get ev "key" in
-                 if Js.Opt.case key (fun () -> true) (fun k -> List.mem (Js.to_string k) [buffers_key; refs_key])
+                 if Js.Opt.case key (fun () -> true) (fun k ->
+                     let k = Js.to_string k in
+                     List.mem k [buffers_key; names_key] || String.starts_with ~prefix:(history_key "") k)
                  && !renaming = None then
                    draw_programs st;
                  Js._true))

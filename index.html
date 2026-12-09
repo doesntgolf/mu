@@ -38,10 +38,17 @@
     .program .name { flex: 1; min-width: 0; display: flex; gap: 1ch; padding: 4px 8px; text-align: left; }
     .program .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .program .detail, #program-bar .hash { color: var(--dim); }
-    /* Deleting, shown for the program open, and the one the pointer's over */
-    .program .delete { flex: none; padding: 0 8px; color: var(--dim); visibility: hidden; }
-    .program:is(:hover, .open, :focus-within) .delete { visibility: visible; }
+    /* Deleting and restoring, shown for the program open, and the one the
+       pointer's over */
+    .program :is(.delete, .restore) { flex: none; padding: 0 8px; color: var(--dim); visibility: hidden; }
+    .program:is(:hover, .open, :focus-within) :is(.delete, .restore) { visibility: visible; }
     .program .delete:hover { color: var(--error); }
+    .program .restore:hover { color: var(--fg); }
+    /* A name's versions, under it */
+    .program.version { margin-left: 2ch; font-size: 13px; }
+    .program.version .label { flex: none; }
+    .program.version.removed .name { cursor: default; color: var(--dim); }
+    #removed summary { padding: 0 8px 4px; color: var(--dim); }
     .program .rename { flex: 1; min-width: 0; margin: 2px 4px; padding: 1px 4px; font: inherit; color: var(--fg);
                        background: var(--bg); border: 1px solid var(--mark); border-radius: 4px; outline: none; }
     #programs .help { margin: 12px 8px 0; font-size: 12px; }
@@ -55,7 +62,7 @@
       #programs section + section { margin-top: 8px; }
       #programs header { padding: 0 8px 0 0; gap: 8px; }
       .program { max-width: 100%; }
-      .program:not(.open) .delete { display: none; }
+      .program:not(.open) :is(.delete, .restore) { display: none; }
       #programs .help { display: none; }
       #programs #no-files:not([hidden]) { display: block; margin: 0; }
       main { padding-top: 16px; }
@@ -239,6 +246,12 @@
       <ul id="file-list" class="program-list"></ul>
       <p id="no-files" class="help">None yet. A buffer saved as a file is listed here.</p>
     </section>
+    <section id="removed" hidden>
+      <details>
+        <summary>Removed names</summary>
+        <ul id="removed-list" class="program-list"></ul>
+      </details>
+    </section>
     <section>
       <header><h2>Built in</h2></header>
       <ul id="built-in-list" class="program-list"></ul>
@@ -246,8 +259,10 @@
     <p class="help">
       Buffers can change, and are kept in this browser as they do. A file can't: it's known by the
       hash of what's in it, and a name refers to it, which saving a buffer as a file makes refer to the
-      new one. A file's copied into a buffer to change it. Double-click a name to rename it. The
-      prelude, whose fields are in scope in every program, can't change either.
+      new one. A name keeps the files it's referred to as its versions, listed under it while one's
+      open, and any can be made its newest again with ↶, as a removed name can be restored. A file's
+      copied into a buffer to change it. Double-click a name to rename it. The prelude, whose fields
+      are in scope in every program, can't change either.
     </p>
   </nav>
   <main>
