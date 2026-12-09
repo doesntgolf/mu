@@ -1,2 +1,2 @@
-; Each iteration's abstract types are its own, so they can't be in the layer
+; Each layer's abstract types are its existentials
 corecur go(x = #a) do (let y = abstract T in the T x in {head = y, tail = go x})

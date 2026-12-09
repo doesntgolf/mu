@@ -281,9 +281,9 @@ body can't look at what it's yet to make, which would never end: in
 error. A layer folded around what it's yet to make is yet to be made too, so one
 iteration can make several layers, as in `{head = 1, tail = ~{head = 2, tail = from n}}`.
 On the way out, the index becomes absent, since the codata is then all there to look at.
-Like `recur`'s, the index can't escape, nor can the abstract types each iteration
-introduces. But unlike `recur`'s, it can be anywhere in the body, even in the seeds, since
-what has it can only be passed along, never made to give anything.
+Like `recur`'s, the index can't escape. But unlike `recur`'s, it can be anywhere in the
+body, even in the seeds, since what has it can only be passed along, never made to give
+anything.
 
 As with `recur`, it's what the index allows that lets ordinary functions help. A
 function that only builds codata, like `cons x s = ~{head = x, tail = s}`, is
@@ -314,6 +314,29 @@ Codata and inductive data can be nested: a stream processor,
 `corec 'x. rec 'y. [#get ('a -> 'y), #put ('b, 'x)]`, reads finitely many inputs before
 each output, which a `corecur` that runs it on a stream can find with a `recur` over the
 `#get`s.
+
+A layer of codata is made by running the body, as a function's result is by running its
+body, so the abstract types the body introduces, by `abstract` or by calling functions with
+existential types, are the layer's existentials, as they'd be a function's. They're
+written before the layer, as in `corec 's. exists T. {head : T, tail : 's}`, and each
+unfold opens them, giving each a new abstract type, as an application does. So a stream's
+layers can each be a different implementation of the same interface:
+
+```
+let shapes =
+  corecur go(n = 0) do
+    {head = abstract T in {state = the T n, area (the T m) = nat.mul m m}, tail = go (&#succ n)}
+in
+shapes [~{head = s, ..} -> s.area s.state]
+```
+
+Two unfolds of a layer give different types, even of the same layer, and an iteration's
+abstract types can't go on to the next in its seeds. Codata types are the same if they
+differ only in the names of their existentials, so different `corecur`s can make codata of
+the same type. As with functions, codata that's only unfolded, like a function's parameter,
+is inferred to have no existentials, so the prelude's `stream` functions don't take codata
+that has them; nor does `~e` make a layer with them, since it introduces no types of its
+own. Inductive data has no existentials, since rolling it runs nothing.
 
 The environment shows codata as far as it's been made, and a few layers further, making
 them if it must, and the rest as `…`.
@@ -353,8 +376,9 @@ function that's only applied within another, like `f` in `fun f x -> f x`, is
 inferred to have no existential quantifiers. So a function that creates an abstract type
 can't be passed to it - each of its applications would produce a different type.
 
-Each clause of a pattern match is generalized the same way, as if it were a function
-applied right away. The abstract types a clause introduces - by `abstract`, or by calling
+A layer of codata quantifies existentials the same way, opened by each unfold (see
+[Codata](#codata)). Each clause of a pattern match is generalized the same way, as if it
+were a function applied right away. The abstract types a clause introduces - by `abstract`, or by calling
 a function with existential types - become its existential quantifiers. The clauses'
 types must then be the same up to renaming them, and the match gives each a fresh
 abstract type, so the clauses can make values of different underlying types:

@@ -1,0 +1,1 @@
+the rec 'a. [#nil, #cons (rec 'b. [#succ 'b, #zero], 'a), ..] &#cons (4, &#cons (6, &#nil))

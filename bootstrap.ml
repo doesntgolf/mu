@@ -380,8 +380,12 @@ module Type = struct
      shared by every layer too: () when absent, and the Rigid of a `recur`
      while its subterms are recursed on, or of a `corecur` while what's
      below the layer it's making is yet to be. Codata, [co], is the greatest
-     fixed point, which may go on forever, rather than the least. *)
-  and recurs = {mutable body : t; index : t; co : bool}
+     fixed point, which may go on forever, rather than the least. Each
+     layer of codata is made by running a `corecur`'s body, so the abstract
+     types that makes are its existentials, written `exists t.` before the
+     body, and each unfold opens them afresh, as an application does a
+     function's. *)
+  and recurs = {mutable body : t; index : t; co : bool; mutable exists : abstract list}
 
   (* A cell of notations. A merged cell is part of another. A cell has a level
      like a type variable's, so the notations one use of a let-bound type
@@ -466,7 +470,7 @@ module Type = struct
 
   (* A recursive type, whose body is made given the type itself *)
   let recursive ?notations ?(co = false) index body =
-    let r = {body = unit (); index; co} in
+    let r = {body = unit (); index; co; exists = []} in
     let ty = make ?notations (Recurs r) in
     r.body <- body ty;
     ty
@@ -769,6 +773,8 @@ module Type = struct
             | _ -> ()
           end;
           add (Printf.sprintf " %s. " name);
+          if r.exists <> [] then
+            add (Printf.sprintf "exists %s. " (String.concat ", " (List.map (fun abs -> abs.name) r.exists)));
           go r.body;
           recs := outer
 
@@ -892,11 +898,14 @@ module Type = struct
      variables and abstract types, and [notes] for the copies' notes, which
      are shared by default. Types copied by one [copy leaf] share their
      copies of recursive types. *)
-  let copy ?(notes = Fun.id) leaf =
+  let copy ?(notes = Fun.id) ?(index = Fun.id) leaf =
     let recs = ref [] in
     let rec go ty =
       let ty = prune ty in
       let like shape = {shape; notes = notes ty.notes} in
+      match leaf ty with
+      | Some ty -> ty
+      | None ->
       match ty.shape with
       | Record r -> like (Record (row r))
       | Variant r -> like (Variant (row r))
@@ -907,17 +916,14 @@ module Type = struct
         begin match List.assq_opt r !recs with
           | Some copy -> copy
           | None ->
-            let r' = {r with index = go r.index} in
+            let r' = {r with index = index (go r.index)} in
             let copy = like (Recurs r') in
             recs := (r, copy) :: !recs;
             r'.body <- go r.body;
             copy
         end
-      | shape ->
-        match leaf ty, shape with
-        | Some ty, _ -> ty
-        | None, Rigid r -> like (Rigid {r with view = go r.view})
-        | None, _ -> ty
+      | Rigid r -> like (Rigid {r with view = go r.view})
+      | _ -> ty
     and row {fields; rest} =
       {fields = List.map (fun (name, ty) -> name, go ty) fields; rest = Option.map go rest}
     in
@@ -971,13 +977,13 @@ module Type = struct
     with Exit -> copy ~notes:copy_notes generic_var ty
 
   (* The abstract types in a type, other than those quantified by a function
-     type within it *)
+     type or codata within it *)
   let abstracts ty =
     let found = ref [] and bound = ref [] in
     iter (fun ty ->
         match ty.shape with
         | Rigid {abs; _} when not (List.memq abs !found) -> found := !found @ [abs]
-        | Function fn -> bound := fn.exists @ !bound
+        | Function {exists; _} | Recurs {exists; _} -> bound := exists @ !bound
         | _ -> ())
       ty;
     List.filter (fun abs -> not (List.memq abs !bound)) !found
@@ -1026,6 +1032,25 @@ module Type = struct
       in
       {ty with shape = Function {fn with exists = []; output = output fn.output}}
     | _ -> ty
+
+  (* A layer of the codata [ty], [r], as an unfold sees it: each of its
+     existentials gets a fresh abstract type, as at an application, while
+     what's below the layer keeps its own *)
+  let open_layer ty r =
+    if r.exists = [] then r.body
+    else
+      let fresh_for = memo () in
+      let rec layer t =
+        copy (fun t ->
+            match t.shape with
+            | Recurs r' when r' == r -> Some ty
+            | Rigid x when List.memq x.abs r.exists ->
+              let abs = fresh_for x.abs.id (fun () -> abstract x.abs.name x.abs.repr) in
+              Some {t with shape = Rigid {abs; view = layer x.view}}
+            | _ -> None)
+          t
+      in
+      layer r.body
 
   (* Undoes the changes made by the current unification, so a failed one
      leaves types as they were *)
@@ -1129,8 +1154,15 @@ module Type = struct
         | Recurs r1, Recurs r2 ->
           if r1 != r2 && not (List.exists (fun (x, y) -> x == r1 && y == r2) !seen) then begin
             seen := (r1, r2) :: !seen;
+            if List.compare_lengths r1.exists r2.exists <> 0 then
+              raise (Fail "codata with different numbers of existential types");
             (try go r1.index r2.index with Fail _ -> mismatch a b);
-            go r1.body r2.body
+            let outer = !renamed and outer_binders = !binders in
+            if not (List.for_all (fun abs -> List.memq abs r2.exists) r1.exists) then
+              binders := (r1.exists, r2.exists) :: outer_binders;
+            go r1.body r2.body;
+            renamed := outer;
+            binders := outer_binders
           end
         | Rigid r1, Rigid r2 when r1.abs == r2.abs -> go r1.view r2.view
         (* Renamed existentials are compared by their parameters, so their
@@ -1913,10 +1945,10 @@ module Type = struct
   let found expected ty problem = first problem (fun () -> expect expected ty)
 
   (* A copy of a type with fresh variables in place of its own, sharing a
-     copy for each *)
-  let refresh () =
+     copy for each, and with [index] given each recursive type's index *)
+  let refresh ?index () =
     let fresh_for = memo () in
-    copy (fun ty ->
+    copy ?index (fun ty ->
         match ty.shape with
         | Var {contents = Unbound u} -> Some (fresh_for u.id fresh)
         | _ -> None)
@@ -1975,7 +2007,14 @@ module Type = struct
       end
 
     (* Only codata that's all there, with its index absent, can be
-       unfolded *)
+       unfolded. Its layer's existentials, if it's known to have any, are
+       opened, each to a new abstract type. *)
+    | Unfold q when (match (prune expected).shape with Recurs {co = true; exists = _ :: _; _} -> true | _ -> false) ->
+      let ty = prune expected in
+      let r = match ty.shape with Recurs r -> r | _ -> assert false in
+      let problem = expect (unit ()) r.index in
+      node (Unfold (pattern scope binds (open_layer ty r) q)) ty problem
+
     | Unfold q ->
       let body = fresh () in
       let ty = recursive ~co:true (unit ()) (fun _ -> body) in
@@ -2324,6 +2363,13 @@ module Type = struct
       let acc_tys = List.map fst accs and accs = List.map snd accs in
       let index = abstract name (unit ()) in
       let layer = recursive (make (Rigid {abs = index; view = unit ()})) (fun _ -> root_ty) in
+      (* What's known of e's type already is known in body too, like which
+         of its functions have existential types. It's a copy, with fresh
+         variables for what isn't known, so body can't unify the index with
+         them, and fresh indices, since which of its recursive types are
+         subterms is up to body. *)
+      if (match (prune input_ty).shape with Recurs r -> not r.co | _ -> false) then
+        ignore (expect layer (refresh ~index:(fun _ -> fresh ()) () input_ty));
       let output = fresh () in
       let curried inputs = List.fold_right func inputs output in
       let continue_ty = curried (layer :: acc_tys) in
@@ -2358,9 +2404,11 @@ module Type = struct
 
        The index can be anywhere within body, even in the seeds, since
        what has it can only be passed along: it's never made to give
-       anything. As in a `recur`, it can't escape, nor can the abstract
-       types each iteration introduces. The seeds are checked a function
-       level deeper, like a `recur`'s accumulators. *)
+       anything. As in a `recur`, it can't escape. The abstract types each
+       iteration introduces can't go on to the next in its seeds, but they
+       can be in the layer it makes, whose existentials they become, like a
+       function's. The seeds are checked a function level deeper, like a
+       `recur`'s accumulators. *)
     | Corecur {name; seeds; body} ->
       let level = !fun_level + 1 in
       fun_level := level;
@@ -2383,13 +2431,20 @@ module Type = struct
       let body = check inner layer body in
       reindex scope "^" corecursion;
       decr fun_level;
+      let made abs = abs.id > counter in
       let problem =
         if index.fun_level < level then Some (Index_escapes {name; co = true})
         else
-          List.find_opt (fun abs -> abs.id > counter) (abstracts continue_ty)
+          (* In the seeds, or anywhere outside *)
+          List.find_opt made (abstracts (tuple seed_tys))
+          |> Option.fold ~some:Option.some ~none:(List.find_opt (fun abs -> made abs && abs.fun_level < level) (abstracts layer))
           |> Option.map (fun abs -> Escapes_recursion abs.name)
       in
       let ty = copy (fun ty -> match ty.shape with Rigid x when x.abs == index -> Some (unit ()) | _ -> None) unmade in
+      begin match ty.shape with
+        | Recurs r -> r.exists <- List.filter made (abstracts r.body)
+        | _ -> assert false
+      end;
       node (Corecur {name; seeds; body}) ty (found expected ty problem)
 
   (* The field [name] of the innermost `with`'s builder, a fresh instance of

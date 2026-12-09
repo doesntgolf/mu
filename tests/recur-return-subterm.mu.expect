@@ -1,1 +1,1 @@
-the [#none, #some (rec 'a. [#nil, #cons ([#b, #a, #c, ..], 'a)]), ..] #some (&#cons (#c, &#nil))
+the [#none, #some (rec _. [#cons ([#b, #a, #c, ..'a], rec _. [#cons ([#c, #b, #a, ..'a], rec _. [#nil, #cons ([#c, #b, #a, ..'a], rec 'b. [#nil, #cons ([#c, #b, #a, ..'a], 'b)])]), #nil]), #nil]), ..] #some (&#cons (#c, &#nil))
