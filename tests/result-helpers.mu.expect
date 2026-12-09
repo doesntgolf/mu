@@ -1,0 +1,1 @@
+the ([#ok (rec 'a. [#succ 'a, #zero]), ..], [#ok *, #none, ..], rec 'b. [#succ 'b, #zero], [#ok [#fallback, ..], ..], [#ok (rec 'c. [#nil, #cons ([#a, #b, ..], 'c), ..]), ..], [#ok (rec 'd. [#nil, #cons ([#a, ..], 'd), ..]), #bad, #worse, ..]) (#ok 2, #none, 0, #ok #fallback, #ok (&#cons (#a, &#cons (#b, &#nil))), #bad)

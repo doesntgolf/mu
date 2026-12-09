@@ -1,0 +1,1 @@
+the (rec 'a. [#cons ([#c, #b, #a, ..], 'a), #nil, ..], rec 'b. [#succ 'b, #zero], ([#c, #b, #a, #d, #none, ..'c], rec 'd. [#cons ([#d, #c, #b, #a, #none, ..'c], 'd), #nil, ..]), [#ok ('e, Queue('e)), #none, ..]) (&#cons (#a, &#cons (#b, &#cons (#c, &#nil))), 3, (#a, &#cons (#b, &#cons (#c, &#cons (#d, &#nil)))), #none)

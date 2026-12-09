@@ -1,0 +1,1 @@
+the ([#ok (rec 'a. [#succ 'a, #zero]), #none, ..], rec 'b. [#nil, #cons ((Text, rec 'c. [#succ 'c, #zero]), 'b), ..]) (#ok 5, &#cons (("ada", 5), &#cons (("bo", 3), &#nil)))

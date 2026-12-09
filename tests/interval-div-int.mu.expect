@@ -1,0 +1,1 @@
+line 2, column 33: cannot unify [#neg (rec 'a. [#succ 'a, #one]), #zero, #pos (rec 'b. [#succ 'b, #one])] with Rational

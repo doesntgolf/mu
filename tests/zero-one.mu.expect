@@ -1,0 +1,1 @@
+the (rec 'a. [#succ 'a, #zero], rec 'b. [#succ 'b, #zero], rec 'c. [#succ 'c, #zero], [#neg (rec 'd. [#succ 'd, #one]), #zero, #pos (rec 'e. [#succ 'e, #one])], [#neg (rec 'f. [#succ 'f, #one]), #zero, #pos (rec 'g. [#succ 'g, #one])], rec 'h. [#succ 'h, #one], [#true, #false, ..]) (0, 1, 3, 0, 1, 1, #true)

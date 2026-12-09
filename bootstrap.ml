@@ -3397,9 +3397,16 @@ module Runtime : sig
      whose variables known before running are those of an environment.
      Gives their values, and where a notation reads one as something other
      than #ok. *)
+  (* The variables notations are in, with their values, by the types
+     they're bound with *)
+  type bindings
+  val bindings : 'loc literals -> bindings
+  val no_bindings : bindings
+  (* Given [bindings] from elsewhere, like the prelude's own, its values
+     are shown in the notations their literals were read by there too *)
   val read :
-    ?cache:'loc cache -> (string * Type.t) list -> (string * value) list -> 'loc Type.expr ->
-    ('loc literals * ('loc * Type.error) list) result
+    ?cache:'loc cache -> ?bindings:bindings -> (string * Type.t) list -> (string * value) list ->
+    'loc Type.expr -> ('loc literals * ('loc * Type.error) list) result
   (* A record's field, which is a hole if the record is *)
   val field : value -> string -> value
   (* What isn't known, like the value of a hole *)
@@ -4017,9 +4024,16 @@ end = struct
      each with the rest of finding its value, which is only found if a
      notation needs it, and once. Then the patterns with literals read are
      checked, as checking would have if they'd been known. *)
-  let read ?cache vars env (program : _ Type.expr) =
+  type bindings = (Type.t * (unit -> value result)) list
+  let bindings literals = literals.bindings
+  let no_bindings = []
+
+  let read ?cache ?(bindings = []) vars env (program : _ Type.expr) =
     let known = List.map (fun (name, value) -> name, fun () -> Done value) env in
-    let bindings = List.filter_map (fun (name, ty) -> Option.map (fun value -> ty, value) (List.assoc_opt name known)) vars in
+    let bindings =
+      List.filter_map (fun (name, ty) -> Option.map (fun value -> ty, value) (List.assoc_opt name known)) vars
+      @ bindings
+    in
     let literals = {values = Hashtbl.create 8; patterns = Hashtbl.create 8; bindings} and problems = ref [] in
     let problem loc p = problems := (loc, p) :: !problems in
     let once find =
@@ -4135,7 +4149,11 @@ end
 
 (* The names in scope in every program, with their types and values: the
    fields of the prelude, which must be a record *)
-type prelude = {vars : (string * Type.t) list; env : (string * Runtime.value) list}
+type prelude = {
+  vars : (string * Type.t) list;
+  env : (string * Runtime.value) list;
+  bindings : Runtime.bindings; (* its own notations' variables, for showing its values *)
+}
 
 (* Checks a program, with its type errors as they're found *)
 let check ?vars ?holes e =
@@ -4172,7 +4190,8 @@ let load_prelude source =
     | (literals, []), Record row ->
       let fields = Type.members `Record row in
       let value = Runtime.finish (Runtime.eval ~cache ~literals [] expr) in
-      Ok {vars = fields; env = List.map (fun (name, _) -> name, Runtime.field value name) fields}
+      Ok {vars = fields; env = List.map (fun (name, _) -> name, Runtime.field value name) fields;
+          bindings = Runtime.bindings literals}
     | _ -> Error ("the prelude must be a record, but it's a " ^ Type.show expr.ty)
 
 (* Runs a program, once it's checked and its literals are read *)
@@ -4182,7 +4201,7 @@ let run prelude code =
   | _, (_ :: _ as errors) -> Error (describe_errors code errors)
   | e, [] ->
     let cache = once () in
-    match Runtime.finish (Runtime.read ~cache prelude.vars prelude.env e) with
+    match Runtime.finish (Runtime.read ~cache ~bindings:prelude.bindings prelude.vars prelude.env e) with
     | _, (_ :: _ as errors) -> Error (describe_errors code errors)
     | literals, [] ->
       let value = Runtime.finish (Runtime.eval ~cache ~literals prelude.env e) in

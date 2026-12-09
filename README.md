@@ -424,6 +424,46 @@ a function takes what it depends on as an ordinary argument, often a record of f
 every dependency is written where it's given: `let sort compare xs = ...` is applied as
 `sort nat.compare xs`.
 
+The prelude's types that have an order have a `compare`, which says whether one value is
+`#less` than, `#equal` to, or `#greater` than another, and an `equal`, which says `#true` or
+`#false`: `nat`, `positive`, `int`, `rational`, `byte`, `bytes`, which are in order by their
+bytes, and `utf8`, whose text is too, which is by its characters' code points. Lists,
+maps, and sets have them too, given their items' `compare` or `equal`, where they need them.
+`bool` has them too, with `#false` first, as well as `not`, `and`, `or` and `xor`.
+
+An order is a record with a `compare`, like `nat`, which is what `map`, `set` and `range`
+take. The prelude's `ordering` has `min` and `max`, given an order, as in
+`ordering.min nat 3 5`, and `clamp`, which keeps a value between two others. It makes new
+orders, each with an `equal` too: `reverse`, the other way, `on f`, by what `f` gives, and
+`pair`, in order by the first of a pair, and then the second, so `set (ordering.reverse
+nat)` has its greatest element first. Orderings themselves, `#less`, `#equal` and
+`#greater`, are in that order, with `ordering.compare`, and `flip` turns one around.
+
+`range` takes an order, and gives operations on ranges, `{lower, upper}`, from `lower` up
+to but not including `upper`: `make`, `is_empty`, which a range is if its upper isn't
+greater than its lower, `contains`, `intersect`, `overlaps`, `span`, the least range with
+all of both, `within`, and `equal`, under which every empty range is equal. A range is
+just a record, so it's shown as one: with `let r = range nat`,
+`r.intersect (r.make 1 5) (r.make 3 8)` is `{lower = 3, upper = 5}`.
+
+`nat`, `int` and `rational` have `zero` and `one`, and `positive` has `one`.
+
+`interval` is for interval arithmetic, on numbers like `int`'s or `rational`'s, which it's
+given, with their `compare`, `add`, `sub`, `mul`, `negate` and `zero`. An interval,
+`{lower, upper}`, has both its bounds in it, and what an operation gives for intervals has
+all that it could give for numbers in them, so a number known only to be between two others
+can be computed with, and what comes of it is known to be between two others too. That's
+only so if the numbers' operations are exact, as `int`'s and `rational`'s are: numbers
+that are rounded, like floating point ones, would need their bounds rounded outward. With
+`let iv = interval int`, there's `make`, from two bounds, whichever's lower, `point`,
+`add`, `sub`, `mul`, `negate`, `square`, `abs`, `width`, `contains`, `intersect`, which
+gives `#ok` or `#none`, `hull`, `within`, and `equal`. So `iv.mul (iv.make (-1) 2) (iv.make
+3 5)` is `{lower = -5, upper = 10}`. `square` is tighter than `mul a a`, since it knows
+it's the same number both times: `{lower = 0, upper = 4}` rather than `{lower = -2, upper =
+4}` for `-1` to `2`. `div` is given the numbers' `inverse` too, as rational has, as in
+`iv.div rational a b`, and gives `#zero_division` if `b` has zero in it, so `int`'s
+intervals, without an inverse, can be computed with but not divided.
+
 #### Maps and sets
 
 The prelude's `map` and `set` take a record with a `compare` function, like `nat`, which
@@ -440,7 +480,10 @@ is `(#ok #bo, &#cons ((2, #bo), &#nil))`. A map has `empty`, `add`, which replac
 value if it has one, `remove`, `find`, which gives `#ok v` or `#none`, so it works with the
 `result` builder, `mem`, `fold`, from the least key, `entries`, a list of pairs from the
 least key, and `size`. A set has `empty`, `add`, `remove`, `mem`, `fold`, `union`,
-`inter`, `diff`, `elements` and `size`. Each `map` gives a new abstract type,
+`inter`, `diff`, `elements` and `size`. A set also has `compare`, in order by its elements
+from the least, and `equal`, so `set (set nat)` is a set of sets of naturals, and a map has
+`equal`, given its values' `equal`, and `compare`, given theirs. Each `map` gives a new
+abstract type,
 `Map('k, 'v)`, so maps ordered by different `compare`s, or by the same one given twice,
 can't be mixed up, as with an OCaml functor.
 
@@ -449,6 +492,38 @@ gives back the way it went: each step's node, without the child it went into, an
 subtrees beside it, which are subterms leaving the `recur`. Then another `recur`, over that
 list, builds the tree back up, balancing it as it goes. (An insertion can also copy the way
 down in one `recur`, using `forget`.)
+
+#### Lists, streams, and queues
+
+The prelude's `list` works on lists, `rec 'l. [#cons ('a, 'l), #nil]`, from the first item:
+`fold`, from the first item, and `fold_right`, from the last, `map`, `append`, `concat`,
+`concat_map`, `reverse`, `length`, `filter`, `find`, `any`, `all`, `head` and `tail`, which
+give `#ok` or `#none`, `zip`, `take`, `drop`, `sort`, given a `compare`, which keeps items
+that are equal in the order they were, `equal` and `compare`. Predicates give `#true` or
+`#false`. A list is a builder too, where each bind goes on with each item, so its pures are
+each way it can go:
+
+```
+with list do
+let x <- &#cons (#a, &#cons (#b, &#nil)) in
+let y <- &#cons (1, &#cons (2, &#nil)) in
+pure (x, y)
+```
+
+is `(#a, 1)`, `(#a, 2)`, `(#b, 1)` and `(#b, 2)`. `sort` merges runs of items two at a time
+until there's one, from runs of one item each; there are fewer passes than items, which is
+what it recurses on.
+
+`stream` works on streams, `corec 's. {head : 'a, tail : 's}`: `iterate f x`, which is `x`,
+`f x`, `f (f x)` and so on, `unfold`, from a seed, `repeat`, `from`, the naturals from `n`,
+`head`, `tail`, `map`, `zip`, `interleave`, `take`, which gives a list, `drop` and `get`.
+
+`queue` is an abstract type of queues, `Queue('a)`, first in, first out: `empty`, `push`,
+onto the back, `pop`, which gives `#ok (x, rest)`, the front and the rest, or `#none`,
+`elements`, from the front, and `size`. It's two lists, one coming in, which `push` adds
+to, and one going out, which `pop` takes from, and which, once it runs out, is the one
+coming in, reversed, so each item is moved once, and each push and pop takes a constant
+time, on average.
 
 #### Package dependencies
 
@@ -477,7 +552,7 @@ let y <- lookup env #b in
 pure nat.add x y
 ```
 
-The prelude has one builder, `result`, for `#ok a` and whatever else stops the steps, like
+The prelude's `result` is a builder for `#ok a` and whatever else stops the steps, like
 `#none` or `#error e`, which is passed on as it is:
 `bind x k = x [#ok a -> k a, other -> other]`, where `other` can't be `#ok`, so `k` can
 change what `#ok` carries. Any record works as a builder, so long as it has the fields its binds and
@@ -492,7 +567,11 @@ let d <- recip n in    ; might be #error #divide_by_zero
 pure nat.add d d
 ```
 
-has type `[#ok nat, #error [#bad_digit, #divide_by_zero, ..], ..]`.
+has type `[#ok nat, #error [#bad_digit, #divide_by_zero, ..], ..]`. `result` also has
+`map f x`, which changes what's `#ok`, `default d x`, which is what's `#ok`, or else `d`,
+`or_else k x`, which is what's `#ok`, or else what `k` gives for what stopped it, and
+`all`, each of a list's `#ok` values, or else the first that isn't. A list is a builder
+too, above.
 
 The builder is bound like a `let`, so each bind and pure has its own instance of its type,
 as if its name were written there, and binds can be at different types. A builder that's a

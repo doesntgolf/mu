@@ -1,0 +1,1 @@
+the ([#true, #false, ..], [#equal, #less, #greater], rec 'a. [#succ 'a, #zero]) (#true, #greater, 1)

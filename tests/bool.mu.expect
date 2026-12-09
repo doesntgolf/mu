@@ -1,0 +1,1 @@
+the ([#false, #true, ..], [#false, ..], [#true, ..], [#false, #true], [#less, #greater, #equal, ..], [#true, #false, ..], rec 'a. [#nil, #cons ([#false, #true, ..], 'a), ..]) (#false, #false, #true, #false, #less, #true, &#cons (#false, &#cons (#true, &#nil)))

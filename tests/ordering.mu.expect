@@ -1,0 +1,1 @@
+the (rec 'a. [#succ 'a, #zero], rec 'b. [#succ 'b, #zero], rec 'c. [#succ 'c, #zero], rec 'd. [#succ 'd, #zero], [#greater, #equal, #less, ..], [#equal, #less, #greater, ..], [#less, #equal, #greater, ..]) (3, 5, 4, 2, #greater, #less, #less)

@@ -1,0 +1,1 @@
+the ([#true, #false, ..], [#less, #equal, #greater, ..], [#true, #false, ..], [#true, #false, ..], [#true, #false, ..], [#equal, #less, #greater, ..], [#equal, #less, #greater, ..], [#true, #false, ..], [#equal, #less, #greater, ..]) (#true, #less, #true, #false, #true, #less, #less, #true, #greater)

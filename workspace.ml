@@ -14,7 +14,7 @@ let doc = Dom_html.document
 let prelude, prelude_error =
   match load_prelude Prelude.source with
   | Ok prelude -> prelude, ""
-  | Error msg -> {vars = []; env = []}, msg
+  | Error msg -> {vars = []; env = []; bindings = Runtime.no_bindings}, msg
 
 let ( let* ) = Option.bind
 
@@ -2649,7 +2649,7 @@ let evaluation doc (program : path Type.expr) errors =
       | _ -> invalid_arg "made"
     in
     let cache = cache doc program (List.map fst type_errors) in
-    Runtime.after (Runtime.read ~cache prelude.vars prelude.env program) (fun (literals, unread) ->
+    Runtime.after (Runtime.read ~cache ~bindings:prelude.bindings prelude.vars prelude.env program) (fun (literals, unread) ->
         let problem =
           List.find_map (fun (p, problem) ->
               if is_prefix path p && not (List.mem (real p) errors || List.mem_assoc (real p) ev.problems)
@@ -2787,7 +2787,7 @@ let evaluation doc (program : path Type.expr) errors =
   (* The literals are read first, which is the first part of evaluating *)
   let cache = cache doc program errors in
   ev.rest <- Some (fun () ->
-      Runtime.after (Runtime.read ~cache prelude.vars prelude.env program) (fun (literals, unread) ->
+      Runtime.after (Runtime.read ~cache ~bindings:prelude.bindings prelude.vars prelude.env program) (fun (literals, unread) ->
           ev.problems <- List.map (fun (path, problem) -> path, Type.describe problem) unread;
           let top = {source = doc; program; cache; literals; real = Fun.id} in
           Runtime.after (go top prelude.env [] program ~ty:program.ty ~key:[]) (fun () ->
