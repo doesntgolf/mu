@@ -1,0 +1,1 @@
+line 5, column 7: cannot unify Fresh(rec 'a. [#succ 'a, #zero]) with Fresh(rec 'a. [#succ 'a, #zero]), a different abstract type

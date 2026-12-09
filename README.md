@@ -549,16 +549,30 @@ to, and one going out, which `pop` takes from, and which, once it runs out, is t
 coming in, reversed, so each item is moved once, and each push and pop takes a constant
 time, on average.
 
-#### Package dependencies
+### Imports
 
-A program, or a package, has dependencies of its own, a record, whose fields are written
-`@<label>`, anywhere in it. To directly rely on another package, the expression
-`import <hash> using <deps>` is used, where `<hash>` is the BLAKE3 hash of the file,
-and `<deps>` is an expression evaluating to a record, to pass as that package's
-dependencies. Externally, registries can be used as mappings from a petname to the BLAKE3
-hash representing a package. File trees form a local registry with file paths as petnames.
-For now, a program's dependencies are empty, so a `@<label>` is an error.
+A program is a file, known by the hash of its text: a BLAKE2b-256 hash, in hexadecimal.
+`import <hash>` is the value of the file with that hash, so `(import 3f2a…).double 21`
+calls a function another file gives. A file can't change, so neither can what it imports,
+and each import says exactly what it is. A file is checked and run once, however many
+import it, and what it gives is generalized, like a `let`'s definition, so each use has its
+own instance of its type. Its abstract types are the same in each import: a file is a
+constant, not a function, so importing it twice gives the same value. A function it
+gives that makes an abstract type makes a new one each time it's called, as any does.
 
+An import is known before running, so it can be a notation, as in
+`let bits = import 2478… in 1 using bits`. A file that's not there, isn't what its hash says,
+or has errors can't be imported, which is an error where it's imported, saying why.
+
+There are no dependencies a program is given, nor names of files within the language:
+names that refer to files, and which change to refer to newer ones, belong to the
+environment, which writes them as hashes when a program is saved. A project of several
+files is files importing each other, conventionally with one that imports the rest and
+gives what the project exports.
+
+The command-line interpreter imports files from a store, a directory with each file named
+`<hash>.mu`: the one given by `$MU_STORE`, or else `store` beside the program. `mu --save
+<file>` puts a file in it, and prints its hash.
 
 ### Builders
 
@@ -690,7 +704,7 @@ error, and says why only while it's selected.
 
 A notation is a variable, or a field within one, which must be known before the program
 runs: one bound outside any function's parameters, `recur`, match, or bind, whose definition
-uses only what's known before running, and not the program's dependencies. Numerals are read in a pass
+uses only what's known before running, like imports. Numerals are read in a pass
 of their own, after checking and before running, which finds the values of only the
 variables notations need. A numeral its notation reads as something other than `#ok` is an
 error, which says what it read it as.

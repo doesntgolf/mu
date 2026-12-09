@@ -164,7 +164,7 @@ module Expr = struct
     | Function of {params : 'p list; body : 'e}
     (* `f a b`, which is `(f a) b` *)
     | Apply of {f : 'e; args : 'e list}
-    | Dep of string (* `@name`, a field of the program's dependencies *)
+    | Import of string (* `import <hash>`, the value of the file with that hash *)
 
     | Var of string
     | Let of {
@@ -227,7 +227,7 @@ module Expr = struct
     | Match (x, clauses) -> Match (e x, List.map (fun (q, x) -> p q, e x) clauses)
     | Function {params; body} -> Function {params = List.map p params; body = e body}
     | Apply {f; args} -> Apply {f = e f; args = List.map e args}
-    | Dep name -> Dep name
+    | Import hash -> Import hash
     | Var name -> Var name
     | Let {pat; defn; body} -> Let {pat = p pat; defn = e defn; body = e body}
     | Roll x -> Roll (e x)
@@ -253,9 +253,14 @@ module Expr = struct
      It's a keyword, so it can't be written as a variable. *)
   let builder_name = "with"
 
+  (* What a program has imported is in its scope like a variable, by the
+     file's hash, under a name no variable can have *)
+  let import_name hash = "import " ^ hash
+  let is_import name = String.starts_with ~prefix:"import " name
+
   (* The variables free in an expression, given how to see the shapes of
-     expressions and patterns, with "@" if it uses dependencies, and
-     [builder_name] if it binds or pures outside any `with`.
+     expressions and patterns, with the [import_name] of each file it
+     imports, and [builder_name] if it binds or pures outside any `with`.
      [each] is given each subexpression's. *)
   let free ?(each = fun _ _ -> ()) shape pat_shape e =
     let union = List.fold_left (List.fold_left (fun acc v -> if List.mem v acc then acc else v :: acc)) [] in
@@ -266,7 +271,7 @@ module Expr = struct
       let vars =
         match shape e with
         | Var name -> [name]
-        | Dep _ -> ["@"]
+        | Import hash -> [import_name hash]
         | Literal n -> notation_uses n
         | Hole -> []
         | Tuple es -> all es
@@ -350,6 +355,7 @@ module Type = struct
        differ *)
     | Mismatch of {expected : t; found : t; why : string}
     | Unbound_variable of string
+    | Unimportable of {hash : string; why : string} (* a file that can't be imported, and why *)
     | Bound_twice of string
     | Or_binds (* the sides of an `or` bind different variables *)
     | Missing of string (* a value no pattern matches, written as a pattern *)
@@ -857,6 +863,7 @@ module Type = struct
   let describe = function
     | Mismatch {why; _} -> why
     | Unbound_variable name -> "unbound variable " ^ name
+    | Unimportable {hash; why} -> "can't import " ^ String.sub hash 0 8 ^ ": " ^ why
     | Bound_twice name -> name ^ " is bound twice"
     | Or_binds -> "both sides of `or` must bind the same variables"
     | Missing w -> "patterns are not exhaustive, missing " ^ w
@@ -1640,7 +1647,6 @@ module Type = struct
   type 'loc scope = {
     vars : (string * t) list;
     types : (string * t) list; (* names bound by `abstract` and `type` *)
-    deps : t; (* the program's dependencies *)
     consts : string list; (* the variables known before running *)
     report : 'loc -> error -> unit;
     (* Given each hole and wildcard's location, the variables in scope there,
@@ -1661,9 +1667,12 @@ module Type = struct
      enough that only one of the notations [known] where it's written fits *)
   and 'loc inferred = {literal : literal; ty : t; known : (string * t) list; at : 'loc}
 
-  (* The variables in scope, each once, the innermost first *)
+  (* The variables in scope, each once, the innermost first, other than
+     what's imported *)
   let visible scope =
-    List.fold_left (fun acc (name, ty) -> if List.mem_assoc name acc then acc else acc @ [name, ty]) [] scope.vars
+    List.fold_left (fun acc (name, ty) ->
+        if List.mem_assoc name acc || Expr.is_import name then acc else acc @ [name, ty])
+      [] scope.vars
 
   (* The variables known before running in scope, each once *)
   let known scope = List.filter (fun (name, _) -> List.mem name scope.consts) (visible scope)
@@ -2075,10 +2084,15 @@ module Type = struct
       let ty, problem = literal scope e.loc n in
       node (Literal n) ty (found expected ty problem)
 
-    | Dep name ->
-      let ty = fresh () in
-      let record = record [name, ty] ~rest:(fresh ()) in
-      node (Dep name) ty (found expected ty (expect record scope.deps))
+    (* A file that can't be imported has an error as its type, saying why *)
+    | Import hash ->
+      begin match List.assoc_opt (Expr.import_name hash) scope.vars with
+        | Some {shape = Error problem; _} -> node (Import hash) expected (Some problem)
+        | Some ty ->
+          let ty = instantiate ty in
+          node (Import hash) ty (expect expected ty)
+        | None -> node (Import hash) expected (Some (Unimportable {hash; why = "it isn't there"}))
+      end
 
     | Field (left, name) ->
       let left = check scope (fresh ()) left in
@@ -2525,7 +2539,7 @@ module Type = struct
     level := 0;
     fun_level := 0;
     let inferred = ref [] in
-    let scope = {vars; types = []; deps = record []; consts = List.map fst vars; report; holes; inferred;
+    let scope = {vars; types = []; consts = List.map fst vars; report; holes; inferred;
                  recursion = None; corecursion = None} in
     let e = check scope (fresh ()) e in
     infer report (List.rev !inferred);
@@ -2579,7 +2593,7 @@ module Parsing = struct
     | Field of string
     | Tag of string
     | TypeVar of string
-    | Dep of string
+    | Import of string (* `import` and a hash *)
     | Literal of written
     | Comment (* `;` to the end of the line, which goes right before an expression *)
     | EOF
@@ -2625,7 +2639,7 @@ module Parsing = struct
     | Field sym -> "." ^ sym
     | Tag sym -> "#" ^ sym
     | TypeVar sym -> "'" ^ sym
-    | Dep sym -> "@" ^ sym
+    | Import hash -> "import " ^ hash
     | Literal written -> write_literal {written; notation = None; inferred = false}
     | Comment -> "a comment"
     | EOF -> "end of input"
@@ -2751,6 +2765,16 @@ module Parsing = struct
       go (start + 1)
     in
 
+    (* `import`, and the hash of the file it imports, which is 64 hexadecimal
+       digits, as a part of it *)
+    let imported pos =
+      let start = skip input pos in
+      let hash, next = symbol start in
+      if String.length hash <> 64 || not (String.for_all (function '0'..'9' | 'a'..'f' -> true | _ -> false) hash)
+      then fail start "expected a file's hash, of 64 hexadecimal digits";
+      Import hash, next
+    in
+
     let prefixed token =
       match symbol (pos+1) with
       | _, next when Int.equal next (pos+1) -> fail pos "expected a name"
@@ -2784,7 +2808,7 @@ module Parsing = struct
         | "_" -> Underscore
         | _ -> Ident sym
       in
-      token, next
+      if sym = "import" then imported next else token, next
 
     (* A numeral, which is digits only, maybe after a minus sign *)
     | '0'..'9' -> number false pos
@@ -2797,7 +2821,6 @@ module Parsing = struct
     | '.' -> Dot, pos+1
     | '#' -> prefixed (fun sym -> Tag sym)
     | '\'' -> prefixed (fun sym -> TypeVar sym)
-    | '@' -> prefixed (fun sym -> Dep sym)
 
     | '-' when char (pos+1) = '>' -> Arrow, pos+2
     | '<' when char (pos+1) = '-' -> LeftArrow, pos+2
@@ -3134,7 +3157,7 @@ module Parsing = struct
        argument *)
     let starts_argument pos =
       match tokenize pos with
-      | (Ident _ | Underscore | Literal _ | Dep _ | LeftParen | LeftCurly | Tag _), _ -> true
+      | (Ident _ | Underscore | Literal _ | Import _ | LeftParen | LeftCurly | Tag _), _ -> true
       | _ -> false
     in
 
@@ -3288,7 +3311,7 @@ module Parsing = struct
       | Literal written, next ->
         let n, next = literal written next in
         enode (Expr.Literal n) start next
-      | Dep name, next -> enode (Expr.Dep name) start next
+      | Import hash, next -> enode (Expr.Import hash) start next
       | Tag tag, next -> enode (Expr.Variant (tag, None)) start next
 
       | LeftParen, next -> parenthesized expr (fun es -> enode (Expr.Tuple es)) next start
@@ -3457,6 +3480,8 @@ module Runtime : sig
   type bindings
   val bindings : 'loc literals -> bindings
   val no_bindings : bindings
+  (* Both's variables, the first's first *)
+  val join : bindings -> bindings -> bindings
   (* Given [bindings] from elsewhere, like the prelude's own, its values
      are shown in the notations their literals were read by there too *)
   val read :
@@ -3512,10 +3537,6 @@ end = struct
   (* Raised when evaluation needs to know more about a hole than that it is
      one, making the expression being evaluated a hole too *)
   exception Indeterminate
-
-  (* The program's dependencies are bound under a name that no variable can
-     have *)
-  let deps_name = "@"
 
   (* A natural's outer roll and tag, or a byte's bits, so it can be taken
      apart *)
@@ -3951,10 +3972,10 @@ end = struct
     (* The arguments are evaluated before any is applied *)
     | Expr.Apply {f; args} -> part env f (fun f -> all part env args (fun args -> apply f args k))
 
-    | Expr.Dep name ->
+    | Expr.Import hash ->
       known (fun () ->
-          match List.assoc_opt deps_name env with
-          | Some deps -> List.assoc name (fields_of deps)
+          match List.assoc_opt (Expr.import_name hash) env with
+          | Some value -> value
           | None -> raise Indeterminate)
         k
 
@@ -4082,6 +4103,7 @@ end = struct
   type bindings = (Type.t * (unit -> value result)) list
   let bindings literals = literals.bindings
   let no_bindings = []
+  let join = ( @ )
 
   let read ?cache ?(bindings = []) vars env (program : _ Type.expr) =
     let known = List.map (fun (name, value) -> name, fun () -> Done value) env in
@@ -4195,15 +4217,16 @@ end = struct
       | Field (e, _) | Roll e | Forget e | Fold e | Finished e | The (_, e) | Notated (e, _) | Abstract (_, e)
       | Alias (_, _, e) | Pure e ->
         go known e
-      | Var _ | Dep _ | Hole -> Done ()
+      | Var _ | Import _ | Hole -> Done ()
     in
     after (go known program) (fun () ->
         let unmatched = Type.exhaustive_read (Hashtbl.find_opt literals.patterns) program in
         Done (literals, List.rev !problems @ unmatched))
 end
 
-(* The names in scope in every program, with their types and values: the
-   fields of the prelude, which must be a record *)
+(* The names in scope in a program, with their types and values, and the
+   notations they were read with: the fields of the prelude, which must be a
+   record, and the files the program imports *)
 type prelude = {
   vars : (string * Type.t) list;
   env : (string * Runtime.value) list;
@@ -4233,24 +4256,9 @@ let once () : Parsing.span Runtime.cache =
     | Some value -> Done value
     | None -> Runtime.after (find ()) (fun value -> Hashtbl.replace values node.loc value; Done value)
 
-let load_prelude source =
-  match check (Parsing.parse source) with
-  | exception Parsing.Syntax_error {pos; msg; _} ->
-    Error ("in the prelude, " ^ Parsing.describe source pos msg)
-  | _, (_ :: _ as errors) -> Error ("in the prelude, " ^ describe_errors source errors)
-  | expr, [] ->
-    let cache = once () in
-    match Runtime.finish (Runtime.read ~cache [] [] expr), (Type.prune expr.ty).shape with
-    | (_, (_ :: _ as errors)), _ -> Error ("in the prelude, " ^ describe_errors source errors)
-    | (literals, []), Record row ->
-      let fields = Type.members `Record row in
-      let value = Runtime.finish (Runtime.eval ~cache ~literals [] expr) in
-      Ok {vars = fields; env = List.map (fun (name, _) -> name, Runtime.field value name) fields;
-          bindings = Runtime.bindings literals}
-    | _ -> Error ("the prelude must be a record, but it's a " ^ Type.show expr.ty)
-
-(* Runs a program, once it's checked and its literals are read *)
-let run prelude code =
+(* A program checked, its literals read, and run, with [prelude]'s names in
+   scope: its typed tree, its value, and its literals, or its errors *)
+let evaluate prelude code =
   match check ~vars:prelude.vars (Parsing.parse code) with
   | exception Parsing.Syntax_error {pos; msg; _} -> Error (Parsing.describe code pos msg)
   | _, (_ :: _ as errors) -> Error (describe_errors code errors)
@@ -4258,8 +4266,87 @@ let run prelude code =
     let cache = once () in
     match Runtime.finish (Runtime.read ~cache ~bindings:prelude.bindings prelude.vars prelude.env e) with
     | _, (_ :: _ as errors) -> Error (describe_errors code errors)
-    | literals, [] ->
-      let value = Runtime.finish (Runtime.eval ~cache ~literals prelude.env e) in
+    | literals, [] -> Ok (e, Runtime.finish (Runtime.eval ~cache ~literals prelude.env e), literals)
+
+let load_prelude source =
+  let error msg = Error ("in the prelude, " ^ msg) in
+  match evaluate {vars = []; env = []; bindings = Runtime.no_bindings} source with
+  | Error msg -> error msg
+  | Ok (e, value, literals) ->
+    match (Type.prune e.ty).shape with
+    | Record row ->
+      let fields = Type.members `Record row in
+      Ok {vars = fields; env = List.map (fun (name, _) -> name, Runtime.field value name) fields;
+          bindings = Runtime.bindings literals}
+    | _ -> error ("the prelude must be a record, but it's a " ^ Type.show e.ty)
+
+(* A file's hash, by which it's imported, of its text *)
+let hash_of text = Digest.BLAKE256.to_hex (Digest.BLAKE256.string text)
+
+(* Where files come from: the text of the file with a hash, if it's there *)
+type store = string -> string option
+
+(* Files imported so far, by hash: each one's type, value, and notations, or
+   why it can't be imported. A file is checked and run once, however many
+   import it, so each import of it has the same abstract types. *)
+type files = (string, (Type.t * Runtime.value * Runtime.bindings, string) result) Hashtbl.t
+
+let files () : files = Hashtbl.create 8
+
+(* The hashes of the files a program imports *)
+let imports (e : _ Expr.untyped) =
+  let prefix = String.length (Expr.import_name "") in
+  Expr.free (fun (e : _ Expr.untyped) -> e.expr) (fun (p : _ Pat.untyped) -> p.pat) e
+  |> List.filter Expr.is_import
+  |> List.map (fun name -> String.sub name prefix (String.length name - prefix))
+  |> List.sort_uniq String.compare
+
+(* [prelude] with what a program, [e], imports from [store] in scope too.
+   A file that can't be imported has an error as its type, saying why. *)
+let rec link : 'loc. prelude -> store -> files -> 'loc Expr.untyped -> prelude = fun prelude store files e ->
+  List.fold_left (fun scope hash ->
+      let name = Expr.import_name hash in
+      match load prelude store files hash with
+      | Ok (ty, value, bindings) ->
+        {vars = (name, ty) :: scope.vars; env = (name, value) :: scope.env;
+         bindings = Runtime.join bindings scope.bindings}
+      | Error why -> {scope with vars = (name, Type.error (Unimportable {hash; why})) :: scope.vars})
+    prelude (imports e)
+
+(* The file with [hash], checked and run with the prelude and its own
+   imports, once *)
+and load prelude store files hash =
+  match Hashtbl.find_opt files hash with
+  | Some file -> file
+  | None ->
+    match store hash with
+    (* A file that isn't there yet may be later, so that's not kept *)
+    | None -> Error "it isn't there"
+    | Some text ->
+      let file =
+        if hash_of text <> hash then Error "what's there doesn't have that hash"
+        else
+          let within msg = Error ("it has errors, " ^ msg) in
+          match Parsing.parse text with
+          | exception Parsing.Syntax_error {pos; msg; _} -> within (Parsing.describe text pos msg)
+          | e ->
+            match evaluate (link prelude store files e) text with
+            | Ok (e, value, literals) -> Ok (e.ty, value, Runtime.bindings literals)
+            | Error msg -> within msg
+      in
+      Hashtbl.replace files hash file;
+      file
+
+(* Runs a program, once it's checked and its literals are read, with the
+   files it imports from [store] *)
+let run ?(store = fun _ -> None) prelude code =
+  let scope =
+    match Parsing.parse code with
+    | e -> link prelude store (files ()) e
+    | exception Parsing.Syntax_error _ -> prelude
+  in
+  Result.map (fun ((e : _ Type.expr), value, literals) ->
       (* A value of more than a line, like a document, starts on its own *)
       let shown = Runtime.finish (Runtime.show ~literals e.ty value) in
-      Ok (Printf.sprintf "the %s%s%s" (Type.show e.ty) (if String.contains shown '\n' then "\n" else " ") shown)
+      Printf.sprintf "the %s%s%s" (Type.show e.ty) (if String.contains shown '\n' then "\n" else " ") shown)
+    (evaluate scope code)

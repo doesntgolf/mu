@@ -165,7 +165,7 @@ let parts ?(sugared = false) ?(comments = true) s node =
   let atomic x =
     not (commented x)
     && match s.of_expr x with
-    | Var _ | Hole | Dep _ | Tuple _ | Record _ | Variant (_, None) | Field _ -> true
+    | Var _ | Hole | Import _ | Tuple _ | Record _ | Variant (_, None) | Field _ -> true
     | Literal n -> n.notation = None || n.inferred
     | _ -> false
   in
@@ -214,7 +214,7 @@ let parts ?(sugared = false) ?(comments = true) s node =
       | Var name -> [Text name]
       | Hole -> [Text "_"]
       | Literal n -> [Text (write_literal n)]
-      | Dep name -> [Text ("@" ^ name)]
+      | Import hash -> [Text ("import " ^ hash)]
       | Tuple items -> Text "(" :: sep_by ", " (List.map (fun x -> [Part (E x)]) items) @ [Text ")"]
       | Record {fields; rest} ->
         let entries = List.map (fun (name, x) -> [Part (Entry (name, E x))]) fields in
@@ -293,7 +293,7 @@ let form s = function
   | E x ->
     begin match s.of_expr x with
       | Tuple _ -> "tuple" | Record _ -> "record" | Field _ -> "field" | Variant _ -> "variant" | Match _ -> "match"
-      | Function _ -> "fun" | Apply _ -> "apply" | Dep _ -> "dep" | Var _ -> "var" | Let _ -> "let"
+      | Function _ -> "fun" | Apply _ -> "apply" | Import _ -> "import" | Var _ -> "var" | Let _ -> "let"
       | Roll _ -> "roll" | Recur _ -> "recur" | Forget _ -> "forget" | Fold _ -> "fold"
       | Corecur _ -> "corecur" | Finished _ -> "finished" | The _ -> "the" | Abstract _ -> "abstract"
       | Alias _ -> "alias" | Literal _ -> "literal" | With _ -> "with" | Bind _ -> "bind"
@@ -431,7 +431,7 @@ let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node
       | Abstract _, [Declaration (name, None); body] -> Abstract (name, e body)
       | Alias _, [Declaration (name, Some ann); body] -> Alias (name, ann, e body)
       | Var name, [] -> Var name
-      | Dep name, [] -> Dep name
+      | Import hash, [] -> Import hash
       | Literal n, [] -> Literal n
       | Hole, [] -> Hole
       | _ -> bad ()
@@ -770,8 +770,13 @@ let write_entries key entries =
 (* Files: programs saved for good, by the hash of their text, so a file
    can't change, and what it is is known by its hash *)
 let file_key hash = "mu-file-" ^ hash
-let hash_of text = Digest.BLAKE256.to_hex (Digest.BLAKE256.string text)
 let short hash = String.sub hash 0 8
+
+(* Files imported so far, which can't change, so they're kept *)
+let imported = files ()
+
+(* The prelude, with what a program imports from the files in scope too *)
+let linked (located : path Expr.untyped) = link prelude (fun hash -> get_item (file_key hash)) imported located
 
 (* Names that refer to files, which can be made to refer to others, in
    order by name *)
@@ -1051,7 +1056,7 @@ let at_hole root path =
   let found = ref None in
   begin match locate [] blank with
     | E located ->
-      ignore (check ~vars:prelude.vars located ~holes:(fun loc vars known expected ->
+      ignore (check ~vars:(linked located).vars located ~holes:(fun loc vars known expected ->
           if loc = path then found := Some (vars, known, expected)))
     | _ -> ()
   end;
@@ -1246,7 +1251,7 @@ let keyword : Parsing.token -> bool = function
 let wordy = function
   | Question | Partial -> true
   | Stray -> false
-  | Token (Ident _ | Field _ | Tag _ | TypeVar _ | Dep _ | Underscore | Ampersand | Dot | Literal (Number _ | Char _)) -> true
+  | Token (Ident _ | Field _ | Tag _ | TypeVar _ | Import _ | Underscore | Ampersand | Dot | Literal (Number _ | Char _)) -> true
   | Token token -> keyword token
 
 (* The word in [text] around [lo] to [hi]: the run of wordy tokens, each
@@ -2593,6 +2598,8 @@ type scope = {
 }
 
 let evaluation doc (program : path Type.expr) errors =
+  (* The program's imports are the same in whatever's made from it *)
+  let scope = match locate [] (E doc) with E located -> linked located | _ -> prelude in
   let values = layout [] 0 [] program and types = type_items program in
   let static = List.filter_map (fun (path, _) -> if List.mem_assoc path values then None else Some path) types in
   let ev = {
@@ -2645,11 +2652,11 @@ let evaluation doc (program : path Type.expr) errors =
     let doc = match update (E sc.source) path (fun _ -> E node) with E e -> e | _ -> invalid_arg "made" in
     let program, type_errors =
       match locate [] (E doc) with
-      | E located -> check ~vars:prelude.vars located
+      | E located -> check ~vars:scope.vars located
       | _ -> invalid_arg "made"
     in
     let cache = cache doc program (List.map fst type_errors) in
-    Runtime.after (Runtime.read ~cache ~bindings:prelude.bindings prelude.vars prelude.env program) (fun (literals, unread) ->
+    Runtime.after (Runtime.read ~cache ~bindings:scope.bindings scope.vars scope.env program) (fun (literals, unread) ->
         let problem =
           List.find_map (fun (p, problem) ->
               if is_prefix path p && not (List.mem (real p) errors || List.mem_assoc (real p) ev.problems)
@@ -2787,15 +2794,15 @@ let evaluation doc (program : path Type.expr) errors =
   (* The literals are read first, which is the first part of evaluating *)
   let cache = cache doc program errors in
   ev.rest <- Some (fun () ->
-      Runtime.after (Runtime.read ~cache ~bindings:prelude.bindings prelude.vars prelude.env program) (fun (literals, unread) ->
+      Runtime.after (Runtime.read ~cache ~bindings:scope.bindings scope.vars scope.env program) (fun (literals, unread) ->
           ev.problems <- List.map (fun (path, problem) -> path, Type.describe problem) unread;
           let top = {source = doc; program; cache; literals; real = Fun.id} in
-          Runtime.after (go top prelude.env [] program ~ty:program.ty ~key:[]) (fun () ->
+          Runtime.after (go top scope.env [] program ~ty:program.ty ~key:[]) (fun () ->
               (* Then the functions in its value are called from outside it,
                  with the whole program in place of the value *)
               let outside =
                 match !last with
-                | Some (r : Runtime.shown) -> apply_within top prelude.env [] doc outside_key None None r.fns
+                | Some (r : Runtime.shown) -> apply_within top scope.env [] doc outside_key None None r.fns
                 | None -> Done ()
               in
               Runtime.after outside (fun () -> prune (); Done ()))));
@@ -3701,7 +3708,7 @@ let analyse st =
     let holes = ref [] in
     let program, errors =
       match locate [] (root st) with
-      | E located -> check ~vars:prelude.vars located ~holes:(fun path vars _ expected -> holes := (path, (vars, expected)) :: !holes)
+      | E located -> check ~vars:(linked located).vars located ~holes:(fun path vars _ expected -> holes := (path, (vars, expected)) :: !holes)
       | _ -> invalid_arg "analyse"
     in
     last_checked := Some (st.doc, program);
