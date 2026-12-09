@@ -89,13 +89,14 @@
     #editor :is(.comment, .problem, .values, .cell, .arguments, .menu) { text-indent: 0; }
     /* A line's code, and beside it, in the room, its values, level with
        it, and those within calls a little further in. A value too long
-       for the room wraps, and what's after it, even within its line,
-       starts below it. Only a value's first lines are shown, unless it's
+       for the room wraps, and the next line with values, or problem, even
+       within its line, starts below it, so the lines between run beside
+       it. Only a value's first lines are shown, unless it's
        picked, or being typed in. */
     #editor .line > .code { display: block; }
     #editor .line > .values { float: right; width: var(--room); margin-right: calc(-1 * var(--room)); color: var(--dim); }
     #editor .line > .values:empty { display: none; }
-    #editor :is(.line, .comment, .problem) { clear: right; }
+    #editor :is(.line:has(> .values:not(:empty)), .problem) { clear: right; }
     .values > .value { display: block; margin-left: calc(4ch + 2ch * var(--depth, 0)); white-space: pre-wrap;
                        overflow: hidden; max-height: 4.8em; }
     .values > .value:is(.picked, :focus-within) { max-height: none; overflow: visible; }
