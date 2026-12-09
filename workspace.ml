@@ -3635,9 +3635,25 @@ let fill_slot st ev path ((outer, el) : Dom_html.element Js.t * Dom_html.element
   el##.className := Js.string name;
   el##.title := Js.string (arrows tooltip);
   Paths.replace slot_shown path shown;
-  draw_shown st path el shown;
-  (* What's selected is shown whole, rather than cut off *)
+  (* It's drawn again only if it's changed: what it shows, where it is, or
+     whether what's picked is in it *)
   let whole = match st.picked with Some (p, _) -> p = path | None -> false in
+  let summary =
+    path, shown.text, shown.parts, shown.groups, shown.docs,
+    List.map (fun (part, fn) -> part, fn.key, fn.arity, fn.returned) shown.fns
+  in
+  let before : (_ * int list list) Js.Optdef.t = Js.Unsafe.get el "muShown" in
+  begin match Js.Optdef.to_option before with
+    | Some (drawn, parts) when not whole && drawn = summary ->
+      List.iter (fun (_, fn) -> Hashtbl.replace argument_paths fn.key fn.site) shown.fns;
+      Paths.replace slot_parts path parts
+    | _ ->
+      draw_shown st path el shown;
+      Js.Unsafe.set el "muShown"
+        (if whole then Js.Unsafe.inject Js.undefined
+         else Js.Unsafe.inject (summary, Option.value (Paths.find_opt slot_parts path) ~default:[]))
+  end;
+  (* What's selected is shown whole, rather than cut off *)
   if whole then outer##.classList##add (Js.string "picked") else outer##.classList##remove (Js.string "picked")
 
 (* The input for arguments that's focused, if one is, and what's selected
@@ -3683,7 +3699,7 @@ let slot st ev path =
   let under = Dom_html.createDiv doc in
   under##.className := Js.string "under";
   slot_unders := (path, under) :: !slot_unders;
-  (el :> Dom.node Js.t), under
+  el, shown, under
 
 (* A problem's message, and whether it's only a warning *)
 type notice = {message : string; warning : bool}
@@ -3752,13 +3768,18 @@ let comment_part st ctx path (node : checked) : Dom_html.element Js.t option =
 let note_line_comment ctx path (node : checked) comment =
   Option.iter (fun el -> if chained typed node then ctx.line_comments <- (path @ [0], el) :: ctx.line_comments) comment
 
-(* Clicking an element selects the node at a path, and double-clicking it
+(* A node's element knows its path, as last drawn, rather than its handlers,
+   since an element can be drawn again at another path *)
+let set_path (el : Dom_html.element Js.t) (path : path) = Js.Unsafe.set el "muPath" (Js.Unsafe.inject path)
+let path_of (el : Dom_html.element Js.t) : path = Js.Unsafe.get el "muPath"
+
+(* Clicking a node's element selects the node, and double-clicking it
    replaces it *)
-let on_click st path (el : Dom_html.element Js.t) =
+let on_click st (el : Dom_html.element Js.t) =
   let select ev =
     Dom_html.stopPropagation ev;
     Option.iter (leave st) st.replacing;
-    st.cursor <- path;
+    st.cursor <- path_of el;
     st.anchor <- None;
     st.active <- true;
     st.picked <- None;
@@ -3798,8 +3819,122 @@ let parenthesized st path drawn =
 (* Each node's element, by path, as last drawn *)
 let node_elements : Dom_html.element Js.t Paths.t = Paths.create 256
 
+(* Each node a node's drawn with, as it's drawn: the node, with its slot,
+   if it has one, beside it, kept so that if it's drawn again from the same
+   node, with the same problems and slots within it, its elements can be
+   used again rather than made anew. What drawing it noted, by path
+   relative to it, is noted again at its new path. *)
+type flags = bool option * (string * string) option * bool * bool * bool * bool * bool
+
+type item = Problem of string | Warning of string | Slot_of of bool * int
+
+type drawn_node = {
+  fragment : tree; (* the node, unchecked, whose identity is what it's drawn from *)
+  flags : flags;
+  within : (path * item) list; (* the problems, warnings, and slots within it, by relative path *)
+  dom : Dom.node Js.t;
+  slot_of : (Dom_html.element Js.t * Dom_html.element Js.t * Dom_html.element Js.t) option; (* outer, shown, under *)
+  rows_of : (path * (Dom_html.element Js.t * [`Down | `Across | `Last])) list;
+  comments_of : (path * Dom_html.element Js.t) list;
+  element : Dom_html.element Js.t option;
+  reported : notice list; (* problems told to what's around it, oldest first *)
+  pending : Dom_html.element Js.t list; (* places for values under its lines, for what's around it *)
+  parts_of : (int * drawn_node) list;
+  reusable : bool; (* drawn with nothing being typed in it, nor a decorated cursor, nor values from around it *)
+}
+
+(* What's noted as a node's drawn *)
+type noting = {
+  at : path;
+  mutable rows_in : (path * (Dom_html.element Js.t * [`Down | `Across | `Last])) list;
+  mutable comments_in : (path * Dom_html.element Js.t) list;
+  mutable element_in : Dom_html.element Js.t option;
+  mutable parts_in : (int * drawn_node) list;
+}
+
+let frames : noting list ref = ref []
+let relative at path = List.drop (List.length at) path
+
+let note_row ctx path el kind =
+  ctx.rows <- (path, (el, kind)) :: ctx.rows;
+  match !frames with f :: _ -> f.rows_in <- (relative f.at path, (el, kind)) :: f.rows_in | [] -> ()
+
+let note_comment ctx path el =
+  ctx.line_comments <- (path, el) :: ctx.line_comments;
+  match !frames with f :: _ -> f.comments_in <- (relative f.at path, el) :: f.comments_in | [] -> ()
+
+(* The nodes drawn last, by what's unchecked of them: an expression or
+   pattern of it, in a JavaScript map, which goes by identity *)
+let drawn_before : Js.Unsafe.any ref = ref (Js.Unsafe.new_obj Js.Unsafe.global##._Map [||])
+let forget_drawn () = drawn_before := Js.Unsafe.new_obj Js.Unsafe.global##._Map [||]
+
+let rec identity (t : tree) =
+  match t with
+  | E e -> Some (Js.Unsafe.inject e)
+  | P p -> Some (Js.Unsafe.inject p)
+  | Entry (_, n) | Rest (Some n) -> identity n
+  | Clause (_, e) | Binding (_, e) | Bound (_, e) | Acc (_, e) -> Some (Js.Unsafe.inject e)
+  | T _ | Rest None | Declaration _ -> None
+
+let rec same_fragment (a : tree) (b : tree) =
+  match a, b with
+  | E x, E y -> x == y
+  | P x, P y -> x == y
+  | Entry (m, x), Entry (n, y) -> m = n && same_fragment x y
+  | Rest (Some x), Rest (Some y) -> same_fragment x y
+  | (Clause (p, e), Clause (q, f) | Binding (p, e), Binding (q, f) | Bound (p, e), Bound (q, f) | Acc (p, e), Acc (q, f)) ->
+    p == q && e == f
+  | _ -> false
+
+let candidates map key : drawn_node list =
+  Js.Optdef.case (Js.Unsafe.meth_call map "get" [|key|]) (fun () -> []) (fun found -> Obj.magic found)
+
+(* Every node drawn, by identity, for the next drawing *)
+let keep_drawn (all : (int * drawn_node) list) =
+  let map = Js.Unsafe.new_obj Js.Unsafe.global##._Map [||] in
+  let rec go (d : drawn_node) =
+    Option.iter (fun key ->
+        ignore (Js.Unsafe.meth_call map "set" [|key; Js.Unsafe.inject (d :: candidates map key)|]))
+      (identity d.fragment);
+    List.iter (fun (_, d) -> go d) d.parts_of
+  in
+  List.iter (fun (_, d) -> go d) all;
+  drawn_before := map
+
+(* The problems, warnings and slots of the program being drawn, in a tree
+   by path, to find those within a node *)
+type within_tree = {mutable items : item list; next : (int, within_tree) Hashtbl.t}
+
+let within_tree () = {items = []; next = Hashtbl.create 4}
+let items_tree = ref (within_tree ())
+
+let note_item path item =
+  let rec go t = function
+    | [] -> t.items <- item :: t.items
+    | i :: rest ->
+      let t' = match Hashtbl.find_opt t.next i with Some t' -> t' | None -> let t' = within_tree () in Hashtbl.add t.next i t'; t' in
+      go t' rest
+  in
+  go !items_tree path
+
+let items_within path =
+  let rec down t = function
+    | [] -> Some t
+    | i :: rest -> Option.bind (Hashtbl.find_opt t.next i) (fun t -> down t rest)
+  in
+  let rec all rel t =
+    List.rev_map (fun item -> rel, item) t.items
+    @ List.concat_map (fun i -> all (rel @ [i]) (Hashtbl.find t.next i))
+        (List.sort compare (List.of_seq (Hashtbl.to_seq_keys t.next)))
+  in
+  Option.fold ~none:[] ~some:(all []) (down !items_tree path)
+
+(* Where drawing again what was drawn won't do: where text is being typed,
+   and the cursor, if what's drawn there depends on it *)
+let unsettled : path list ref = ref []
+
 let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = false) ?(last = false) ?(item = false)
-    ?(comment_drawn = false) path (node : checked) : Dom.node Js.t =
+    ?(comment_drawn = false) path (node : checked) (unchecked : tree) : Dom.node Js.t =
   match st.replacing with
   | Some r when not r.comment && (match r.view with Whole -> r.path = path | Word {at = Into at; _} -> at = path | _ -> false) ->
     ctx.placed <- true;
@@ -3816,20 +3951,14 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
     let block = is_block node in
     (* Inline, even for blocks, whose lines are divs within *)
     let el = Dom_html.createSpan doc in
+    (* What's selected is marked once the program's drawn *)
     let classes = if continues then [] else ["node"; "form-" ^ form typed node] in
-    (* The cursor's row is the selection's moving end, and the rest lighter *)
-    let classes =
-      if continues || not (List.mem path ctx.selected) then classes
-      else if path = st.cursor then "selected" :: classes
-      else "selected" :: "with-cursor" :: classes
-    in
     (* A row is laid out down, on a line of its own, or across. A chain's
        last expression is a row that stays last. *)
     begin match node with
-      | Entry _ | Clause _ | Binding _ | Bound _ | Declaration _ | Acc _ ->
-        ctx.rows <- (path, (el, if down then `Down else `Across)) :: ctx.rows
-      | _ when last -> ctx.rows <- (path, (el, `Last)) :: ctx.rows
-      | _ when item -> ctx.rows <- (path, (el, `Across)) :: ctx.rows
+      | Entry _ | Clause _ | Binding _ | Bound _ | Declaration _ | Acc _ -> note_row ctx path el (if down then `Down else `Across)
+      | _ when last -> note_row ctx path el `Last
+      | _ when item -> note_row ctx path el `Across
       | _ -> ()
     end;
     let here = List.filter_map (fun (p, msg) -> if p = path then Some msg else None) in
@@ -3840,11 +3969,15 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
       else classes
     in
     el##.className := Js.string (String.concat " " classes);
-    if not continues then Paths.replace node_elements path el;
+    if not continues then begin
+      Paths.replace node_elements path el;
+      set_path el path;
+      (match !frames with f :: _ when f.at = path -> f.element_in <- Some el | _ -> ())
+    end;
     List.iter (fun message -> report {message; warning = false}) problems;
     if path = st.cursor && shows_cursor st then
       List.iter (fun message -> report {message; warning = true}) warnings;
-    if not continues then on_click st path el;
+    if not continues then on_click st el;
     let line = ref (el :> Dom.node Js.t) and indented = ref false in
     let pending = ref [] in
     let flush () =
@@ -3917,6 +4050,7 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
       | drawn -> drawn, None
     in
     let drawn = parenthesized st path drawn in
+    let unchecked_parts = Array.of_list (children untyped unchecked) in
     ignore (List.fold_left (fun i -> function
         | Text t -> Buffer.add_string gap t; i
         | Part child ->
@@ -3936,16 +4070,11 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
             | _ when comment_drawn && i = 0 -> None, false
             | _ -> comment_part st ctx p child, false
           in
-          note_line_comment ctx p child lead;
-          if last then Option.iter (fun el -> ctx.line_comments <- (p, el) :: ctx.line_comments) lead;
+          Option.iter (fun el -> if chained typed child then note_comment ctx (p @ [0]) el) lead;
+          if last then Option.iter (note_comment ctx p) lead;
           put ?lead g (List.nth breaks i);
           let down = match child with Binding _ | Bound _ | Declaration _ -> true | Acc _ -> false | _ -> block in
           resume ();
-          if mem_assoc slots_index p ctx.evaluation.slots then begin
-            let beside, under = slot st ctx.evaluation p in
-            Dom.appendChild !line beside;
-            ctx.unders <- under :: ctx.unders
-          end;
           let item =
             match form typed node with
             | "tuple" -> true
@@ -3953,8 +4082,10 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
             | "fun" -> i < List.length (children typed node) - 1
             | _ -> false
           in
-          Dom.appendChild !line
-            (render st ctx ~report ~sugared:(shows_sugar typed node i) ?keywords ~continues ~down ~last ~item ~comment_drawn p child);
+          let flags = Some (shows_sugar typed node i), keywords, continues, down, last, item, comment_drawn in
+          let beside, dom = draw_part st ctx ~report flags i p child unchecked_parts.(i) in
+          Option.iter (Dom.appendChild !line) beside;
+          Dom.appendChild !line dom;
           (* What's being typed after what it ends *)
           if typed_after st p then begin
             ctx.placed <- true;
@@ -3978,6 +4109,71 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
     (* A block's last line ends with it *)
     if block then flush ();
     (el :> Dom.node Js.t)
+
+(* A node's part, at [p], with its slot, if it has one: drawn again from
+   what was drawn of the same part before, if it can be, or else anew. What
+   was drawn where text is being typed, or the cursor's decorated, or of
+   values under lines from around it, can't be used again. *)
+and draw_part st ctx ~report flags i p child unchecked =
+  let within = items_within p in
+  let settled = not (List.exists (fun u -> is_prefix p u) !unsettled) in
+  let clean = ctx.unders = [] in
+  let key = identity unchecked in
+  let usable (d : drawn_node) = d.reusable && same_fragment d.fragment unchecked && d.flags = flags && d.within = within in
+  let found =
+    if not (settled && clean) then None
+    else Option.bind key (fun key -> List.find_opt usable (candidates !drawn_before key))
+  in
+  let d =
+    match found with
+    | Some d ->
+      (* Each is used once *)
+      Option.iter (fun key ->
+          ignore (Js.Unsafe.meth_call !drawn_before "set"
+                    [|key; Js.Unsafe.inject (List.filter (fun c -> c != d) (candidates !drawn_before key))|]))
+        key;
+      replay ctx p d;
+      List.iter report d.reported;
+      ctx.unders <- d.pending;
+      d
+    | None ->
+      let frame = {at = p; rows_in = []; comments_in = []; element_in = None; parts_in = []} in
+      frames := frame :: !frames;
+      let slot_of =
+        if mem_assoc slots_index p ctx.evaluation.slots then begin
+          let outer, shown, under = slot st ctx.evaluation p in
+          ctx.unders <- under :: ctx.unders;
+          Some (outer, shown, under)
+        end
+        else None
+      in
+      let told = ref [] in
+      let sugared, keywords, continues, down, last, item, comment_drawn = flags in
+      let dom =
+        render st ctx ~report:(fun n -> told := n :: !told; report n) ?sugared ?keywords ~continues ~down ~last ~item
+          ~comment_drawn p child unchecked
+      in
+      frames := List.tl !frames;
+      {fragment = unchecked; flags; within; dom; slot_of; rows_of = frame.rows_in; comments_of = frame.comments_in;
+       element = frame.element_in; reported = List.rev !told; pending = (if clean then ctx.unders else []);
+       parts_of = List.rev frame.parts_in; reusable = settled && clean}
+  in
+  (match !frames with f :: _ -> f.parts_in <- (i, d) :: f.parts_in | [] -> ());
+  Option.map (fun (outer, _, _) -> (outer :> Dom.node Js.t)) d.slot_of, d.dom
+
+(* Notes again what drawing a node noted, at its path now, and puts its
+   slot back beside its line, wherever values were moved to *)
+and replay ctx p (d : drawn_node) =
+  Option.iter (fun ((outer : Dom_html.element Js.t), shown, under) ->
+      slot_elements := (p, (outer, shown)) :: !slot_elements;
+      slot_unders := (p, under) :: !slot_unders;
+      outer##.classList##remove (Js.string "covered");
+      Js.Opt.iter d.dom##.parentNode (fun line -> Dom.insertBefore line outer (Js.some d.dom)))
+    d.slot_of;
+  List.iter (fun (rel, row) -> ctx.rows <- (p @ rel, row) :: ctx.rows) d.rows_of;
+  List.iter (fun (rel, el) -> ctx.line_comments <- (p @ rel, el) :: ctx.line_comments) d.comments_of;
+  Option.iter (fun el -> Paths.replace node_elements p el; set_path el p) d.element;
+  List.iter (fun (i, part) -> replay ctx (p @ [i]) part) d.parts_of
 
 (* The text typed in place of the node being replaced, and its selection,
    as the browser has them *)
@@ -4198,10 +4394,8 @@ let link_line_comments st ctx =
   List.iter (fun (path, (comment : Dom_html.element Js.t)) ->
       Option.iter (fun ((row : Dom_html.element Js.t), _) ->
           comment##.classList##add (Js.string "node");
-          List.iter (fun name ->
-              if Js.to_bool (row##.classList##contains (Js.string name)) then comment##.classList##add (Js.string name))
-            ["selected"; "with-cursor"];
-          on_click st path comment;
+          set_path comment path;
+          on_click st comment;
           let hover (el : Dom_html.element Js.t) (other : Dom_html.element Js.t) =
             el##.onmouseover := Dom_html.handler (fun _ -> other##.classList##add (Js.string "hover"); Js._true);
             el##.onmouseout := Dom_html.handler (fun _ -> other##.classList##remove (Js.string "hover"); Js._true)
@@ -4307,6 +4501,27 @@ let refresh_completions st holes r =
    word's, or after one *)
 let placement (r : replacing) = match r.view with Whole -> `Whole r.path | Word {at; _} -> `Word at
 
+(* The elements marked selected, as last drawn *)
+let marked : Dom_html.element Js.t list ref = ref []
+
+(* Marks the rows selected, and the comments on their lines, and the
+   cursor's row the most *)
+let mark_selection st ctx =
+  List.iter (fun (el : Dom_html.element Js.t) ->
+      el##.classList##remove (Js.string "selected");
+      el##.classList##remove (Js.string "with-cursor"))
+    !marked;
+  marked := [];
+  List.iter (fun path ->
+      let mark (el : Dom_html.element Js.t) =
+        el##.classList##add (Js.string "selected");
+        if path <> st.cursor then el##.classList##add (Js.string "with-cursor");
+        marked := el :: !marked
+      in
+      Option.iter mark (Paths.find_opt node_elements path);
+      Option.iter mark (assoc comments_index path ctx.line_comments))
+    ctx.selected
+
 (* What the program was last drawn whole with, and where the cursor was,
    as last drawn *)
 type drawn = {
@@ -4361,25 +4576,12 @@ and draw_now st =
 and draw_selection st d =
   let editor = Dom_html.getElementById "editor" in
   let selected = if shows_cursor st then selection st else [] in
-  let mark selected cursor path =
-    let set (el : Dom_html.element Js.t) =
-      el##.classList##remove (Js.string "selected");
-      el##.classList##remove (Js.string "with-cursor");
-      if selected then begin
-        el##.classList##add (Js.string "selected");
-        if not cursor then el##.classList##add (Js.string "with-cursor")
-      end
-    in
-    Option.iter set (Paths.find_opt node_elements path);
-    Option.iter set (assoc comments_index path d.ctx.line_comments)
-  in
-  List.iter (mark false false) d.ctx.selected;
-  List.iter (fun path -> mark true (path = st.cursor) path) selected;
+  let ctx = {d.ctx with selected} in
+  mark_selection st ctx;
   let marks = editor##querySelectorAll (Js.string ".row-mark") in
   for i = 0 to marks##.length - 1 do
     Js.Opt.iter (marks##item i) (fun m -> Js.Opt.iter m##.parentNode (fun parent -> Dom.removeChild parent m))
   done;
-  let ctx = {d.ctx with selected} in
   draw_row_marks ctx editor;
   last_drawn := Some {d with ctx; was_cursor = st.cursor};
   (Dom_html.getElementById "output")##.textContent :=
@@ -4424,14 +4626,36 @@ and draw_whole st = timed "draw" @@ fun () ->
   first##.className := Js.string "line";
   Dom.appendChild editor first;
   if mem_assoc slots_index [] evaluation.slots then begin
-    let beside, under = slot st evaluation [] in
+    let beside, _, under = slot st evaluation [] in
     Dom.appendChild first beside;
     ctx.unders <- [under]
   end;
   let pending = ref [] in
   let around c = if grouped st [] > 0 then Dom.appendChild first (code (String.make (grouped st []) c)) in
   around '(';
-  Dom.appendChild first (timed "render" (fun () -> render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root));
+  (* Where what was drawn before can't be used again: where text is typed,
+     and the cursor, if there's a warning or an inferred notation there,
+     which are drawn only there *)
+  unsettled :=
+    (match st.replacing with
+     | Some r -> r.path :: r.grouped @ (match r.view with Word {at = Into at | After at; _} -> [at] | Whole -> [])
+     | None -> [])
+    @ (if shows_cursor st
+       && (List.mem_assoc st.cursor warnings
+           || match find typed root st.cursor with Some n -> inferred st st.cursor n <> None | None -> false)
+       then [st.cursor] else []);
+  items_tree := within_tree ();
+  List.iter (fun (path, m) -> note_item path (Problem m)) ctx.problems;
+  List.iter (fun (path, m) -> note_item path (Warning m)) warnings;
+  List.iter (fun (path, (slot, d)) -> note_item path (Slot_of ((match slot with Call _ -> true | Value -> false), d)))
+    evaluation.slots;
+  let drawing = {at = []; rows_in = []; comments_in = []; element_in = None; parts_in = []} in
+  frames := [drawing];
+  Dom.appendChild first (timed "render" (fun () ->
+      render st ctx ~report:(fun notice -> pending := notice :: !pending) [] root (E st.doc)));
+  frames := [];
+  keep_drawn drawing.parts_in;
+  mark_selection st ctx;
   around ')';
   if typed_after st [] then begin
     ctx.placed <- true;
@@ -4710,6 +4934,7 @@ let switch st target =
     | None -> let doc, message = read_program target in doc, [], [], message
   in
   opened := target;
+  forget_drawn ();
   set_item open_key (key_of target);
   import_shown := (match target with In_file _ -> import_label | In_tree _ | In_scratch _ | In_prelude -> Fun.id);
   st.doc <- doc;
@@ -5179,7 +5404,7 @@ let () =
                  Js._true))
             Js._false);
   (* Which values fit beside the program depends on how wide it is *)
-  Dom_html.window##.onresize := Dom_html.handler (fun _ -> last_drawn := None; draw st; Js._true);
+  Dom_html.window##.onresize := Dom_html.handler (fun _ -> last_drawn := None; forget_drawn (); draw st; Js._true);
   let inside = Dom_html.handler (fun ev -> Dom_html.stopPropagation ev; Js._true) in
   area##.onclick := inside;
   area##.ondblclick := inside;
