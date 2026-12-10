@@ -4941,10 +4941,26 @@ let draw_sidebar st =
     draw_programs st
   end
 
+(* Scrolls the selected node into view, as little as it takes, and then
+   the comment on its line, which is above it *)
+let show_cursor st =
+  match !last_drawn with
+  | Some {ctx; _} when shows_cursor st && !tab = Source_tab ->
+    let show (el : Dom_html.element Js.t) =
+      ignore (Js.Unsafe.meth_call el "scrollIntoView"
+                [|Js.Unsafe.obj [|"block", Js.Unsafe.inject (Js.string "nearest");
+                                  "inline", Js.Unsafe.inject (Js.string "nearest")|]|])
+    in
+    Option.iter show (Paths.find_opt ctx.node_elements st.cursor);
+    Option.iter show (assoc comments_index st.cursor ctx.line_comments)
+  | _ -> ()
+
 let rec draw st =
   if st.drawing then () else begin
     st.drawing <- true;
-    Fun.protect ~finally:(fun () -> st.drawing <- false) (fun () -> draw_now st)
+    let moved = match !last_drawn with Some d -> d.was_cursor <> st.cursor | None -> true in
+    Fun.protect ~finally:(fun () -> st.drawing <- false) (fun () -> draw_now st);
+    if moved then show_cursor st
   end
 
 (* Drawing again only what's selected, if that's all that's changed since

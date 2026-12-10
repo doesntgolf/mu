@@ -170,6 +170,8 @@
     /* A literal's notation, inferred rather than written */
     .inferred { color: var(--dim); }
     .node { border-radius: 3px; }
+    /* What's selected is scrolled to with a couple of lines around it */
+    #editor :is(.node, .comment) { scroll-margin-block: 3.2em; }
     /* What's picked out is its text, and its lines' and comments', from
        where each starts, the whole height of the line */
     span.node, .line > .code, .comment > span { padding-block: 0.2em; }
