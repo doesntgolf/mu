@@ -2521,16 +2521,15 @@ let line_break node i child =
     when_ (last && starts_lines) (Ends_line {indented = true})
 
 (* Whether a node is drawn ending with a line of its own, so what's after it
-   starts a line: a block whose lines break, or that ends with one that does.
-   An expression with a comment may not. *)
+   starts a line: a block whose lines break, or with one within it that does,
+   since what's after that starts a line too. An expression with a comment
+   may not. *)
 let ends_blocks = kept_with_expressions ()
 
 let rec ends_block node =
   ends_blocks (fun node ->
       let cs = children typed node in
-      is_block node
-      && (List.exists Option.is_some (List.mapi (line_break node) cs)
-          || match List.rev cs with last :: _ -> ends_block last | [] -> false))
+      is_block node && (List.exists Option.is_some (List.mapi (line_break node) cs) || List.exists ends_block cs))
     node
 
 let closing_break node =
@@ -4199,7 +4198,10 @@ let rec render st ctx ~report how at path (node : checked) (unchecked : tree) : 
       in
       go 0 drawn;
       let g = take () in
-      if bracketed then put (String.trim g) (closing_break node) else put g None;
+      if bracketed then put (String.trim g) (closing_break node)
+      (* What's after a block it ends with, like `in`, is level with its start *)
+      else if !after_block && String.trim g <> "" then begin new_line false; put (String.trim g) None end
+      else put g None;
     end;
     (* An inferred notation is shown only while it's selected, and apart from
        what's written *)
