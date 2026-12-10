@@ -586,655 +586,670 @@ module Type = struct
     go abs.repr view;
     List.map snd !found
 
-  (* A variable that appears once is shown as `*`, or a row variable as
-     nothing after `..`, since its name would say nothing. So the variables
-     are counted first, then shown. Types shown all together share their
-     variables' names, and a variable appears once if it does in all of
-     them. Each comes with the spans of its parts, by their paths, and the
-     parts that are groups. *)
-  let show_all_parts tys =
-    let buf = Buffer.create 64 and spans = ref [] and groups = ref [] in
-    let add t = Buffer.add_string buf t in
-    let count = ref 0 and vars = ref [] and recs = ref [] in
-    let uses = ref [] and counting = ref true in
-    let next () =
-      let n = !count in
-      incr count;
-      if n < 26 then Printf.sprintf "'%c" (Char.chr (97 + n))
-      else Printf.sprintf "'t%i" n
-    in
-    (* Each type within one shown is a part of the one it's shown within,
-       numbered in order, with its span *)
-    let within = ref None in
-    (* Parts between brackets, separated by commas *)
-    let bracketed opening closing each parts =
-      if parts = [] then add (opening ^ closing)
-      else begin
-        (* The part it's of is a group, whose items can be laid out a line
-           to each *)
-        if not !counting then groups := Option.fold ~none:[] ~some:fst !within :: !groups;
-        add opening;
-        List.iteri (fun i part ->
-            if i <> 0 then add ", ";
-            each part)
-          parts;
-        add closing
-      end
-    in
-    let part f =
-      let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
-      let outer = !within and start = Buffer.length buf in
-      within := Some (path, ref 0);
-      f ();
-      spans := (path, (start, Buffer.length buf)) :: !spans;
-      within := outer
-    in
-    let rec go ty = part (fun () -> shape ty)
-
-    (* A variable, counted while counting, and then named, if it's used
-       more than once *)
-    and var id =
-      if !counting then begin
-        let n = Option.value (List.assoc_opt id !uses) ~default:0 in
-        uses := (id, n + 1) :: List.remove_assoc id !uses;
-        None
-      end
-      else if List.assoc_opt id !uses = Some 1 then None
-      else match List.assoc_opt id !vars with
-        | Some name -> Some name
-        | None ->
-          let name = next () in
-          vars := (id, name) :: !vars;
-          Some name
-
-    and shape ty =
-      match (prune ty).shape with
-      | Var {contents = Unbound {id; _}} -> if !counting then ignore (var id) else add (Option.value (var id) ~default:"*")
-      | Var {contents = Link _} -> assert false
-      | Error _ -> add "<error>"
-
-      | Rigid {abs; view} ->
-        add abs.name;
-        begin match args abs view with
-          | [] -> ()
-          | args ->
-            add "(";
-            List.iteri (fun i ty -> if i <> 0 then add ", "; go ty) args;
-            add ")"
+  module Show = struct
+    (* A variable that appears once is shown as `*`, or a row variable as
+       nothing after `..`, since its name would say nothing. So the variables
+       are counted first, then shown. Types shown all together share their
+       variables' names, and a variable appears once if it does in all of
+       them. Each comes with the spans of its parts, by their paths, and the
+       parts that are groups. *)
+    let show_all_parts tys =
+      let buf = Buffer.create 64 and spans = ref [] and groups = ref [] in
+      let add t = Buffer.add_string buf t in
+      let count = ref 0 and vars = ref [] and recs = ref [] in
+      let uses = ref [] and counting = ref true in
+      let next () =
+        let n = !count in
+        incr count;
+        if n < 26 then Printf.sprintf "'%c" (Char.chr (97 + n))
+        else Printf.sprintf "'t%i" n
+      in
+      (* Each type within one shown is a part of the one it's shown within,
+         numbered in order, with its span *)
+      let within = ref None in
+      (* Parts between brackets, separated by commas *)
+      let bracketed opening closing each parts =
+        if parts = [] then add (opening ^ closing)
+        else begin
+          (* The part it's of is a group, whose items can be laid out a line
+             to each *)
+          if not !counting then groups := Option.fold ~none:[] ~some:fst !within :: !groups;
+          add opening;
+          List.iteri (fun i part ->
+              if i <> 0 then add ", ";
+              each part)
+            parts;
+          add closing
         end
+      in
+      let part f =
+        let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
+        let outer = !within and start = Buffer.length buf in
+        within := Some (path, ref 0);
+        f ();
+        spans := (path, (start, Buffer.length buf)) :: !spans;
+        within := outer
+      in
+      let rec go ty = part (fun () -> shape ty)
 
-      | Tuple items -> bracketed "(" ")" go items
+      (* A variable, counted while counting, and then named, if it's used
+         more than once *)
+      and var id =
+        if !counting then begin
+          let n = Option.value (List.assoc_opt id !uses) ~default:0 in
+          uses := (id, n + 1) :: List.remove_assoc id !uses;
+          None
+        end
+        else if List.assoc_opt id !uses = Some 1 then None
+        else match List.assoc_opt id !vars with
+          | Some name -> Some name
+          | None ->
+            let name = next () in
+            vars := (id, name) :: !vars;
+            Some name
 
-      | Record r ->
-        row `Record "{" "}" Fun.id (fun name ty -> add (name ^ " : "); go ty) r
+      and shape ty =
+        match (prune ty).shape with
+        | Var {contents = Unbound {id; _}} -> if !counting then ignore (var id) else add (Option.value (var id) ~default:"*")
+        | Var {contents = Link _} -> assert false
+        | Error _ -> add "<error>"
 
-      | Variant r ->
-        row `Variant "[" "]" (fun tag -> "#" ^ tag) (fun tag payload ->
-            add ("#" ^ tag);
-            match (prune payload).shape with
-            | Tuple [] -> ()
-            | _ -> add " "; atom payload)
-          r
+        | Rigid {abs; view} ->
+          add abs.name;
+          begin match args abs view with
+            | [] -> ()
+            | args ->
+              add "(";
+              List.iteri (fun i ty -> if i <> 0 then add ", "; go ty) args;
+              add ")"
+          end
 
-      (* Only within a row, but shown alone where they're why rows don't unify *)
-      | Present ty -> go ty
-      | Absent -> add "absent"
+        | Tuple items -> bracketed "(" ")" go items
 
-      (* A function's parameters and its result *)
-      | Function {input; exists; output} ->
-        let rec steps input exists output =
-          atom input;
-          add " -> ";
-          if exists <> [] then
-            add (Printf.sprintf "exists %s. " (String.concat ", " (List.map (fun abs -> abs.name) exists)));
-          match (prune output).shape with
-          | Function fn when exists = [] ->
-            (* The rest is a part of its own *)
-            part (fun () -> steps fn.input fn.exists fn.output)
-          | _ -> go output
+        | Record r ->
+          row `Record "{" "}" Fun.id (fun name ty -> add (name ^ " : "); go ty) r
+
+        | Variant r ->
+          row `Variant "[" "]" (fun tag -> "#" ^ tag) (fun tag payload ->
+              add ("#" ^ tag);
+              match (prune payload).shape with
+              | Tuple [] -> ()
+              | _ -> add " "; atom payload)
+            r
+
+        (* Only within a row, but shown alone where they're why rows don't unify *)
+        | Present ty -> go ty
+        | Absent -> add "absent"
+
+        (* A function's parameters and its result *)
+        | Function {input; exists; output} ->
+          let rec steps input exists output =
+            atom input;
+            add " -> ";
+            if exists <> [] then
+              add (Printf.sprintf "exists %s. " (String.concat ", " (List.map (fun abs -> abs.name) exists)));
+            match (prune output).shape with
+            | Function fn when exists = [] ->
+              (* The rest is a part of its own *)
+              part (fun () -> steps fn.input fn.exists fn.output)
+            | _ -> go output
+          in
+          steps input exists output
+
+        | Recurs r ->
+          match List.assq_opt r !recs with
+          | Some name -> add name
+          | None ->
+            let cyclic = contains (function Recurs r' -> r' == r | _ -> false) r.body in
+            let name = if cyclic then next () else "_" in
+            (* The name is only bound within the body, so the type is shown
+               whole again anywhere else *)
+            let outer = !recs in
+            recs := (r, name) :: outer;
+            add (if r.co then "corec" else "rec");
+            (* The index, by the recursion's name, or a variable's, if it says
+               anything, and nothing when it's absent *)
+            begin match (prune r.index).shape with
+              | Rigid {abs; _} -> add ("@" ^ abs.name)
+              | Var {contents = Unbound {id; _}} -> Option.iter (fun v -> add ("@" ^ v)) (var id)
+              | _ -> ()
+            end;
+            add (Printf.sprintf " %s. " name);
+            if r.exists <> [] then
+              add (Printf.sprintf "exists %s. " (String.concat ", " (List.map (fun abs -> abs.name) r.exists)));
+            go r.body;
+            recs := outer
+
+      (* A type where it's a part of what's around it, like a parameter or a
+         payload, in parentheses if it would go on past its end *)
+      and atom ty =
+        let open_ended =
+          match (prune ty).shape with
+          | Function _ -> true
+          | Recurs r -> not (List.mem_assq r !recs)
+          | _ -> false
         in
-        steps input exists output
+        if open_ended then add "(";
+        go ty;
+        if open_ended then add ")"
 
-      | Recurs r ->
-        match List.assq_opt r !recs with
-        | Some name -> add name
+      (* A row's fields, between brackets, each shown by [present] if it's
+         present, as `-name` if it's absent, or as `name?` if it's a flag,
+         with the flag's name after if it appears more than once. Without a
+         rest, those absent aren't shown, since those not listed are absent
+         too. With a rest that appears once, nor are flags that appear once,
+         since the rest could have those fields anyway. *)
+      and row kind opening closing label present r =
+        let fields, rest = flatten kind r in
+        let once ty =
+          match ty.shape with
+          | Var {contents = Unbound {id; _}} -> not !counting && List.assoc_opt id !uses = Some 1
+          | _ -> false
+        in
+        let fields =
+          List.fold_left (fun acc (name, field) ->
+              let field = prune field in
+              let hidden =
+                match field.shape with
+                | Absent -> rest = None
+                | Var _ -> once field && Option.fold ~none:false ~some:once rest
+                | _ -> false
+              in
+              if List.mem_assoc name acc || hidden then acc else acc @ [name, field])
+            [] fields
+        in
+        let field (name, field) =
+          match (prune field).shape with
+          | Present ty -> present name ty
+          | Absent -> add ("-" ^ label name)
+          | Var {contents = Unbound {id; _}} ->
+            add (label name ^ "?");
+            if !counting || List.assoc_opt id !uses <> Some 1 then shape field
+          | _ -> add (label name ^ " : "); go field
+        in
+        let tail rest =
+          add "..";
+          match rest.shape with
+          | Var {contents = Unbound {id; _}} when not !counting && List.assoc_opt id !uses = Some 1 -> ()
+          | _ -> go rest
+        in
+        bracketed opening closing (function `Field f -> field f | `Rest r -> tail r)
+          (List.map (fun f -> `Field f) fields @ List.map (fun r -> `Rest r) (Option.to_list rest))
+      in
+      List.iter (fun ty -> recs := []; go ty) tys;
+      counting := false;
+      count := 0;
+      vars := [];
+      List.map (fun ty ->
+          Buffer.clear buf;
+          spans := [];
+          groups := [];
+          recs := [];
+          go ty;
+          Buffer.contents buf, !spans, !groups)
+        tys
+
+    (* Each type's text and the spans of its parts *)
+    let show_all_spans tys = List.map (fun (text, spans, _) -> text, spans) (show_all_parts tys)
+
+    let show_all tys = List.map fst (show_all_spans tys)
+    let show ty = List.hd (show_all [ty])
+  end
+  include Show
+
+  module Describe = struct
+    (* Whether a node's type is an error, so the node has one *)
+    let is_error ty = match ty.shape with Error _ -> true | _ -> false
+
+    (* What literals like [written] are called *)
+    let kind = function Number _ -> "numerals" | Char _ -> "characters" | String _ -> "strings"
+
+    (* What's imported, as it's written in errors: a hash by its first digits *)
+    let short s = if Expr.is_hash s then String.sub s 0 8 else s
+
+    let describe = function
+      | Mismatch {why; _} -> why
+      | Unbound_variable name -> "unbound variable " ^ name
+      | Unimportable {hash; why} -> "can't import " ^ short hash ^ ": " ^ why
+      | Has_errors name -> short name ^ " has errors, so what it gives may not all be there"
+      | Bound_twice name -> name ^ " is bound twice"
+      | Or_binds -> "both sides of `or` must bind the same variables"
+      | Missing w -> "patterns are not exhaustive, missing " ^ w
+      | Ambiguous ->
+        "patterns are only exhaustive if more variant types are closed, \
+         and which ones is ambiguous: add a catch-all clause or a type annotation"
+      | Escapes_parameter -> "abstract type escapes through a parameter"
+      | Escapes_recursion name -> "abstract type " ^ name ^ " escapes the recursion"
+      | Escapes_bind name ->
+        "abstract type " ^ name ^ " escapes the rest of the bind, which the builder may run more than once"
+      | Index_escapes {name; co = false} -> "subterms in `" ^ name ^ "` can't leave it, except in what it gives back"
+      | Index_escapes {name; co = true} -> "what `" ^ name ^ "` is yet to make can't leave it, except in the layer it makes"
+      | Index_passed_in -> "recursion index can't be passed back in, through an accumulator or a parameter of the result"
+      | Not_unrolled -> "a `recur`'s pattern must unroll its input, as in `&p`"
+      | Unfolds_unmade name -> "what `" ^ name ^ "` is yet to make can't be unfolded, since it's made only when it's looked at"
+      | Outside "forget" -> "`forget` is only within a `recur`"
+      | Outside form -> "`" ^ form ^ "` is only within a `corecur`"
+      | Still_indexed "forget" -> "what's forgotten can't be continued with"
+      | Still_indexed _ -> "`^` takes codata that's all there, not what a `corecur` is yet to make"
+      | Too_many_arguments {given; takes} ->
+        Printf.sprintf "applied to %d argument%s, but it takes %d" given (if given = 1 then "" else "s") takes
+      | No_builder field ->
+        (if String.equal field "bind" then "`let p <- e`" else "`pure`") ^ " must be within a `with`, which gives its builder"
+      | Unknown_type name -> "unknown type " ^ name
+      | Flag_and_type name -> "'" ^ name ^ " is both whether a field is present, after `?`, and a type"
+      | Not_positive _ -> "recursive type is not strictly positive"
+      | Not_constant name ->
+        name ^ " isn't known until the program runs, so it can't be a notation"
+      | Unreadable what -> "the notation reads this as " ^ what
+      | Unmatchable -> "the notation reads this as something with a function or codata in it, which can't be matched"
+      | No_notation (written, ty) -> "no notation in scope reads " ^ kind written ^ " as " ^ show ty
+      | Not_read written -> "the notation doesn't read " ^ kind written
+      | Ambiguous_notation choices ->
+        "which notation reads this is ambiguous: it could be "
+        ^ String.concat " or " (List.map (fun (name, fields) -> String.concat "." (name :: fields)) choices)
+        ^ ", so write one with `using`"
+
+  end
+  include Describe
+
+  (* Copying types, to generalize and instantiate them *)
+  module Generic = struct
+    (* Copies a type, preserving cycles, with [leaf] choosing replacements for
+       variables and abstract types, and [notes] for the copies' notes, which
+       are shared by default. Types copied by one [copy leaf] share their
+       copies of recursive types. *)
+    let copy ?(notes = Fun.id) ?(index = Fun.id) leaf =
+      let recs = ref [] in
+      let rec go ty =
+        let ty = prune ty in
+        let like shape = {shape; notes = notes ty.notes} in
+        match leaf ty with
+        | Some ty -> ty
         | None ->
-          let cyclic = contains (function Recurs r' -> r' == r | _ -> false) r.body in
-          let name = if cyclic then next () else "_" in
-          (* The name is only bound within the body, so the type is shown
-             whole again anywhere else *)
-          let outer = !recs in
-          recs := (r, name) :: outer;
-          add (if r.co then "corec" else "rec");
-          (* The index, by the recursion's name, or a variable's, if it says
-             anything, and nothing when it's absent *)
-          begin match (prune r.index).shape with
-            | Rigid {abs; _} -> add ("@" ^ abs.name)
-            | Var {contents = Unbound {id; _}} -> Option.iter (fun v -> add ("@" ^ v)) (var id)
+        match ty.shape with
+        | Record r -> like (Record (row r))
+        | Variant r -> like (Variant (row r))
+        | Tuple items -> like (Tuple (List.map go items))
+        | Function fn -> like (Function {fn with input = go fn.input; output = go fn.output})
+        | Present ty -> like (Present (go ty))
+        | Recurs r ->
+          begin match List.assq_opt r !recs with
+            | Some copy -> copy
+            | None ->
+              let r' = {r with index = index (go r.index)} in
+              let copy = like (Recurs r') in
+              recs := (r, copy) :: !recs;
+              r'.body <- go r.body;
+              copy
+          end
+        | Rigid r -> like (Rigid {r with view = go r.view})
+        | _ -> ty
+      and row {fields; rest} =
+        {fields = List.map (fun (name, ty) -> name, go ty) fields; rest = Option.map go rest}
+      in
+      go
+
+    let memo () =
+      let table = Hashtbl.create 16 in
+      fun (id : int) make ->
+        match Hashtbl.find_opt table id with
+        | Some ty -> ty
+        | None ->
+          let ty = make () in
+          Hashtbl.add table id ty;
+          ty
+
+    let generalize ty =
+      iter (fun ty ->
+          begin match ty.shape with
+            | Var {contents = Unbound u} when u.level > !level -> u.level <- generic
             | _ -> ()
           end;
-          add (Printf.sprintf " %s. " name);
-          if r.exists <> [] then
-            add (Printf.sprintf "exists %s. " (String.concat ", " (List.map (fun abs -> abs.name) r.exists)));
-          go r.body;
-          recs := outer
-
-    (* A type where it's a part of what's around it, like a parameter or a
-       payload, in parentheses if it would go on past its end *)
-    and atom ty =
-      let open_ended =
-        match (prune ty).shape with
-        | Function _ -> true
-        | Recurs r -> not (List.mem_assq r !recs)
-        | _ -> false
-      in
-      if open_ended then add "(";
-      go ty;
-      if open_ended then add ")"
-
-    (* A row's fields, between brackets, each shown by [present] if it's
-       present, as `-name` if it's absent, or as `name?` if it's a flag,
-       with the flag's name after if it appears more than once. Without a
-       rest, those absent aren't shown, since those not listed are absent
-       too. With a rest that appears once, nor are flags that appear once,
-       since the rest could have those fields anyway. *)
-    and row kind opening closing label present r =
-      let fields, rest = flatten kind r in
-      let once ty =
-        match ty.shape with
-        | Var {contents = Unbound {id; _}} -> not !counting && List.assoc_opt id !uses = Some 1
-        | _ -> false
-      in
-      let fields =
-        List.fold_left (fun acc (name, field) ->
-            let field = prune field in
-            let hidden =
-              match field.shape with
-              | Absent -> rest = None
-              | Var _ -> once field && Option.fold ~none:false ~some:once rest
-              | _ -> false
-            in
-            if List.mem_assoc name acc || hidden then acc else acc @ [name, field])
-          [] fields
-      in
-      let field (name, field) =
-        match (prune field).shape with
-        | Present ty -> present name ty
-        | Absent -> add ("-" ^ label name)
-        | Var {contents = Unbound {id; _}} ->
-          add (label name ^ "?");
-          if !counting || List.assoc_opt id !uses <> Some 1 then shape field
-        | _ -> add (label name ^ " : "); go field
-      in
-      let tail rest =
-        add "..";
-        match rest.shape with
-        | Var {contents = Unbound {id; _}} when not !counting && List.assoc_opt id !uses = Some 1 -> ()
-        | _ -> go rest
-      in
-      bracketed opening closing (function `Field f -> field f | `Rest r -> tail r)
-        (List.map (fun f -> `Field f) fields @ List.map (fun r -> `Rest r) (Option.to_list rest))
-    in
-    List.iter (fun ty -> recs := []; go ty) tys;
-    counting := false;
-    count := 0;
-    vars := [];
-    List.map (fun ty ->
-        Buffer.clear buf;
-        spans := [];
-        groups := [];
-        recs := [];
-        go ty;
-        Buffer.contents buf, !spans, !groups)
-      tys
-
-  (* Each type's text and the spans of its parts *)
-  let show_all_spans tys = List.map (fun (text, spans, _) -> text, spans) (show_all_parts tys)
-
-  let show_all tys = List.map fst (show_all_spans tys)
-  let show ty = List.hd (show_all [ty])
-
-  (* Whether a node's type is an error, so the node has one *)
-  let is_error ty = match ty.shape with Error _ -> true | _ -> false
-
-  (* What literals like [written] are called *)
-  let kind = function Number _ -> "numerals" | Char _ -> "characters" | String _ -> "strings"
-
-  (* What's imported, as it's written in errors: a hash by its first digits *)
-  let short s = if Expr.is_hash s then String.sub s 0 8 else s
-
-  let describe = function
-    | Mismatch {why; _} -> why
-    | Unbound_variable name -> "unbound variable " ^ name
-    | Unimportable {hash; why} -> "can't import " ^ short hash ^ ": " ^ why
-    | Has_errors name -> short name ^ " has errors, so what it gives may not all be there"
-    | Bound_twice name -> name ^ " is bound twice"
-    | Or_binds -> "both sides of `or` must bind the same variables"
-    | Missing w -> "patterns are not exhaustive, missing " ^ w
-    | Ambiguous ->
-      "patterns are only exhaustive if more variant types are closed, \
-       and which ones is ambiguous: add a catch-all clause or a type annotation"
-    | Escapes_parameter -> "abstract type escapes through a parameter"
-    | Escapes_recursion name -> "abstract type " ^ name ^ " escapes the recursion"
-    | Escapes_bind name ->
-      "abstract type " ^ name ^ " escapes the rest of the bind, which the builder may run more than once"
-    | Index_escapes {name; co = false} -> "subterms in `" ^ name ^ "` can't leave it, except in what it gives back"
-    | Index_escapes {name; co = true} -> "what `" ^ name ^ "` is yet to make can't leave it, except in the layer it makes"
-    | Index_passed_in -> "recursion index can't be passed back in, through an accumulator or a parameter of the result"
-    | Not_unrolled -> "a `recur`'s pattern must unroll its input, as in `&p`"
-    | Unfolds_unmade name -> "what `" ^ name ^ "` is yet to make can't be unfolded, since it's made only when it's looked at"
-    | Outside "forget" -> "`forget` is only within a `recur`"
-    | Outside form -> "`" ^ form ^ "` is only within a `corecur`"
-    | Still_indexed "forget" -> "what's forgotten can't be continued with"
-    | Still_indexed _ -> "`^` takes codata that's all there, not what a `corecur` is yet to make"
-    | Too_many_arguments {given; takes} ->
-      Printf.sprintf "applied to %d argument%s, but it takes %d" given (if given = 1 then "" else "s") takes
-    | No_builder field ->
-      (if String.equal field "bind" then "`let p <- e`" else "`pure`") ^ " must be within a `with`, which gives its builder"
-    | Unknown_type name -> "unknown type " ^ name
-    | Flag_and_type name -> "'" ^ name ^ " is both whether a field is present, after `?`, and a type"
-    | Not_positive _ -> "recursive type is not strictly positive"
-    | Not_constant name ->
-      name ^ " isn't known until the program runs, so it can't be a notation"
-    | Unreadable what -> "the notation reads this as " ^ what
-    | Unmatchable -> "the notation reads this as something with a function or codata in it, which can't be matched"
-    | No_notation (written, ty) -> "no notation in scope reads " ^ kind written ^ " as " ^ show ty
-    | Not_read written -> "the notation doesn't read " ^ kind written
-    | Ambiguous_notation choices ->
-      "which notation reads this is ambiguous: it could be "
-      ^ String.concat " or " (List.map (fun (name, fields) -> String.concat "." (name :: fields)) choices)
-      ^ ", so write one with `using`"
-
-  (* Copies a type, preserving cycles, with [leaf] choosing replacements for
-     variables and abstract types, and [notes] for the copies' notes, which
-     are shared by default. Types copied by one [copy leaf] share their
-     copies of recursive types. *)
-  let copy ?(notes = Fun.id) ?(index = Fun.id) leaf =
-    let recs = ref [] in
-    let rec go ty =
-      let ty = prune ty in
-      let like shape = {shape; notes = notes ty.notes} in
-      match leaf ty with
-      | Some ty -> ty
-      | None ->
-      match ty.shape with
-      | Record r -> like (Record (row r))
-      | Variant r -> like (Variant (row r))
-      | Tuple items -> like (Tuple (List.map go items))
-      | Function fn -> like (Function {fn with input = go fn.input; output = go fn.output})
-      | Present ty -> like (Present (go ty))
-      | Recurs r ->
-        begin match List.assq_opt r !recs with
-          | Some copy -> copy
-          | None ->
-            let r' = {r with index = index (go r.index)} in
-            let copy = like (Recurs r') in
-            recs := (r, copy) :: !recs;
-            r'.body <- go r.body;
-            copy
-        end
-      | Rigid r -> like (Rigid {r with view = go r.view})
-      | _ -> ty
-    and row {fields; rest} =
-      {fields = List.map (fun (name, ty) -> name, go ty) fields; rest = Option.map go rest}
-    in
-    go
-
-  let memo () =
-    let table = Hashtbl.create 16 in
-    fun (id : int) make ->
-      match Hashtbl.find_opt table id with
-      | Some ty -> ty
-      | None ->
-        let ty = make () in
-        Hashtbl.add table id ty;
+          match !(root ty.notes) with
+          | Notations n when n.level > !level -> n.level <- generic
+          | _ -> ())
         ty
 
-  let generalize ty =
-    iter (fun ty ->
+    (* Copies only when needed, so recursive types keep their identity *)
+    let instantiate ty =
+      let fresh_for = memo () and copies = memo () in
+      let is_generic ty =
+        level_of ty.notes = generic
+        || match ty.shape with Var {contents = Unbound u} -> u.level = generic | _ -> false
+      in
+      let copy_notes cell =
+        let cell = root cell in
+        match !cell with
+        | Notations {level; id; set} when level = generic -> copies id (fun () -> notes set)
+        | _ -> cell
+      in
+      let generic_var ty =
+        match ty.shape with
+        | Var {contents = Unbound u} when u.level = generic ->
+          Some (fresh_for u.id (fun () -> {(fresh ()) with notes = copy_notes ty.notes}))
+        | _ -> None
+      in
+      try iter (fun ty -> if is_generic ty then raise Exit) ty; ty
+      with Exit -> copy ~notes:copy_notes generic_var ty
+
+    (* The abstract types in a type, other than those quantified by a function
+       type or codata within it *)
+    let abstracts ty =
+      let found = ref [] and bound = ref [] in
+      iter (fun ty ->
+          match ty.shape with
+          | Rigid {abs; _} when not (List.memq abs !found) -> found := !found @ [abs]
+          | Function {exists; _} | Recurs {exists; _} -> bound := exists @ !bound
+          | _ -> ())
+        ty;
+      List.filter (fun abs -> not (List.memq abs !bound)) !found
+
+    (* Abstract types introduced within the current function *)
+    let existentials ty = List.filter (fun abs -> abs.fun_level > !fun_level) (abstracts ty)
+
+    let mentions abss ty = contains (function Rigid {abs; _} -> List.memq abs abss | _ -> false) ty
+
+    (* Whether the abstract type [abs] occurs negatively in a type: within
+       an odd number of functions' parameters. Within another abstract type,
+       where its parameters' variance isn't known, every occurrence counts. *)
+    let negative abs ty =
+      let seen = ref [] in
+      let rec go positive ty =
+        match (prune ty).shape with
+        | Rigid r when r.abs == abs -> not positive
+        | Rigid r -> mentions [abs] r.view
+        | Tuple items -> List.exists (go positive) items
+        | Record r | Variant r ->
+          List.exists (fun (_, ty) -> go positive ty) r.fields || Option.fold ~none:false ~some:(go positive) r.rest
+        | Function fn -> go (not positive) fn.input || go positive fn.output
+        | Recurs r when not (List.exists (fun (r', p) -> r' == r && p = positive) !seen) ->
+          seen := (r, positive) :: !seen;
+          go positive r.index || go positive r.body
+        | Present ty -> go positive ty
+        | _ -> false
+      in
+      go true ty
+
+    (* At application, each existential gets a fresh abstract type, keeping the
+       original underlying type to find its parameters *)
+    let open_exists ty =
+      let ty = prune ty in
+      match ty.shape with
+      | Function fn when fn.exists <> [] ->
+        let fresh_for = memo () in
+        let rec output ty =
+          copy (fun ty ->
+              match ty.shape with
+              | Rigid r when List.memq r.abs fn.exists ->
+                let abs = fresh_for r.abs.id (fun () -> abstract r.abs.name r.abs.repr) in
+                Some {ty with shape = Rigid {abs; view = output r.view}}
+              | _ -> None)
+            ty
+        in
+        {ty with shape = Function {fn with exists = []; output = output fn.output}}
+      | _ -> ty
+
+    (* A layer of the codata [ty], [r], as an unfold sees it: each of its
+       existentials gets a fresh abstract type, as at an application, while
+       what's below the layer keeps its own *)
+    let open_layer ty r =
+      if r.exists = [] then r.body
+      else
+        let fresh_for = memo () in
+        let rec layer t =
+          copy (fun t ->
+              match t.shape with
+              | Recurs r' when r' == r -> Some ty
+              | Rigid x when List.memq x.abs r.exists ->
+                let abs = fresh_for x.abs.id (fun () -> abstract x.abs.name x.abs.repr) in
+                Some {t with shape = Rigid {abs; view = layer x.view}}
+              | _ -> None)
+            t
+        in
+        layer r.body
+
+  end
+  include Generic
+
+  module Unify = struct
+    (* Undoes the changes made by the current unification, so a failed one
+       leaves types as they were *)
+    let trail = ref []
+    let save undo = trail := undo :: !trail
+
+    (* Unification stops at the first failure, saying why *)
+    exception Fail of string
+
+    (* A type may only contain itself through a recursive type, and not within a
+       function's parameters, so recursive types stay strictly positive. Looking
+       through abstract types forbids recursion via their underlying types. *)
+    let occurs var ty =
+      let lv, fl = match !var with Unbound u -> u.level, u.fun_level | Link _ -> generic, max_int in
+      (* Through underlying types too, so an abstract type can't carry a
+         `recur` index out of its scope. Notes are lowered like variables.
+         What's lowered is saved only if it is, so the walk allocates little. *)
+      let lower ty =
         begin match ty.shape with
-          | Var {contents = Unbound u} when u.level > !level -> u.level <- generic
+          | Var {contents = Unbound u} when u.level > lv || u.fun_level > fl ->
+            let level = u.level and fun_level = u.fun_level in
+            save (fun () -> u.level <- level; u.fun_level <- fun_level);
+            u.level <- min level lv;
+            u.fun_level <- min fun_level fl
+          | Rigid {abs; _} when abs.fun_level > fl ->
+            let fun_level = abs.fun_level in
+            save (fun () -> abs.fun_level <- fun_level);
+            abs.fun_level <- fl
           | _ -> ()
         end;
         match !(root ty.notes) with
-        | Notations n when n.level > !level -> n.level <- generic
-        | _ -> ())
-      ty
-
-  (* Copies only when needed, so recursive types keep their identity *)
-  let instantiate ty =
-    let fresh_for = memo () and copies = memo () in
-    let is_generic ty =
-      level_of ty.notes = generic
-      || match ty.shape with Var {contents = Unbound u} -> u.level = generic | _ -> false
-    in
-    let copy_notes cell =
-      let cell = root cell in
-      match !cell with
-      | Notations {level; id; set} when level = generic -> copies id (fun () -> notes set)
-      | _ -> cell
-    in
-    let generic_var ty =
-      match ty.shape with
-      | Var {contents = Unbound u} when u.level = generic ->
-        Some (fresh_for u.id (fun () -> {(fresh ()) with notes = copy_notes ty.notes}))
-      | _ -> None
-    in
-    try iter (fun ty -> if is_generic ty then raise Exit) ty; ty
-    with Exit -> copy ~notes:copy_notes generic_var ty
-
-  (* The abstract types in a type, other than those quantified by a function
-     type or codata within it *)
-  let abstracts ty =
-    let found = ref [] and bound = ref [] in
-    iter (fun ty ->
-        match ty.shape with
-        | Rigid {abs; _} when not (List.memq abs !found) -> found := !found @ [abs]
-        | Function {exists; _} | Recurs {exists; _} -> bound := exists @ !bound
-        | _ -> ())
-      ty;
-    List.filter (fun abs -> not (List.memq abs !bound)) !found
-
-  (* Abstract types introduced within the current function *)
-  let existentials ty = List.filter (fun abs -> abs.fun_level > !fun_level) (abstracts ty)
-
-  let mentions abss ty = contains (function Rigid {abs; _} -> List.memq abs abss | _ -> false) ty
-
-  (* Whether the abstract type [abs] occurs negatively in a type: within
-     an odd number of functions' parameters. Within another abstract type,
-     where its parameters' variance isn't known, every occurrence counts. *)
-  let negative abs ty =
-    let seen = ref [] in
-    let rec go positive ty =
-      match (prune ty).shape with
-      | Rigid r when r.abs == abs -> not positive
-      | Rigid r -> mentions [abs] r.view
-      | Tuple items -> List.exists (go positive) items
-      | Record r | Variant r ->
-        List.exists (fun (_, ty) -> go positive ty) r.fields || Option.fold ~none:false ~some:(go positive) r.rest
-      | Function fn -> go (not positive) fn.input || go positive fn.output
-      | Recurs r when not (List.exists (fun (r', p) -> r' == r && p = positive) !seen) ->
-        seen := (r, positive) :: !seen;
-        go positive r.index || go positive r.body
-      | Present ty -> go positive ty
-      | _ -> false
-    in
-    go true ty
-
-  (* At application, each existential gets a fresh abstract type, keeping the
-     original underlying type to find its parameters *)
-  let open_exists ty =
-    let ty = prune ty in
-    match ty.shape with
-    | Function fn when fn.exists <> [] ->
-      let fresh_for = memo () in
-      let rec output ty =
-        copy (fun ty ->
-            match ty.shape with
-            | Rigid r when List.memq r.abs fn.exists ->
-              let abs = fresh_for r.abs.id (fun () -> abstract r.abs.name r.abs.repr) in
-              Some {ty with shape = Rigid {abs; view = output r.view}}
-            | _ -> None)
-          ty
-      in
-      {ty with shape = Function {fn with exists = []; output = output fn.output}}
-    | _ -> ty
-
-  (* A layer of the codata [ty], [r], as an unfold sees it: each of its
-     existentials gets a fresh abstract type, as at an application, while
-     what's below the layer keeps its own *)
-  let open_layer ty r =
-    if r.exists = [] then r.body
-    else
-      let fresh_for = memo () in
-      let rec layer t =
-        copy (fun t ->
-            match t.shape with
-            | Recurs r' when r' == r -> Some ty
-            | Rigid x when List.memq x.abs r.exists ->
-              let abs = fresh_for x.abs.id (fun () -> abstract x.abs.name x.abs.repr) in
-              Some {t with shape = Rigid {abs; view = layer x.view}}
-            | _ -> None)
-          t
-      in
-      layer r.body
-
-  (* Undoes the changes made by the current unification, so a failed one
-     leaves types as they were *)
-  let trail = ref []
-  let save undo = trail := undo :: !trail
-
-  (* Unification stops at the first failure, saying why *)
-  exception Fail of string
-
-  (* A type may only contain itself through a recursive type, and not within a
-     function's parameters, so recursive types stay strictly positive. Looking
-     through abstract types forbids recursion via their underlying types. *)
-  let occurs var ty =
-    let lv, fl = match !var with Unbound u -> u.level, u.fun_level | Link _ -> generic, max_int in
-    (* Through underlying types too, so an abstract type can't carry a
-       `recur` index out of its scope. Notes are lowered like variables.
-       What's lowered is saved only if it is, so the walk allocates little. *)
-    let lower ty =
-      begin match ty.shape with
-        | Var {contents = Unbound u} when u.level > lv || u.fun_level > fl ->
-          let level = u.level and fun_level = u.fun_level in
-          save (fun () -> u.level <- level; u.fun_level <- fun_level);
-          u.level <- min level lv;
-          u.fun_level <- min fun_level fl
-        | Rigid {abs; _} when abs.fun_level > fl ->
-          let fun_level = abs.fun_level in
-          save (fun () -> abs.fun_level <- fun_level);
-          abs.fun_level <- fl
+        | Notations n when n.level > lv ->
+          let level = n.level in
+          save (fun () -> n.level <- level);
+          n.level <- lv
         | _ -> ()
-      end;
-      match !(root ty.notes) with
-      | Notations n when n.level > lv ->
-        let level = n.level in
-        save (fun () -> n.level <- level);
-        n.level <- lv
-      | _ -> ()
-    in
-    let seen = ref [] in
-    let rec go guarded positive ty =
-      let ty = prune ty in
-      lower ty;
-      match ty.shape with
-      | Var v when v == var ->
-        if not (guarded && positive) then raise (Fail "infinite type")
-      | Tuple items -> List.iter (go guarded positive) items
-      | Record r | Variant r ->
-        List.iter (fun (_, ty) -> go guarded positive ty) r.fields;
-        Option.iter (go guarded positive) r.rest
-      | Function fn ->
-        go guarded false fn.input;
-        go guarded positive fn.output
-      | Recurs r when not (List.exists (fun (r', p) -> r' == r && p = positive) !seen) ->
-        seen := (r, positive) :: !seen;
-        go guarded positive r.index;
-        go true positive r.body
-      | Rigid r -> go false false r.view
-      | Present ty -> go guarded positive ty
-      | _ -> ()
-    in
-    go false true ty
+      in
+      let seen = ref [] in
+      let rec go guarded positive ty =
+        let ty = prune ty in
+        lower ty;
+        match ty.shape with
+        | Var v when v == var ->
+          if not (guarded && positive) then raise (Fail "infinite type")
+        | Tuple items -> List.iter (go guarded positive) items
+        | Record r | Variant r ->
+          List.iter (fun (_, ty) -> go guarded positive ty) r.fields;
+          Option.iter (go guarded positive) r.rest
+        | Function fn ->
+          go guarded false fn.input;
+          go guarded positive fn.output
+        | Recurs r when not (List.exists (fun (r', p) -> r' == r && p = positive) !seen) ->
+          seen := (r, positive) :: !seen;
+          go guarded positive r.index;
+          go true positive r.body
+        | Rigid r -> go false false r.view
+        | Present ty -> go guarded positive ty
+        | _ -> ()
+      in
+      go false true ty
 
-  (* Merges two types' notes, into a cell with the union of their
-     notations *)
-  let merge a b =
-    let a = root a and b = root b in
-    if a != b then
-      match !a, !b with
-      | Notations x, Notations y ->
-        let old_a = !a and old_b = !b in
-        save (fun () -> a := old_a; b := old_b);
-        a := Notations {set = union x.set y.set; level = min x.level y.level; id = x.id};
-        b := Merged a
-      | _ -> assert false
+    (* Merges two types' notes, into a cell with the union of their
+       notations *)
+    let merge a b =
+      let a = root a and b = root b in
+      if a != b then
+        match !a, !b with
+        | Notations x, Notations y ->
+          let old_a = !a and old_b = !b in
+          save (fun () -> a := old_a; b := old_b);
+          a := Notations {set = union x.set y.set; level = min x.level y.level; id = x.id};
+          b := Merged a
+        | _ -> assert false
 
-  let unify a b =
-    let seen = ref [] and renamed = ref [] and binders = ref [] in
-    let rec go a b =
-      let a = prune a and b = prune b in
-      match a.shape, b.shape with
-      | Error _, _ | _, Error _ -> ()
-      | Var v1, Var v2 when v1 == v2 -> ()
-      | Var v, _ -> link v a b
-      | _, Var v -> link v b a
-      | shapes ->
-        merge a.notes b.notes;
-        match shapes with
-        | Tuple t1, Tuple t2 when List.compare_lengths t1 t2 = 0 -> List.iter2 go t1 t2
-        | Record r1, Record r2 -> rows `Record r1 r2
-        | Variant r1, Variant r2 -> rows `Variant r1 r2
-        | Function f1, Function f2 ->
-          if List.compare_lengths f1.exists f2.exists <> 0 then
-            raise (Fail "functions with different numbers of existential types");
-          go f1.input f2.input;
-          (* Existentials match up to renaming *)
-          let outer = !renamed and outer_binders = !binders in
-          if not (List.for_all (fun abs -> List.memq abs f2.exists) f1.exists) then
-            binders := (f1.exists, f2.exists) :: outer_binders;
-          go f1.output f2.output;
-          renamed := outer;
-          binders := outer_binders
-        | Recurs r1, Recurs r2 when r1.co <> r2.co -> mismatch a b
-        | Recurs r1, Recurs r2 ->
-          if r1 != r2 && not (List.exists (fun (x, y) -> x == r1 && y == r2) !seen) then begin
-            seen := (r1, r2) :: !seen;
-            if List.compare_lengths r1.exists r2.exists <> 0 then
-              raise (Fail "codata with different numbers of existential types");
-            (try go r1.index r2.index with Fail _ -> mismatch a b);
+    let unify a b =
+      let seen = ref [] and renamed = ref [] and binders = ref [] in
+      let rec go a b =
+        let a = prune a and b = prune b in
+        match a.shape, b.shape with
+        | Error _, _ | _, Error _ -> ()
+        | Var v1, Var v2 when v1 == v2 -> ()
+        | Var v, _ -> link v a b
+        | _, Var v -> link v b a
+        | shapes ->
+          merge a.notes b.notes;
+          match shapes with
+          | Tuple t1, Tuple t2 when List.compare_lengths t1 t2 = 0 -> List.iter2 go t1 t2
+          | Record r1, Record r2 -> rows `Record r1 r2
+          | Variant r1, Variant r2 -> rows `Variant r1 r2
+          | Function f1, Function f2 ->
+            if List.compare_lengths f1.exists f2.exists <> 0 then
+              raise (Fail "functions with different numbers of existential types");
+            go f1.input f2.input;
+            (* Existentials match up to renaming *)
             let outer = !renamed and outer_binders = !binders in
-            if not (List.for_all (fun abs -> List.memq abs r2.exists) r1.exists) then
-              binders := (r1.exists, r2.exists) :: outer_binders;
-            go r1.body r2.body;
+            if not (List.for_all (fun abs -> List.memq abs f2.exists) f1.exists) then
+              binders := (f1.exists, f2.exists) :: outer_binders;
+            go f1.output f2.output;
             renamed := outer;
             binders := outer_binders
-          end
-        | Rigid r1, Rigid r2 when r1.abs == r2.abs -> go r1.view r2.view
-        (* Renamed existentials are compared by their parameters, so their
-           underlying types stay hidden *)
-        | Rigid r1, Rigid r2 when rename r1.abs r2.abs ->
-          let args1 = args r1.abs r1.view and args2 = args r2.abs r2.view in
-          if List.compare_lengths args1 args2 <> 0 then mismatch a b;
-          List.iter2 go args1 args2
-        | Present t1, Present t2 -> go t1 t2
-        | Absent, Absent -> ()
-        | _ -> mismatch a b
+          | Recurs r1, Recurs r2 when r1.co <> r2.co -> mismatch a b
+          | Recurs r1, Recurs r2 ->
+            if r1 != r2 && not (List.exists (fun (x, y) -> x == r1 && y == r2) !seen) then begin
+              seen := (r1, r2) :: !seen;
+              if List.compare_lengths r1.exists r2.exists <> 0 then
+                raise (Fail "codata with different numbers of existential types");
+              (try go r1.index r2.index with Fail _ -> mismatch a b);
+              let outer = !renamed and outer_binders = !binders in
+              if not (List.for_all (fun abs -> List.memq abs r2.exists) r1.exists) then
+                binders := (r1.exists, r2.exists) :: outer_binders;
+              go r1.body r2.body;
+              renamed := outer;
+              binders := outer_binders
+            end
+          | Rigid r1, Rigid r2 when r1.abs == r2.abs -> go r1.view r2.view
+          (* Renamed existentials are compared by their parameters, so their
+             underlying types stay hidden *)
+          | Rigid r1, Rigid r2 when rename r1.abs r2.abs ->
+            let args1 = args r1.abs r1.view and args2 = args r2.abs r2.view in
+            if List.compare_lengths args1 args2 <> 0 then mismatch a b;
+            List.iter2 go args1 args2
+          | Present t1, Present t2 -> go t1 t2
+          | Absent, Absent -> ()
+          | _ -> mismatch a b
 
-    (* Binds the variable [v] of the type [var] to [ty], whose notes become
-       the variable's too *)
-    and link v var ty =
-      occurs v ty;
-      let old = !v in
-      save (fun () -> v := old);
-      v := Link ty;
-      merge var.notes ty.notes
+      (* Binds the variable [v] of the type [var] to [ty], whose notes become
+         the variable's too *)
+      and link v var ty =
+        occurs v ty;
+        let old = !v in
+        save (fun () -> v := old);
+        v := Link ty;
+        merge var.notes ty.notes
 
-    (* Pairs two existentials, one from each function type, the first time
-       they meet; each may only be paired once *)
-    and rename x y =
-      let among (xs, ys) = List.memq x xs && List.memq y ys || List.memq y xs && List.memq x ys in
-      let pairs (x', y') = x' == x && y' == y || x' == y && y' == x in
-      let either (x', y') = x' == x || x' == y || y' == x || y' == y in
-      List.exists pairs !renamed
-      || List.exists among !binders && not (List.exists either !renamed)
-         && (renamed := (x, y) :: !renamed; true)
+      (* Pairs two existentials, one from each function type, the first time
+         they meet; each may only be paired once *)
+      and rename x y =
+        let among (xs, ys) = List.memq x xs && List.memq y ys || List.memq y xs && List.memq x ys in
+        let pairs (x', y') = x' == x && y' == y || x' == y && y' == x in
+        let either (x', y') = x' == x || x' == y || y' == x || y' == y in
+        List.exists pairs !renamed
+        || List.exists among !binders && not (List.exists either !renamed)
+           && (renamed := (x, y) :: !renamed; true)
 
-    and mismatch a b =
-      let why =
-        match a.shape, b.shape with
-        | Rigid r1, Rigid r2
-          when String.equal r1.abs.name r2.abs.name && not (rename r1.abs r2.abs) ->
-          ", a different abstract type"
-        | Recurs r1, Recurs r2 when r1.co <> r2.co -> ": one is inductive, and the other codata"
-        (* Otherwise their indices differ *)
-        | Recurs r1, Recurs r2 ->
-          let by r = match (prune r.index).shape with Rigid {abs; _} -> Some ("`" ^ abs.name ^ "`") | _ -> None in
-          begin match r1.co, by r1, by r2 with
-            | false, Some n, None | false, None, Some n ->
-              ": one is a subterm in " ^ n ^ ", and the other is plain data - only a subterm can be passed to "
-              ^ n ^ ", and `forget` makes one plain"
-            | false, Some n, Some m -> ": one is a subterm in " ^ n ^ ", and the other in " ^ m
-            | true, Some n, None | true, None, Some n ->
-              ": one is what " ^ n ^ " is yet to make, and the other is all there - only what's all there can be \
-               looked at, and `^` puts it below what " ^ n ^ " makes"
-            | true, Some n, Some m -> ": one is what " ^ n ^ " is yet to make, and the other what " ^ m ^ " is"
-            | _ -> ""
-          end
-        | _ -> ""
-      in
-      raise (Fail (Printf.sprintf "cannot unify %s with %s%s" (show a) (show b) why))
-
-    (* A row's distinct fields; repeated fields must agree *)
-    and fields kind row =
-      let fields, rest = flatten kind row in
-      begin match rest with
-        | Some {shape = Var _; _} | None -> ()
-        | Some ty -> raise (Fail ("expected a row, found " ^ show ty))
-      end;
-      List.fold_left (fun acc (name, ty) ->
-          match List.assoc_opt name acc with
-          | Some ty' -> go ty ty'; acc
-          | None -> acc @ [name, ty])
-        [] fields,
-      rest
-
-    and rows kind r1 r2 =
-      let f1, rest1 = fields kind r1 in
-      let f2, rest2 = fields kind r2 in
-      let missing name = raise (Fail ((match kind with `Record -> "no field ." | `Variant -> "no tag #") ^ name)) in
-      let field name f1 f2 =
-        match (prune f1).shape, (prune f2).shape with
-        | Present _, Absent | Absent, Present _ -> missing name
-        | _ -> go f1 f2
-      in
-      List.iter (fun (name, f) -> Option.iter (field name f) (List.assoc_opt name f2)) f1;
-      let extra fs others = List.filter (fun (name, _) -> not (List.mem_assoc name others)) fs in
-      let extra1 = extra f1 f2 and extra2 = extra f2 f1 in
-      (* Fields a row without a rest doesn't list are absent *)
-      let absents = List.iter (fun (name, f) -> field name f (absent ())) in
-      match rest1, rest2 with
-      | Some {shape = Var v1; _}, Some {shape = Var v2; _} when v1 == v2 ->
-        List.iter (fun (name, _) -> missing name) (extra1 @ extra2)
-      | _ ->
-        let tail = if Option.is_some rest1 && Option.is_some rest2 then Some (fresh ()) else None in
-        let extend rest extra =
-          match rest with
-          | Some rest -> go rest (of_row kind {fields = extra; rest = tail})
-          | None -> absents extra
+      and mismatch a b =
+        let why =
+          match a.shape, b.shape with
+          | Rigid r1, Rigid r2
+            when String.equal r1.abs.name r2.abs.name && not (rename r1.abs r2.abs) ->
+            ", a different abstract type"
+          | Recurs r1, Recurs r2 when r1.co <> r2.co -> ": one is inductive, and the other codata"
+          (* Otherwise their indices differ *)
+          | Recurs r1, Recurs r2 ->
+            let by r = match (prune r.index).shape with Rigid {abs; _} -> Some ("`" ^ abs.name ^ "`") | _ -> None in
+            begin match r1.co, by r1, by r2 with
+              | false, Some n, None | false, None, Some n ->
+                ": one is a subterm in " ^ n ^ ", and the other is plain data - only a subterm can be passed to "
+                ^ n ^ ", and `forget` makes one plain"
+              | false, Some n, Some m -> ": one is a subterm in " ^ n ^ ", and the other in " ^ m
+              | true, Some n, None | true, None, Some n ->
+                ": one is what " ^ n ^ " is yet to make, and the other is all there - only what's all there can be \
+                 looked at, and `^` puts it below what " ^ n ^ " makes"
+              | true, Some n, Some m -> ": one is what " ^ n ^ " is yet to make, and the other what " ^ m ^ " is"
+              | _ -> ""
+            end
+          | _ -> ""
         in
-        extend rest1 extra2;
-        extend rest2 extra1
-    in
-    trail := [];
-    match go a b with
-    | () -> Ok ()
-    | exception Fail why -> List.iter (fun undo -> undo ()) !trail; Error why
+        raise (Fail (Printf.sprintf "cannot unify %s with %s%s" (show a) (show b) why))
 
-  (* Whether two types unify, leaving them as they were *)
-  let fits a b =
-    match unify a b with
-    | Ok () -> List.iter (fun undo -> undo ()) !trail; true
-    | Error _ -> false
+      (* A row's distinct fields; repeated fields must agree *)
+      and fields kind row =
+        let fields, rest = flatten kind row in
+        begin match rest with
+          | Some {shape = Var _; _} | None -> ()
+          | Some ty -> raise (Fail ("expected a row, found " ^ show ty))
+        end;
+        List.fold_left (fun acc (name, ty) ->
+            match List.assoc_opt name acc with
+            | Some ty' -> go ty ty'; acc
+            | None -> acc @ [name, ty])
+          [] fields,
+        rest
 
-  (* A variant row's tags, each once, with their fields, and its tail
-     variable if it's open, which identifies the row *)
-  let tags ty =
-    let ty = prune ty in
-    match ty.shape with
-    | Variant r ->
-      let fields, rest = flatten `Variant r in
-      let fields = List.fold_left (fun acc (tag, field) ->
-          if List.mem_assoc tag acc then acc else acc @ [tag, prune field]) [] fields in
-      fields, (match rest with Some ({shape = Var _; _} as tail) -> Some tail | _ -> None)
-    | Var _ -> [], Some ty
-    | _ -> [], None
+      and rows kind r1 r2 =
+        let f1, rest1 = fields kind r1 in
+        let f2, rest2 = fields kind r2 in
+        let missing name = raise (Fail ((match kind with `Record -> "no field ." | `Variant -> "no tag #") ^ name)) in
+        let field name f1 f2 =
+          match (prune f1).shape, (prune f2).shape with
+          | Present _, Absent | Absent, Present _ -> missing name
+          | _ -> go f1 f2
+        in
+        List.iter (fun (name, f) -> Option.iter (field name f) (List.assoc_opt name f2)) f1;
+        let extra fs others = List.filter (fun (name, _) -> not (List.mem_assoc name others)) fs in
+        let extra1 = extra f1 f2 and extra2 = extra f2 f1 in
+        (* Fields a row without a rest doesn't list are absent *)
+        let absents = List.iter (fun (name, f) -> field name f (absent ())) in
+        match rest1, rest2 with
+        | Some {shape = Var v1; _}, Some {shape = Var v2; _} when v1 == v2 ->
+          List.iter (fun (name, _) -> missing name) (extra1 @ extra2)
+        | _ ->
+          let tail = if Option.is_some rest1 && Option.is_some rest2 then Some (fresh ()) else None in
+          let extend rest extra =
+            match rest with
+            | Some rest -> go rest (of_row kind {fields = extra; rest = tail})
+            | None -> absents extra
+          in
+          extend rest1 extra2;
+          extend rest2 extra1
+      in
+      trail := [];
+      match go a b with
+      | () -> Ok ()
+      | exception Fail why -> List.iter (fun undo -> undo ()) !trail; Error why
 
-  (* Closes a variant row by its tail, so it can't take more tags, or a tag
-     by its flag, so it's absent *)
-  let close (var, kind) = ignore (unify var (match kind with `Tail -> variant [] | `Flag -> absent ()))
+    (* Whether two types unify, leaving them as they were *)
+    let fits a b =
+      match unify a b with
+      | Ok () -> List.iter (fun undo -> undo ()) !trail; true
+      | Error _ -> false
+
+    (* A variant row's tags, each once, with their fields, and its tail
+       variable if it's open, which identifies the row *)
+    let tags ty =
+      let ty = prune ty in
+      match ty.shape with
+      | Variant r ->
+        let fields, rest = flatten `Variant r in
+        let fields = List.fold_left (fun acc (tag, field) ->
+            if List.mem_assoc tag acc then acc else acc @ [tag, prune field]) [] fields in
+        fields, (match rest with Some ({shape = Var _; _} as tail) -> Some tail | _ -> None)
+      | Var _ -> [], Some ty
+      | _ -> [], None
+
+    (* Closes a variant row by its tail, so it can't take more tags, or a tag
+       by its flag, so it's absent *)
+    let close (var, kind) = ignore (unify var (match kind with `Tail -> variant [] | `Flag -> absent ()))
+  end
+  include Unify
 
   (* Typed programs. [ty] is an error if the node has one, which makes it
      evaluate to a hole, and [loc] is where it is, in whatever the program
@@ -1252,1253 +1267,1261 @@ module Type = struct
     loc : 'loc
   }
 
-  (* The names a pattern binds, with their types *)
-  let rec bound (p : _ pat) =
-    match p.pat with
-    | Var name -> [name, p.ty]
-    | As (q, name) -> bound q @ [name, p.ty]
-    | Or (q, _) -> bound q
-    | pat -> List.concat_map bound (Pat.parts pat)
-
-  (* Whether patterns have literals, which are only known once they're read *)
-  let unread (pats : _ pat list) =
-    let rec has (p : _ pat) =
+  (* What patterns bind, and whether they're exhaustive *)
+  module Patterns = struct
+    (* The names a pattern binds, with their types *)
+    let rec bound (p : _ pat) =
       match p.pat with
-      | Literal _ -> true
-      | pat -> List.exists has (Pat.parts pat)
-    in
-    List.exists has pats
+      | Var name -> [name, p.ty]
+      | As (q, name) -> bound q @ [name, p.ty]
+      | Or (q, _) -> bound q
+      | pat -> List.concat_map bound (Pat.parts pat)
 
-  (* A wildcard in place of a pattern *)
-  let wild (p : _ pat) = {p with pat = Wildcard; ty = unit ()}
+    (* Whether patterns have literals, which are only known once they're read *)
+    let unread (pats : _ pat list) =
+      let rec has (p : _ pat) =
+        match p.pat with
+        | Literal _ -> true
+        | pat -> List.exists has (Pat.parts pat)
+      in
+      List.exists has pats
 
-  (* The type a pattern of type [ty] matches against: under `the t`, t's
-     underlying type *)
-  let rec row_type ty =
-    match (prune ty).shape with
-    | Rigid r -> row_type r.view
-    | _ -> ty
+    (* A wildcard in place of a pattern *)
+    let wild (p : _ pat) = {p with pat = Wildcard; ty = unit ()}
 
-  (* Record patterns' field names in order of first appearance *)
-  let names fieldss =
-    List.fold_left (fun acc fields ->
-        acc @ List.filter (fun name -> not (List.mem name acc)) (List.map fst fields))
-      [] fieldss
+    (* The type a pattern of type [ty] matches against: under `the t`, t's
+       underlying type *)
+    let rec row_type ty =
+      match (prune ty).shape with
+      | Rigid r -> row_type r.view
+      | _ -> ty
 
-  (* The problem, if patterns aren't exhaustive, following Maranget's
-     usefulness algorithm. Closes the open variant rows and flagged tags
-     they must close to be, making the tags absent: those a match can't be
-     exhaustive without, even with every other row and tag closed. Closing
-     only removes values, so if closing just those isn't enough, there's no
-     single least choice of rows and tags to close, and it's ambiguous.
+    (* Record patterns' field names in order of first appearance *)
+    let names fieldss =
+      List.fold_left (fun acc fields ->
+          acc @ List.filter (fun name -> not (List.mem name acc)) (List.map fst fields))
+        [] fieldss
 
-     Literals are only known once they're read, when [read] gives the
-     patterns they're read as. Until then, they're wildcards, which match
-     whatever they'd be read as, so what's missing then is missing anyway,
-     and the rows closed then are needed anyway. Once they're read, checking
-     is done, so no more rows can be closed.
+    (* The problem, if patterns aren't exhaustive, following Maranget's
+       usefulness algorithm. Closes the open variant rows and flagged tags
+       they must close to be, making the tags absent: those a match can't be
+       exhaustive without, even with every other row and tag closed. Closing
+       only removes values, so if closing just those isn't enough, there's no
+       single least choice of rows and tags to close, and it's ambiguous.
 
-     This finds a value, as text, that no pattern matches, treating the
-     open variant rows and flagged tags [closed] picks as closed, and
-     collecting those it comes across into [found]. *)
-  let missing_value ?read found closed (pats : _ pat list) =
-    let show_fields names ws =
-      String.concat ", " (List.map (fun (name, w) -> name ^ " = " ^ w) (List.combine names ws))
-    in
-    (* A value as a payload, in parentheses if it's more than one part *)
-    let atom w = if String.contains w ' ' && w.[0] <> '(' && w.[0] <> '{' || w.[0] = '&' || w.[0] = '~' then "(" ^ w ^ ")" else w in
-    (* A value, as text, that no row matches *)
-    let rec go n rows =
+       Literals are only known once they're read, when [read] gives the
+       patterns they're read as. Until then, they're wildcards, which match
+       whatever they'd be read as, so what's missing then is missing anyway,
+       and the rows closed then are needed anyway. Once they're read, checking
+       is done, so no more rows can be closed.
+
+       This finds a value, as text, that no pattern matches, treating the
+       open variant rows and flagged tags [closed] picks as closed, and
+       collecting those it comes across into [found]. *)
+    let missing_value ?read found closed (pats : _ pat list) =
+      let show_fields names ws =
+        String.concat ", " (List.map (fun (name, w) -> name ^ " = " ^ w) (List.combine names ws))
+      in
+      (* A value as a payload, in parentheses if it's more than one part *)
+      let atom w = if String.contains w ' ' && w.[0] <> '(' && w.[0] <> '{' || w.[0] = '&' || w.[0] = '~' then "(" ^ w ^ ")" else w in
+      (* A value, as text, that no row matches *)
+      let rec go n rows =
+        let rec expand = function
+          | {pat = Or (p, q); _} :: rest -> expand (p :: rest) @ expand (q :: rest)
+          | {pat = As (p, _); _} :: rest -> expand (p :: rest)
+          | {pat = The (_, p); ty; _} :: rest when not (is_error ty) -> expand (p :: rest)
+          | ({pat = Literal _; ty; loc} as p) :: rest when not (is_error ty) ->
+            let read = Option.bind read (fun read -> read loc) in
+            expand (Option.value read ~default:{p with pat = Wildcard} :: rest)
+          | row -> [row]
+        in
+        match List.concat_map expand rows with
+        | [] -> Some (List.init n (fun _ -> "_"))
+        | _ when n = 0 -> None
+        | rows ->
+          (* An erroneous pattern doesn't count as missing anything *)
+          let is_wild (p : _ pat) =
+            match p.ty.shape, p.pat with Error _, _ | _, (Var _ | Wildcard) -> true | _ -> false
+          in
+          let heads = List.map List.hd rows in
+          (* Rows whose head is the constructor [sub] picks out, with its k
+             subpatterns in place of the head *)
+          let specialize k sub rebuild =
+            let rows = List.filter_map (function
+                | p :: rest when is_wild p -> Some (List.init k (fun _ -> wild p) @ rest)
+                | p :: rest -> Option.map (fun ps -> ps @ rest) (sub p)
+                | [] -> None)
+                rows
+            in
+            Option.map (fun w -> rebuild (List.take k w) :: List.drop k w)
+              (go (k + n - 1) rows)
+          in
+          let fields_of p names fields =
+            List.map (fun name -> Option.value (List.assoc_opt name fields) ~default:(wild p)) names
+          in
+          match List.find_opt (fun p -> not (is_wild p)) heads with
+          | None -> Option.map (fun w -> "_" :: w) (go (n - 1) (List.map List.tl rows))
+
+          | Some {pat = Roll _; _} ->
+            specialize 1 (function {pat = Roll p; _} -> Some [p] | _ -> None)
+              (fun ws -> "&" ^ List.hd ws)
+
+          | Some {pat = Unfold _; _} ->
+            specialize 1 (function {pat = Unfold p; _} -> Some [p] | _ -> None)
+              (fun ws -> "~" ^ List.hd ws)
+
+          | Some {pat = Tuple ps; _} ->
+            specialize (List.length ps)
+              (function {pat = Tuple ps; _} -> Some ps | _ -> None)
+              (fun ws -> "(" ^ String.concat ", " ws ^ ")")
+
+          | Some {pat = Record _; _} ->
+            let names = names (List.filter_map (function
+                | {pat = Record {fields; _}; _} -> Some fields
+                | _ -> None)
+                heads)
+            in
+            specialize (List.length names)
+              (function {pat = Record {fields; _}; _} as p -> Some (fields_of p names fields) | _ -> None)
+              (fun ws -> "{" ^ show_fields names ws ^ "}")
+
+          | Some p ->
+            let tags, tail = tags (row_type p.ty) in
+            let closable kind v = if not (List.mem_assq v !found) then found := !found @ [v, kind] in
+            Option.iter (closable `Tail) tail;
+            let open_ = match tail with Some v -> not (closed v) | None -> false in
+            (* The tags it can be, with their payloads: those present, and
+               those with flags, unless they're closed, with their flags in
+               place of the payloads, which aren't known *)
+            let tags = List.filter_map (fun (tag, field) ->
+                match field.shape with
+                | Present payload -> Some (tag, payload)
+                | Var _ -> closable `Flag field; if closed field then None else Some (tag, field)
+                | _ -> None)
+                tags
+            in
+            let seen = List.filter_map (function
+                | {pat = Variant (tag, _); _} -> Some tag
+                | _ -> None)
+                heads
+            in
+            let case (tag, payload) =
+              specialize 1
+                (function
+                  | {pat = Variant (tag', q); _} as p when tag' = tag -> Some [Option.value q ~default:(wild p)]
+                  | _ -> None)
+                (fun ws ->
+                   let tag = "#" ^ tag in
+                   match ws, (prune payload).shape with
+                   | _, Tuple [] -> tag
+                   | w :: _, _ -> tag ^ " " ^ atom w
+                   | [], _ -> tag)
+            in
+            let complete = not open_ && List.for_all (fun (tag, _) -> List.mem tag seen) tags in
+            let default () = go (n - 1) (List.filter_map (function
+                | p :: rest when is_wild p -> Some rest
+                | _ -> None)
+                rows)
+            in
+            if complete then List.find_map case tags
+            else match default () with
+              | None -> None
+              | Some w when open_ -> Some ("_" :: w) (* any other tag *)
+              | Some _ -> List.find_map case tags
+      in
+      Option.map List.hd (go 1 (List.map (fun p -> [p]) pats))
+
+    (* A pattern's alternatives, through `or`, `as` and `the` *)
+    let rec alternatives (p : _ pat) =
+      match p.pat with
+      | Or (p, q) -> alternatives p @ alternatives q
+      | As (p, _) -> alternatives p
+      | The (_, q) when not (is_error p.ty) -> alternatives q
+      | _ -> [p]
+
+    (* A variant row's fields, each once, and the rest *)
+    let distinct r =
+      let fields, rest = flatten `Variant r in
+      List.fold_left (fun acc (tag, field) -> if List.mem_assoc tag acc then acc else acc @ [tag, field]) [] fields,
+      rest
+
+    (* Whether [q] matches a value none of the [earlier] patterns do, by
+       Maranget's usefulness algorithm. It errs towards yes: open rows and
+       flagged tags are taken to have more values, a literal in [q] is a
+       wildcard, and an earlier pattern with a literal or an error matches
+       nothing. *)
+    let useful (earlier : _ pat list) q =
+      let rec erroneous (p : _ pat) = is_error p.ty || List.exists erroneous (Pat.parts p.pat) in
+      let is_wild (p : _ pat) = match p.pat with Var _ | Wildcard | Literal _ -> true | _ -> is_error p.ty in
       let rec expand = function
         | {pat = Or (p, q); _} :: rest -> expand (p :: rest) @ expand (q :: rest)
         | {pat = As (p, _); _} :: rest -> expand (p :: rest)
         | {pat = The (_, p); ty; _} :: rest when not (is_error ty) -> expand (p :: rest)
-        | ({pat = Literal _; ty; loc} as p) :: rest when not (is_error ty) ->
-          let read = Option.bind read (fun read -> read loc) in
-          expand (Option.value read ~default:{p with pat = Wildcard} :: rest)
         | row -> [row]
       in
-      match List.concat_map expand rows with
-      | [] -> Some (List.init n (fun _ -> "_"))
-      | _ when n = 0 -> None
-      | rows ->
-        (* An erroneous pattern doesn't count as missing anything *)
-        let is_wild (p : _ pat) =
-          match p.ty.shape, p.pat with Error _, _ | _, (Var _ | Wildcard) -> true | _ -> false
-        in
+      let rec go rows q =
+        match List.concat_map expand rows, q with
+        | rows, [] -> rows = []
+        | [], _ -> true
+        | rows, q -> List.exists (fun q -> head rows (List.hd q) (List.tl q)) (expand q)
+      (* With [q1] at the head of [q], rather than [q] *)
+      and head rows q1 q =
         let heads = List.map List.hd rows in
-        (* Rows whose head is the constructor [sub] picks out, with its k
-           subpatterns in place of the head *)
-        let specialize k sub rebuild =
-          let rows = List.filter_map (function
-              | p :: rest when is_wild p -> Some (List.init k (fun _ -> wild p) @ rest)
-              | p :: rest -> Option.map (fun ps -> ps @ rest) (sub p)
-              | [] -> None)
-              rows
-          in
-          Option.map (fun w -> rebuild (List.take k w) :: List.drop k w)
-            (go (k + n - 1) rows)
+        let specialize k sub = List.filter_map (function
+            | p :: rest when is_wild p -> Some (List.init k (fun _ -> wild p) @ rest)
+            | p :: rest -> Option.map (fun ps -> ps @ rest) (sub p)
+            | [] -> None)
+            rows
         in
         let fields_of p names fields =
           List.map (fun name -> Option.value (List.assoc_opt name fields) ~default:(wild p)) names
         in
-        match List.find_opt (fun p -> not (is_wild p)) heads with
-        | None -> Option.map (fun w -> "_" :: w) (go (n - 1) (List.map List.tl rows))
-
-        | Some {pat = Roll _; _} ->
-          specialize 1 (function {pat = Roll p; _} -> Some [p] | _ -> None)
-            (fun ws -> "&" ^ List.hd ws)
-
-        | Some {pat = Unfold _; _} ->
-          specialize 1 (function {pat = Unfold p; _} -> Some [p] | _ -> None)
-            (fun ws -> "~" ^ List.hd ws)
-
-        | Some {pat = Tuple ps; _} ->
-          specialize (List.length ps)
-            (function {pat = Tuple ps; _} -> Some ps | _ -> None)
-            (fun ws -> "(" ^ String.concat ", " ws ^ ")")
-
-        | Some {pat = Record _; _} ->
-          let names = names (List.filter_map (function
-              | {pat = Record {fields; _}; _} -> Some fields
-              | _ -> None)
-              heads)
-          in
-          specialize (List.length names)
-            (function {pat = Record {fields; _}; _} as p -> Some (fields_of p names fields) | _ -> None)
-            (fun ws -> "{" ^ show_fields names ws ^ "}")
-
-        | Some p ->
-          let tags, tail = tags (row_type p.ty) in
-          let closable kind v = if not (List.mem_assq v !found) then found := !found @ [v, kind] in
-          Option.iter (closable `Tail) tail;
-          let open_ = match tail with Some v -> not (closed v) | None -> false in
-          (* The tags it can be, with their payloads: those present, and
-             those with flags, unless they're closed, with their flags in
-             place of the payloads, which aren't known *)
-          let tags = List.filter_map (fun (tag, field) ->
-              match field.shape with
-              | Present payload -> Some (tag, payload)
-              | Var _ -> closable `Flag field; if closed field then None else Some (tag, field)
-              | _ -> None)
-              tags
-          in
-          let seen = List.filter_map (function
-              | {pat = Variant (tag, _); _} -> Some tag
-              | _ -> None)
-              heads
-          in
-          let case (tag, payload) =
-            specialize 1
-              (function
-                | {pat = Variant (tag', q); _} as p when tag' = tag -> Some [Option.value q ~default:(wild p)]
-                | _ -> None)
-              (fun ws ->
-                 let tag = "#" ^ tag in
-                 match ws, (prune payload).shape with
-                 | _, Tuple [] -> tag
-                 | w :: _, _ -> tag ^ " " ^ atom w
-                 | [], _ -> tag)
-          in
-          let complete = not open_ && List.for_all (fun (tag, _) -> List.mem tag seen) tags in
-          let default () = go (n - 1) (List.filter_map (function
-              | p :: rest when is_wild p -> Some rest
-              | _ -> None)
-              rows)
-          in
-          if complete then List.find_map case tags
-          else match default () with
-            | None -> None
-            | Some w when open_ -> Some ("_" :: w) (* any other tag *)
-            | Some _ -> List.find_map case tags
-    in
-    Option.map List.hd (go 1 (List.map (fun p -> [p]) pats))
-
-  (* A pattern's alternatives, through `or`, `as` and `the` *)
-  let rec alternatives (p : _ pat) =
-    match p.pat with
-    | Or (p, q) -> alternatives p @ alternatives q
-    | As (p, _) -> alternatives p
-    | The (_, q) when not (is_error p.ty) -> alternatives q
-    | _ -> [p]
-
-  (* A variant row's fields, each once, and the rest *)
-  let distinct r =
-    let fields, rest = flatten `Variant r in
-    List.fold_left (fun acc (tag, field) -> if List.mem_assoc tag acc then acc else acc @ [tag, field]) [] fields,
-    rest
-
-  (* Whether [q] matches a value none of the [earlier] patterns do, by
-     Maranget's usefulness algorithm. It errs towards yes: open rows and
-     flagged tags are taken to have more values, a literal in [q] is a
-     wildcard, and an earlier pattern with a literal or an error matches
-     nothing. *)
-  let useful (earlier : _ pat list) q =
-    let rec erroneous (p : _ pat) = is_error p.ty || List.exists erroneous (Pat.parts p.pat) in
-    let is_wild (p : _ pat) = match p.pat with Var _ | Wildcard | Literal _ -> true | _ -> is_error p.ty in
-    let rec expand = function
-      | {pat = Or (p, q); _} :: rest -> expand (p :: rest) @ expand (q :: rest)
-      | {pat = As (p, _); _} :: rest -> expand (p :: rest)
-      | {pat = The (_, p); ty; _} :: rest when not (is_error ty) -> expand (p :: rest)
-      | row -> [row]
-    in
-    let rec go rows q =
-      match List.concat_map expand rows, q with
-      | rows, [] -> rows = []
-      | [], _ -> true
-      | rows, q -> List.exists (fun q -> head rows (List.hd q) (List.tl q)) (expand q)
-    (* With [q1] at the head of [q], rather than [q] *)
-    and head rows q1 q =
-      let heads = List.map List.hd rows in
-      let specialize k sub = List.filter_map (function
-          | p :: rest when is_wild p -> Some (List.init k (fun _ -> wild p) @ rest)
-          | p :: rest -> Option.map (fun ps -> ps @ rest) (sub p)
-          | [] -> None)
-          rows
+        let records = List.filter_map (function {pat = Record {fields; _}; _} -> Some fields | _ -> None) in
+        match q1.pat with
+        | _ when is_wild q1 ->
+          (* As each constructor the rows' heads could be, or if they don't
+             cover them all, one none of them is *)
+          begin match List.find_opt (fun p -> not (is_wild p)) heads with
+            | None -> go (List.map List.tl rows) q
+            | Some ({pat = Roll _ | Unfold _ | Tuple _ | Record _; _} as p) ->
+              let like = match p.pat with
+                | Roll _ -> Pat.Roll (wild q1)
+                | Unfold _ -> Pat.Unfold (wild q1)
+                | Tuple ps -> Tuple (List.map (fun _ -> wild q1) ps)
+                | _ -> Record {fields = []; rest = true}
+              in
+              head rows {q1 with pat = like} q
+            | Some p ->
+              let tags, tail = tags (row_type p.ty) in
+              let tags = List.filter_map (fun (tag, field) ->
+                  match field.shape with Absent -> None | _ -> Some tag) tags in
+              let seen = List.filter_map (function {pat = Variant (tag, _); _} -> Some tag | _ -> None) heads in
+              if tail = None && List.for_all (fun tag -> List.mem tag seen) tags then
+                List.exists (fun tag -> head rows {q1 with pat = Variant (tag, Some (wild q1))} q) tags
+              else go (List.filter_map (function p :: rest when is_wild p -> Some rest | _ -> None) rows) q
+          end
+        | Roll p -> go (specialize 1 (function {pat = Roll p; _} -> Some [p] | _ -> None)) (p :: q)
+        | Unfold p -> go (specialize 1 (function {pat = Unfold p; _} -> Some [p] | _ -> None)) (p :: q)
+        | Tuple ps ->
+          go (specialize (List.length ps) (function {pat = Tuple ps; _} -> Some ps | _ -> None)) (ps @ q)
+        | Record {fields; _} ->
+          let names = names (fields :: records heads) in
+          go (specialize (List.length names)
+                (function {pat = Record {fields; _}; _} as p -> Some (fields_of p names fields) | _ -> None))
+            (fields_of q1 names fields @ q)
+        | Variant (tag, sub) ->
+          let sub = Option.value sub ~default:(wild q1) in
+          go (specialize 1 (function
+              | {pat = Variant (tag', q); _} as p when String.equal tag tag' -> Some [Option.value q ~default:(wild p)]
+              | _ -> None))
+            (sub :: q)
+        | _ -> true
       in
-      let fields_of p names fields =
-        List.map (fun name -> Option.value (List.assoc_opt name fields) ~default:(wild p)) names
-      in
-      let records = List.filter_map (function {pat = Record {fields; _}; _} -> Some fields | _ -> None) in
-      match q1.pat with
-      | _ when is_wild q1 ->
-        (* As each constructor the rows' heads could be, or if they don't
-           cover them all, one none of them is *)
-        begin match List.find_opt (fun p -> not (is_wild p)) heads with
-          | None -> go (List.map List.tl rows) q
-          | Some ({pat = Roll _ | Unfold _ | Tuple _ | Record _; _} as p) ->
-            let like = match p.pat with
-              | Roll _ -> Pat.Roll (wild q1)
-              | Unfold _ -> Pat.Unfold (wild q1)
-              | Tuple ps -> Tuple (List.map (fun _ -> wild q1) ps)
-              | _ -> Record {fields = []; rest = true}
-            in
-            head rows {q1 with pat = like} q
-          | Some p ->
-            let tags, tail = tags (row_type p.ty) in
-            let tags = List.filter_map (fun (tag, field) ->
-                match field.shape with Absent -> None | _ -> Some tag) tags in
-            let seen = List.filter_map (function {pat = Variant (tag, _); _} -> Some tag | _ -> None) heads in
-            if tail = None && List.for_all (fun tag -> List.mem tag seen) tags then
-              List.exists (fun tag -> head rows {q1 with pat = Variant (tag, Some (wild q1))} q) tags
-            else go (List.filter_map (function p :: rest when is_wild p -> Some rest | _ -> None) rows) q
-        end
-      | Roll p -> go (specialize 1 (function {pat = Roll p; _} -> Some [p] | _ -> None)) (p :: q)
-      | Unfold p -> go (specialize 1 (function {pat = Unfold p; _} -> Some [p] | _ -> None)) (p :: q)
-      | Tuple ps ->
-        go (specialize (List.length ps) (function {pat = Tuple ps; _} -> Some ps | _ -> None)) (ps @ q)
-      | Record {fields; _} ->
-        let names = names (fields :: records heads) in
-        go (specialize (List.length names)
-              (function {pat = Record {fields; _}; _} as p -> Some (fields_of p names fields) | _ -> None))
-          (fields_of q1 names fields @ q)
-      | Variant (tag, sub) ->
-        let sub = Option.value sub ~default:(wild q1) in
-        go (specialize 1 (function
-            | {pat = Variant (tag', q); _} as p when String.equal tag tag' -> Some [Option.value q ~default:(wild p)]
-            | _ -> None))
-          (sub :: q)
-      | _ -> true
-    in
-    go (List.filter_map (fun p -> if unread [p] || erroneous p then None else Some [p]) earlier) [q]
+      go (List.filter_map (fun p -> if unread [p] || erroneous p then None else Some [p]) earlier) [q]
 
-  (* The places in a pattern [p] where it binds a variable: the variable's
-     name, the pattern there, and given another pattern for there, [p] with
-     it in place. A place within one side of an `or` gives that side alone,
-     which matches at least what it would there. *)
-  let rec places (p : _ pat) =
-    let around put = List.map (fun (name, q, put') -> name, q, fun r -> put (put' r)) in
-    match p.pat with
-    | Var name -> [name, p, Fun.id]
-    | As (q, name) -> (name, p, Fun.id) :: around (fun r -> {p with pat = As (r, name)}) (places q)
-    | Or (q, r) -> places q @ places r
-    | pat ->
-      List.concat (List.mapi (fun i q ->
-          around (fun r -> {p with pat = (let j = ref (-1) in Pat.map (fun q -> incr j; if !j = i then r else q) pat)})
-            (places q))
-          (Pat.parts pat))
-
-  (* A clause's pattern [p], with what each variable it binds to a variant
-     is narrowed to what gets past the [earlier] clauses and matches [p]
-     there: each tag it can't be there has a fresh flag, and if it can't be
-     any tag other than those listed, the rest is fresh too. A value can't
-     be one of those, so they can be taken to be present with any type, or
-     absent. [binds] has the variables' types narrowed too. *)
-  let narrow (earlier : _ pat list) binds (p : _ pat) =
-    let places = places p in
-    (* Whether a variable at [mine] can be [tag] there, where "" is a tag no
-       one can write, standing for any tag not listed *)
-    let can_be mine tag =
-      List.exists (fun (_, (q : _ pat), put) ->
-          let tagged (a : _ pat) = {a with pat = Variant (tag, Some (wild a))} in
-          (* What's there with [tag], as patterns *)
-          let there =
-            match q.pat with
-            | Var _ -> [tagged q]
-            | _ ->
-              List.filter_map (fun (a : _ pat) ->
-                  match a.pat with
-                  | Variant (tag', _) -> if String.equal tag tag' then Some a else None
-                  | _ -> Some (tagged a))
-                (alternatives q)
-          in
-          List.exists (fun a -> useful earlier (put a)) there)
-        mine
-    in
-    let names = List.sort_uniq String.compare (List.map (fun (name, _, _) -> name) places) in
-    let narrowed = List.filter_map (fun name ->
-        let mine = List.filter (fun (name', _, _) -> String.equal name name') places in
-        let _, (q : _ pat), _ = List.hd mine in
-        match (prune q.ty).shape with
-        | Variant r ->
-          let fields, rest = distinct r in
-          let fields' = List.map (fun (tag, field) -> tag, if can_be mine tag then field else fresh ()) fields in
-          let rest' = match rest with Some _ when not (can_be mine "") -> Some (fresh ()) | rest -> rest in
-          if List.for_all2 (fun (_, a) (_, b) -> a == b) fields fields' && rest' == rest then None
-          else Some (name, make (Variant {fields = fields'; rest = rest'}))
-        | _ -> None)
-        names
-    in
-    binds := List.map (fun (name, ty) -> name, Option.value (List.assoc_opt name narrowed) ~default:ty) !binds;
-    let rec retype (p : _ pat) =
-      let p = {p with pat = Pat.map retype p.pat} in
+    (* The places in a pattern [p] where it binds a variable: the variable's
+       name, the pattern there, and given another pattern for there, [p] with
+       it in place. A place within one side of an `or` gives that side alone,
+       which matches at least what it would there. *)
+    let rec places (p : _ pat) =
+      let around put = List.map (fun (name, q, put') -> name, q, fun r -> put (put' r)) in
       match p.pat with
-      | Var name | As (_, name) ->
-        Option.fold ~none:p ~some:(fun ty -> {p with ty}) (List.assoc_opt name narrowed)
-      | _ -> p
-    in
-    if narrowed = [] then p else retype p
+      | Var name -> [name, p, Fun.id]
+      | As (q, name) -> (name, p, Fun.id) :: around (fun r -> {p with pat = As (r, name)}) (places q)
+      | Or (q, r) -> places q @ places r
+      | pat ->
+        List.concat (List.mapi (fun i q ->
+            around (fun r -> {p with pat = (let j = ref (-1) in Pat.map (fun q -> incr j; if !j = i then r else q) pat)})
+              (places q))
+            (Pat.parts pat))
 
-  let exhaustive ?read pats =
-    let found = ref [] in
-    let missing closed = missing_value ?read found closed pats in
-    match missing (fun _ -> true) with
-    | Some w -> Some (Missing w)
-    | None when read <> None -> Option.map (fun w -> Missing w) (missing (fun _ -> false))
-    | None ->
-      let forced = List.filter (fun (v, _) -> missing (fun v' -> v' != v) <> None) !found in
-      match missing (fun v -> List.mem_assq v forced) with
-      | None -> List.iter close forced; None
-      | Some _ -> Some Ambiguous
+    (* A clause's pattern [p], with what each variable it binds to a variant
+       is narrowed to what gets past the [earlier] clauses and matches [p]
+       there: each tag it can't be there has a fresh flag, and if it can't be
+       any tag other than those listed, the rest is fresh too. A value can't
+       be one of those, so they can be taken to be present with any type, or
+       absent. [binds] has the variables' types narrowed too. *)
+    let narrow (earlier : _ pat list) binds (p : _ pat) =
+      let places = places p in
+      (* Whether a variable at [mine] can be [tag] there, where "" is a tag no
+         one can write, standing for any tag not listed *)
+      let can_be mine tag =
+        List.exists (fun (_, (q : _ pat), put) ->
+            let tagged (a : _ pat) = {a with pat = Variant (tag, Some (wild a))} in
+            (* What's there with [tag], as patterns *)
+            let there =
+              match q.pat with
+              | Var _ -> [tagged q]
+              | _ ->
+                List.filter_map (fun (a : _ pat) ->
+                    match a.pat with
+                    | Variant (tag', _) -> if String.equal tag tag' then Some a else None
+                    | _ -> Some (tagged a))
+                  (alternatives q)
+            in
+            List.exists (fun a -> useful earlier (put a)) there)
+          mine
+      in
+      let names = List.sort_uniq String.compare (List.map (fun (name, _, _) -> name) places) in
+      let narrowed = List.filter_map (fun name ->
+          let mine = List.filter (fun (name', _, _) -> String.equal name name') places in
+          let _, (q : _ pat), _ = List.hd mine in
+          match (prune q.ty).shape with
+          | Variant r ->
+            let fields, rest = distinct r in
+            let fields' = List.map (fun (tag, field) -> tag, if can_be mine tag then field else fresh ()) fields in
+            let rest' = match rest with Some _ when not (can_be mine "") -> Some (fresh ()) | rest -> rest in
+            if List.for_all2 (fun (_, a) (_, b) -> a == b) fields fields' && rest' == rest then None
+            else Some (name, make (Variant {fields = fields'; rest = rest'}))
+          | _ -> None)
+          names
+      in
+      binds := List.map (fun (name, ty) -> name, Option.value (List.assoc_opt name narrowed) ~default:ty) !binds;
+      let rec retype (p : _ pat) =
+        let p = {p with pat = Pat.map retype p.pat} in
+        match p.pat with
+        | Var name | As (_, name) ->
+          Option.fold ~none:p ~some:(fun ty -> {p with ty}) (List.assoc_opt name narrowed)
+        | _ -> p
+      in
+      if narrowed = [] then p else retype p
 
-  (* Checking builds the typed tree from the untyped one. A node with a type
-     error has the error as its type, and the error is reported to the front
-     end the program was read from, at the node's location. *)
+    let exhaustive ?read pats =
+      let found = ref [] in
+      let missing closed = missing_value ?read found closed pats in
+      match missing (fun _ -> true) with
+      | Some w -> Some (Missing w)
+      | None when read <> None -> Option.map (fun w -> Missing w) (missing (fun _ -> false))
+      | None ->
+        let forced = List.filter (fun (v, _) -> missing (fun v' -> v' != v) <> None) !found in
+        match missing (fun v -> List.mem_assq v forced) with
+        | None -> List.iter close forced; None
+        | Some _ -> Some Ambiguous
 
-  type 'loc scope = {
-    vars : (string * t) list;
-    types : (string * t) list; (* names bound by `abstract` and `type` *)
-    consts : string list; (* the variables known before running *)
-    report : 'loc -> error -> unit;
-    (* Given each hole and wildcard's location, the variables in scope there,
-       those of them known before running, and the type expected of it *)
-    holes : ('loc -> (string * t) list -> (string * t) list -> t -> unit) option;
-    inferred : 'loc inferred list ref; (* literals written without notations, last first *)
-    (* The innermost `recur`'s and `corecur`'s index, with the `forget`s and
-       `^`s within them, which are checked once their bodies are *)
-    recursion : 'loc reindexing option;
-    corecursion : 'loc reindexing option;
-  }
+  end
+  include Patterns
 
-  (* An index, and each `forget` or `^` within its recursion, where it is,
-     with the type with the index, and the type without it *)
-  and 'loc reindexing = {index : abstract; pending : ('loc * t * t) list ref}
+  module Checking = struct
+    (* Checking builds the typed tree from the untyped one. A node with a type
+       error has the error as its type, and the error is reported to the front
+       end the program was read from, at the node's location. *)
 
-  (* A literal whose notation is inferred, once its type is known well
-     enough that only one of the notations [known] where it's written fits *)
-  and 'loc inferred = {literal : literal; ty : t; known : (string * t) list; at : 'loc}
+    type 'loc scope = {
+      vars : (string * t) list;
+      types : (string * t) list; (* names bound by `abstract` and `type` *)
+      consts : string list; (* the variables known before running *)
+      report : 'loc -> error -> unit;
+      (* Given each hole and wildcard's location, the variables in scope there,
+         those of them known before running, and the type expected of it *)
+      holes : ('loc -> (string * t) list -> (string * t) list -> t -> unit) option;
+      inferred : 'loc inferred list ref; (* literals written without notations, last first *)
+      (* The innermost `recur`'s and `corecur`'s index, with the `forget`s and
+         `^`s within them, which are checked once their bodies are *)
+      recursion : 'loc reindexing option;
+      corecursion : 'loc reindexing option;
+    }
 
-  (* The variables in scope, each once, the innermost first, other than
-     what's imported *)
-  let visible scope =
-    List.fold_left (fun acc (name, ty) ->
-        if List.mem_assoc name acc || Expr.is_import name then acc else acc @ [name, ty])
-      [] scope.vars
+    (* An index, and each `forget` or `^` within its recursion, where it is,
+       with the type with the index, and the type without it *)
+    and 'loc reindexing = {index : abstract; pending : ('loc * t * t) list ref}
 
-  (* The variables known before running in scope, each once *)
-  let known scope = List.filter (fun (name, _) -> List.mem name scope.consts) (visible scope)
+    (* A literal whose notation is inferred, once its type is known well
+       enough that only one of the notations [known] where it's written fits *)
+    and 'loc inferred = {literal : literal; ty : t; known : (string * t) list; at : 'loc}
 
-  (* Tells [scope.holes] of a hole or wildcard *)
-  let hole scope loc expected =
-    Option.iter (fun holes -> holes loc (visible scope) (known scope) expected) scope.holes
+    (* The variables in scope, each once, the innermost first, other than
+       what's imported *)
+    let visible scope =
+      List.fold_left (fun acc (name, ty) ->
+          if List.mem_assoc name acc || Expr.is_import name then acc else acc @ [name, ty])
+        [] scope.vars
 
-  (* [scope] with [binds] in it, which are known before running if [const] *)
-  let within scope ~const binds =
-    let names = List.map fst binds in
-    {scope with vars = binds @ scope.vars;
-                consts = (if const then names else [])
-                         @ List.filter (fun name -> not (List.mem name names)) scope.consts}
+    (* The variables known before running in scope, each once *)
+    let known scope = List.filter (fun (name, _) -> List.mem name scope.consts) (visible scope)
 
-  (* A node, unless it has [problem], which becomes its type *)
-  let mark scope (e : _ expr) problem =
-    match problem with
-    | None -> e
-    | Some problem -> scope.report e.loc problem; {e with ty = error problem}
+    (* Tells [scope.holes] of a hole or wildcard *)
+    let hole scope loc expected =
+      Option.iter (fun holes -> holes loc (visible scope) (known scope) expected) scope.holes
 
-  let pmark scope (p : _ pat) problem =
-    match problem with
-    | None -> p
-    | Some problem -> scope.report p.loc problem; {p with ty = error problem}
+    (* [scope] with [binds] in it, which are known before running if [const] *)
+    let within scope ~const binds =
+      let names = List.map fst binds in
+      {scope with vars = binds @ scope.vars;
+                  consts = (if const then names else [])
+                           @ List.filter (fun name -> not (List.mem name names)) scope.consts}
 
-  (* Checks return the problem they find, if any. Here, that [found] doesn't
-     unify with [expected]. *)
-  let expect expected found =
-    match unify expected found with
-    | Ok () -> None
-    | Error why -> Some (Mismatch {expected; found; why})
+    (* A node, unless it has [problem], which becomes its type *)
+    let mark scope (e : _ expr) problem =
+      match problem with
+      | None -> e
+      | Some problem -> scope.report e.loc problem; {e with ty = error problem}
 
-  (* The first problem: [problem], or else the one [next] finds *)
-  let first problem next = if problem = None then next () else problem
+    let pmark scope (p : _ pat) problem =
+      match problem with
+      | None -> p
+      | Some problem -> scope.report p.loc problem; {p with ty = error problem}
 
-  (* For `the T e`, e has type T with each abstract type written in T replaced
-     by its underlying type, so T can be a whole signature *)
-  let repr ty =
-    copy (fun ty ->
-        match ty.shape with
-        | Rigid r -> Some r.view
-        | _ -> None)
+    (* Checks return the problem they find, if any. Here, that [found] doesn't
+       unify with [expected]. *)
+    let expect expected found =
+      match unify expected found with
+      | Ok () -> None
+      | Error why -> Some (Mismatch {expected; found; why})
+
+    (* The first problem: [problem], or else the one [next] finds *)
+    let first problem next = if problem = None then next () else problem
+
+    (* For `the T e`, e has type T with each abstract type written in T replaced
+       by its underlying type, so T can be a whole signature *)
+    let repr ty =
+      copy (fun ty ->
+          match ty.shape with
+          | Rigid r -> Some r.view
+          | _ -> None)
+        ty
+
+    let tagged tag payload =
+      variant [tag, payload] ~rest:(fresh ())
+
+    (* The naturals, in decimal notation *)
+    let natural () =
+      recursive ~notations:[Decimal] (unit ()) (fun nat -> variant ["succ", nat; "zero", unit ()])
+
+    (* Bytes, as their bits, most significant first *)
+    let byte () =
+      let bit () = variant ["0", unit (); "1", unit ()] in
+      tuple (List.init 8 (fun _ -> bit ()))
+
+    (* Lists of [item] *)
+    let list item =
+      recursive (unit ()) (fun l -> variant ["cons", tuple [item; l]; "nil", unit ()])
+
+    (* A literal as a notation is given it, and gives it back: a numeral's
+       sign and magnitude, a character's code point, or a string's bytes *)
+    let numeral () = ["plus", natural (); "minus", natural ()]
+    let character () = ["char", natural ()]
+    let string () = ["string", list (byte ())]
+    let given = function Number _ -> numeral () | Char _ -> character () | String _ -> string ()
+
+    (* A document, which a notation can show a value as but not read: a list
+       of blocks, of inline text. Text is bytes. *)
+    let document () =
+      let text () = list (byte ()) in
+      let inline = recursive (unit ()) (fun i ->
+          variant ["text", text (); "emph", list i; "strong", list i;
+                   "code", text (); "link", tuple [list (byte ()); list i]])
+      in
+      let block = recursive (unit ()) (fun b ->
+          variant ["para", list inline; "heading", tuple [natural (); list inline];
+                   "items", list b; "code", text ()])
+      in
+      ["doc", list block]
+
+    (* How a notation shows values of type [ty], as any literal, or as a
+       document *)
+    let shows ty =
+      func ty (variant (numeral () @ character () @ string () @ document ()))
+
+    (* A notation for values of type [ty]: how it reads literals like
+       [written], as [ty] or something else that says why not, and how it
+       shows values, as any literal. It may read other literals too. *)
+    let notation written ty =
+      let read = func (variant (given written) ~rest:(fresh ())) (variant ["ok", ty] ~rest:(fresh ())) in
+      record ["read", read; "show", shows ty] ~rest:(fresh ())
+
+    (* A type with the note of the notation [binding] holds, or a field within
+       it, and the problem [check] finds with that notation's type, if any *)
+    let noted binding fields check =
+      let ty = {(fresh ()) with notes = notes [Read {binding; fields}]} in
+      let rec go held = function
+        | [] -> check ty held
+        | field :: fields ->
+          let inner = fresh () in
+          first (expect (record [field, inner] ~rest:(fresh ())) held) (fun () -> go inner fields)
+      in
+      ty, go (instantiate binding) fields
+
+    (* The type of literals like [written] in a notation, and the problem with
+       it, if any *)
+    let notated written binding fields =
+      let reads given = record ["read", func given (fresh ())] ~rest:(fresh ()) in
+      noted binding fields (fun ty held ->
+          if fits (reads (fresh ())) held && not (fits (reads (variant (given written) ~rest:(fresh ()))) held)
+          then Some (Not_read written)
+          else expect (notation written ty) held)
+
+    (* The type of values shown in a notation, and the problem with it, if
+       any. It needn't read anything. *)
+    let shown binding fields =
+      noted binding fields (fun ty held -> expect (record ["show", shows ty] ~rest:(fresh ())) held)
+
+    (* What [f] gives, from the type of the variable [name] where it's bound,
+       if it can hold a notation: one known before the program runs *)
+    let with_notation scope name f =
+      match List.assoc_opt name scope.vars with
+      | None -> fresh (), Some (Unbound_variable name)
+      | Some _ when not (List.mem name scope.consts) -> fresh (), Some (Not_constant name)
+      | Some binding -> f binding
+
+    (* The notations among [known] variables, and fields within them a few
+       deep, that read literals like [written] as [ty]. Only how they read is
+       checked, which is all that tells them apart; the rest of the one
+       chosen is checked once it's filled in. The variables' types are walked
+       as they're bound, and only a record with .read is instantiated, to
+       check it. *)
+    let notations_for known written ty =
+      let wanted =
+        record ["read", func (variant (given written) ~rest:(fresh ())) (variant ["ok", ty] ~rest:(fresh ()))]
+          ~rest:(fresh ())
+      in
+      let rec within depth name fields ty =
+        match row_of `Record ty with
+        | Some row ->
+          let fields' = members `Record row in
+          (if List.mem_assoc "read" fields' && fits wanted (instantiate ty) then [name, fields] else [])
+          @ (if depth > 0 then List.concat_map (fun (field, ty) -> within (depth - 1) name (fields @ [field]) ty) fields'
+             else [])
+        | None -> []
+      in
+      List.concat_map (fun (name, ty) -> within 2 name [] ty) known
+
+    (* A literal's type, and the problem with it, if any. Its notation must be
+       known before the program runs. Without one, it's inferred once the
+       program is checked, so until then its type is weak: never generalized,
+       so it's the same type everywhere it's used. *)
+    let literal scope at n =
+      match n.notation with
+      | None ->
+        let ty = fresh ~level:0 () in
+        scope.inferred := {literal = n; ty; known = known scope; at} :: !(scope.inferred);
+        ty, None
+      | Some (name, fields) -> with_notation scope name (fun binding -> notated n.written binding fields)
+
+    (* Fills in the notations of literals written without them. Each is the one
+       notation that fits, of those known where it's written. Filling one in
+       can pin down the types of others, so it goes in order, until none can be.
+       The rest have none that fits, or more than one. *)
+    let infer report inferred =
+      (* The rest, once the first that only one notation fits is filled in *)
+      let rec fill before = function
+        | [] -> None
+        | n :: after ->
+          match notations_for n.known n.literal.written n.ty with
+          | [name, fields] ->
+            n.literal.notation <- Some (name, fields);
+            n.literal.inferred <- true;
+            let ty, problem = notated n.literal.written (List.assoc name n.known) fields in
+            Option.iter (report n.at) (first problem (fun () -> expect n.ty ty));
+            Some (List.rev_append before after)
+          | _ -> fill (n :: before) after
+      in
+      let rec go pending =
+        match fill [] pending with
+        | Some rest -> go rest
+        | None ->
+          List.iter (fun n ->
+              if not (is_error (prune n.ty)) then
+                match notations_for n.known n.literal.written n.ty with
+                | [] -> report n.at (No_notation (n.literal.written, n.ty))
+                | choices -> report n.at (Ambiguous_notation choices))
+            pending
+      in
+      go inferred
+
+
+    (* A type annotation's type, with the problems in it reported at [loc].
+       Each type variable stands for one type throughout. Within `rec 'a.
+       body`, 'a is the recursive type, except in a function type's
+       parameters, where it wouldn't be strictly positive. The parts with
+       problems are errors, which unify with anything. *)
+    let annotation scope loc ann =
+      let vars = ref [] and problems = ref [] in
+      let problem p =
+        problems := p :: !problems;
+        error p
+      in
+      (* The variable named [name], of a kind, `Flag or `Type *)
+      let var kind name =
+        match List.assoc_opt name !vars with
+        | Some (kind', ty) when kind' = kind -> ty
+        | Some _ -> problem (Flag_and_type name)
+        | None ->
+          let ty = fresh () in
+          vars := (name, (kind, ty)) :: !vars;
+          ty
+      in
+      let rec go binders : Annot.t -> t = function
+        | Var name ->
+          begin match List.assoc_opt name binders with
+            | Some (Some ty) -> ty
+            | Some None -> problem (Not_positive name)
+            | None -> var `Type name
+          end
+        | Name name ->
+          begin match List.assoc_opt name scope.types with
+            | Some ty -> instantiate ty
+            | None -> problem (Unknown_type name)
+          end
+        | Tuple items -> tuple (List.map (go binders) items)
+        | Record r -> make (Record (row binders r))
+        | Variant r -> make (Variant (row binders r))
+        | Function (input, output) ->
+          let params = List.map (fun (name, _) -> name, None) binders in
+          func (go params input) (go binders output)
+        | Rec (name, body) -> recursive (fresh ()) (fun ty -> go ((name, Some ty) :: binders) body)
+        | Corec (name, body) -> recursive ~co:true (fresh ()) (fun ty -> go ((name, Some ty) :: binders) body)
+      and row binders ({fields; rest} : Annot.row) =
+        let field : Annot.field -> t = function
+          | Present ty -> present (go binders ty)
+          | Absent -> absent ()
+          | Flag None -> fresh ()
+          | Flag (Some name) -> var `Flag name
+        in
+        {fields = List.map (fun (name, f) -> name, field f) fields; rest = Option.map (go binders) rest}
+      in
+      let ty = go [] ann in
+      List.iter (scope.report loc) (List.rev !problems);
       ty
 
-  let tagged tag payload =
-    variant [tag, payload] ~rest:(fresh ())
+    (* The names patterns bind, with their types *)
+    type binds = (string * t) list ref
 
-  (* The naturals, in decimal notation *)
-  let natural () =
-    recursive ~notations:[Decimal] (unit ()) (fun nat -> variant ["succ", nat; "zero", unit ()])
+    let bind (binds : binds) name ty =
+      if List.mem_assoc name !binds then Some (Bound_twice name)
+      else (binds := (name, ty) :: !binds; None)
 
-  (* Bytes, as their bits, most significant first *)
-  let byte () =
-    let bit () = variant ["0", unit (); "1", unit ()] in
-    tuple (List.init 8 (fun _ -> bit ()))
+    (* Checking is bidirectional: each node is checked against the type
+       expected of it, which is passed down to its parts as far as it's
+       known, so a problem is found where it is.
 
-  (* Lists of [item] *)
-  let list item =
-    recursive (unit ()) (fun l -> variant ["cons", tuple [item; l]; "nil", unit ()])
+       A node made of parts has a [shape]: its type, with a variable for each
+       part's. If the [expected] type has that shape, the parts are checked
+       against what it has there. Otherwise they're checked against the
+       variables, and the problem is the node's, found with the parts' types
+       filled in. Returns the checked parts, and the problem. *)
+    let against expected shape parts =
+      match unify expected shape with
+      | Ok () -> parts (), None
+      | Error _ ->
+        let parts = parts () in
+        parts, expect expected shape
 
-  (* A literal as a notation is given it, and gives it back: a numeral's
-     sign and magnitude, a character's code point, or a string's bytes *)
-  let numeral () = ["plus", natural (); "minus", natural ()]
-  let character () = ["char", natural ()]
-  let string () = ["string", list (byte ())]
-  let given = function Number _ -> numeral () | Char _ -> character () | String _ -> string ()
+    let slots fields = List.map (fun (name, _) -> name, fresh ()) fields
 
-  (* A document, which a notation can show a value as but not read: a list
-     of blocks, of inline text. Text is bytes. *)
-  let document () =
-    let text () = list (byte ()) in
-    let inline = recursive (unit ()) (fun i ->
-        variant ["text", text (); "emph", list i; "strong", list i;
-                 "code", text (); "link", tuple [list (byte ()); list i]])
-    in
-    let block = recursive (unit ()) (fun b ->
-        variant ["para", list inline; "heading", tuple [natural (); list inline];
-                 "items", list b; "code", text ()])
-    in
-    ["doc", list block]
+    (* Checks each of [xs] against its slot's type *)
+    let each check xs slots = List.map2 (fun (name, x) (_, ty) -> name, check ty x) xs slots
 
-  (* How a notation shows values of type [ty], as any literal, or as a
-     document *)
-  let shows ty =
-    func ty (variant (numeral () @ character () @ string () @ document ()))
+    (* A node found to have type [ty], unless it has [problem], must have the
+       expected type *)
+    let found expected ty problem = first problem (fun () -> expect expected ty)
 
-  (* A notation for values of type [ty]: how it reads literals like
-     [written], as [ty] or something else that says why not, and how it
-     shows values, as any literal. It may read other literals too. *)
-  let notation written ty =
-    let read = func (variant (given written) ~rest:(fresh ())) (variant ["ok", ty] ~rest:(fresh ())) in
-    record ["read", read; "show", shows ty] ~rest:(fresh ())
+    (* A copy of a type with fresh variables in place of its own, sharing a
+       copy for each, and with [index] given each recursive type's index *)
+    let refresh ?index () =
+      let fresh_for = memo () in
+      copy ?index (fun ty ->
+          match ty.shape with
+          | Var {contents = Unbound u} -> Some (fresh_for u.id fresh)
+          | _ -> None)
 
-  (* A type with the note of the notation [binding] holds, or a field within
-     it, and the problem [check] finds with that notation's type, if any *)
-  let noted binding fields check =
-    let ty = {(fresh ()) with notes = notes [Read {binding; fields}]} in
-    let rec go held = function
-      | [] -> check ty held
-      | field :: fields ->
-        let inner = fresh () in
-        first (expect (record [field, inner] ~rest:(fresh ())) held) (fun () -> go inner fields)
-    in
-    ty, go (instantiate binding) fields
+    (* Within a recursion's body, a type with its index and a type without it,
+       one of each given by a `forget` or `^`. Once the body is checked, the
+       type with it is known, as far as it's used there, and it's the other
+       with the index made absent. If the type with it wasn't known, they're
+       the same, which they can't be if that has it after all. *)
+    let reindex scope form {index; pending} =
+      let absent = copy (fun ty -> match ty.shape with Rigid r when r.abs == index -> Some (unit ()) | _ -> None) in
+      List.iter (fun (loc, indexed, plain) ->
+          let problem = first (expect plain (absent indexed)) (fun () ->
+              if mentions [index] plain then Some (Still_indexed form) else None)
+          in
+          Option.iter (scope.report loc) problem)
+        (List.rev !pending)
 
-  (* The type of literals like [written] in a notation, and the problem with
-     it, if any *)
-  let notated written binding fields =
-    let reads given = record ["read", func given (fresh ())] ~rest:(fresh ()) in
-    noted binding fields (fun ty held ->
-        if fits (reads (fresh ())) held && not (fits (reads (variant (given written) ~rest:(fresh ()))) held)
-        then Some (Not_read written)
-        else expect (notation written ty) held)
+    (* Checks a pattern against the type of what it matches, adding the names
+       it binds to [binds]. Given a [layer], it's a recur's root pattern, whose
+       unrolling at the top gives that layer, rather than the matched type's. *)
+    let rec pattern ?layer scope binds expected (p : _ Pat.untyped) : _ pat =
+      let node pat ty problem = pmark scope {pat; ty; loc = p.loc} problem in
+      match p.pat with
+      | Var name -> node (Var name) expected (bind binds name expected)
 
-  (* The type of values shown in a notation, and the problem with it, if
-     any. It needn't read anything. *)
-  let shown binding fields =
-    noted binding fields (fun ty held -> expect (record ["show", shows ty] ~rest:(fresh ())) held)
+      | Wildcard -> hole scope p.loc expected; node Wildcard expected None
 
-  (* What [f] gives, from the type of the variable [name] where it's bound,
-     if it can hold a notation: one known before the program runs *)
-  let with_notation scope name f =
-    match List.assoc_opt name scope.vars with
-    | None -> fresh (), Some (Unbound_variable name)
-    | Some _ when not (List.mem name scope.consts) -> fresh (), Some (Not_constant name)
-    | Some binding -> f binding
+      | Tuple items ->
+        let slots = List.map (fun _ -> fresh ()) items in
+        let ty = tuple slots in
+        let items, problem = against expected ty (fun () -> List.map2 (pattern scope binds) slots items) in
+        node (Tuple items) ty problem
 
-  (* The notations among [known] variables, and fields within them a few
-     deep, that read literals like [written] as [ty]. Only how they read is
-     checked, which is all that tells them apart; the rest of the one
-     chosen is checked once it's filled in. The variables' types are walked
-     as they're bound, and only a record with .read is instantiated, to
-     check it. *)
-  let notations_for known written ty =
-    let wanted =
-      record ["read", func (variant (given written) ~rest:(fresh ())) (variant ["ok", ty] ~rest:(fresh ()))]
-        ~rest:(fresh ())
-    in
-    let rec within depth name fields ty =
-      match row_of `Record ty with
-      | Some row ->
-        let fields' = members `Record row in
-        (if List.mem_assoc "read" fields' && fits wanted (instantiate ty) then [name, fields] else [])
-        @ (if depth > 0 then List.concat_map (fun (field, ty) -> within (depth - 1) name (fields @ [field]) ty) fields'
-           else [])
-      | None -> []
-    in
-    List.concat_map (fun (name, ty) -> within 2 name [] ty) known
+      (* With `..`, it matches records with more fields *)
+      | Record {fields; rest} ->
+        let slots = slots fields in
+        let ty = record slots ?rest:(if rest then Some (fresh ()) else None) in
+        let fields, problem = against expected ty (fun () -> each (pattern scope binds) fields slots) in
+        node (Record {fields; rest}) ty problem
 
-  (* A literal's type, and the problem with it, if any. Its notation must be
-     known before the program runs. Without one, it's inferred once the
-     program is checked, so until then its type is weak: never generalized,
-     so it's the same type everywhere it's used. *)
-  let literal scope at n =
-    match n.notation with
-    | None ->
-      let ty = fresh ~level:0 () in
-      scope.inferred := {literal = n; ty; known = known scope; at} :: !(scope.inferred);
-      ty, None
-    | Some (name, fields) -> with_notation scope name (fun binding -> notated n.written binding fields)
+      | Variant (tag, q) ->
+        let payload = if q = None then unit () else fresh () in
+        let ty = tagged tag payload in
+        let q, problem = against expected ty (fun () -> Option.map (pattern scope binds payload) q) in
+        node (Variant (tag, q)) ty problem
 
-  (* Fills in the notations of literals written without them. Each is the one
-     notation that fits, of those known where it's written. Filling one in
-     can pin down the types of others, so it goes in order, until none can be.
-     The rest have none that fits, or more than one. *)
-  let infer report inferred =
-    (* The rest, once the first that only one notation fits is filled in *)
-    let rec fill before = function
-      | [] -> None
-      | n :: after ->
-        match notations_for n.known n.literal.written n.ty with
-        | [name, fields] ->
-          n.literal.notation <- Some (name, fields);
-          n.literal.inferred <- true;
-          let ty, problem = notated n.literal.written (List.assoc name n.known) fields in
-          Option.iter (report n.at) (first problem (fun () -> expect n.ty ty));
-          Some (List.rev_append before after)
-        | _ -> fill (n :: before) after
-    in
-    let rec go pending =
-      match fill [] pending with
-      | Some rest -> go rest
-      | None ->
-        List.iter (fun n ->
-            if not (is_error (prune n.ty)) then
-              match notations_for n.known n.literal.written n.ty with
-              | [] -> report n.at (No_notation (n.literal.written, n.ty))
-              | choices -> report n.at (Ambiguous_notation choices))
-          pending
-    in
-    go inferred
-
-
-  (* A type annotation's type, with the problems in it reported at [loc].
-     Each type variable stands for one type throughout. Within `rec 'a.
-     body`, 'a is the recursive type, except in a function type's
-     parameters, where it wouldn't be strictly positive. The parts with
-     problems are errors, which unify with anything. *)
-  let annotation scope loc ann =
-    let vars = ref [] and problems = ref [] in
-    let problem p =
-      problems := p :: !problems;
-      error p
-    in
-    (* The variable named [name], of a kind, `Flag or `Type *)
-    let var kind name =
-      match List.assoc_opt name !vars with
-      | Some (kind', ty) when kind' = kind -> ty
-      | Some _ -> problem (Flag_and_type name)
-      | None ->
-        let ty = fresh () in
-        vars := (name, (kind, ty)) :: !vars;
-        ty
-    in
-    let rec go binders : Annot.t -> t = function
-      | Var name ->
-        begin match List.assoc_opt name binders with
-          | Some (Some ty) -> ty
-          | Some None -> problem (Not_positive name)
-          | None -> var `Type name
+      | Roll q ->
+        begin match layer with
+          | Some layer -> node (Roll (pattern scope binds layer q)) expected None
+          | None ->
+            let body = fresh () in
+            let ty = recursive (fresh ()) (fun _ -> body) in
+            let q, problem = against expected ty (fun () -> pattern scope binds body q) in
+            node (Roll q) ty problem
         end
-      | Name name ->
-        begin match List.assoc_opt name scope.types with
-          | Some ty -> instantiate ty
-          | None -> problem (Unknown_type name)
-        end
-      | Tuple items -> tuple (List.map (go binders) items)
-      | Record r -> make (Record (row binders r))
-      | Variant r -> make (Variant (row binders r))
-      | Function (input, output) ->
-        let params = List.map (fun (name, _) -> name, None) binders in
-        func (go params input) (go binders output)
-      | Rec (name, body) -> recursive (fresh ()) (fun ty -> go ((name, Some ty) :: binders) body)
-      | Corec (name, body) -> recursive ~co:true (fresh ()) (fun ty -> go ((name, Some ty) :: binders) body)
-    and row binders ({fields; rest} : Annot.row) =
-      let field : Annot.field -> t = function
-        | Present ty -> present (go binders ty)
-        | Absent -> absent ()
-        | Flag None -> fresh ()
-        | Flag (Some name) -> var `Flag name
-      in
-      {fields = List.map (fun (name, f) -> name, field f) fields; rest = Option.map (go binders) rest}
-    in
-    let ty = go [] ann in
-    List.iter (scope.report loc) (List.rev !problems);
-    ty
 
-  (* The names patterns bind, with their types *)
-  type binds = (string * t) list ref
+      (* Only codata that's all there, with its index absent, can be
+         unfolded. Its layer's existentials, if it's known to have any, are
+         opened, each to a new abstract type. *)
+      | Unfold q when (match (prune expected).shape with Recurs {co = true; exists = _ :: _; _} -> true | _ -> false) ->
+        let ty = prune expected in
+        let r = match ty.shape with Recurs r -> r | _ -> assert false in
+        let problem = expect (unit ()) r.index in
+        node (Unfold (pattern scope binds (open_layer ty r) q)) ty problem
 
-  let bind (binds : binds) name ty =
-    if List.mem_assoc name !binds then Some (Bound_twice name)
-    else (binds := (name, ty) :: !binds; None)
-
-  (* Checking is bidirectional: each node is checked against the type
-     expected of it, which is passed down to its parts as far as it's
-     known, so a problem is found where it is.
-
-     A node made of parts has a [shape]: its type, with a variable for each
-     part's. If the [expected] type has that shape, the parts are checked
-     against what it has there. Otherwise they're checked against the
-     variables, and the problem is the node's, found with the parts' types
-     filled in. Returns the checked parts, and the problem. *)
-  let against expected shape parts =
-    match unify expected shape with
-    | Ok () -> parts (), None
-    | Error _ ->
-      let parts = parts () in
-      parts, expect expected shape
-
-  let slots fields = List.map (fun (name, _) -> name, fresh ()) fields
-
-  (* Checks each of [xs] against its slot's type *)
-  let each check xs slots = List.map2 (fun (name, x) (_, ty) -> name, check ty x) xs slots
-
-  (* A node found to have type [ty], unless it has [problem], must have the
-     expected type *)
-  let found expected ty problem = first problem (fun () -> expect expected ty)
-
-  (* A copy of a type with fresh variables in place of its own, sharing a
-     copy for each, and with [index] given each recursive type's index *)
-  let refresh ?index () =
-    let fresh_for = memo () in
-    copy ?index (fun ty ->
-        match ty.shape with
-        | Var {contents = Unbound u} -> Some (fresh_for u.id fresh)
-        | _ -> None)
-
-  (* Within a recursion's body, a type with its index and a type without it,
-     one of each given by a `forget` or `^`. Once the body is checked, the
-     type with it is known, as far as it's used there, and it's the other
-     with the index made absent. If the type with it wasn't known, they're
-     the same, which they can't be if that has it after all. *)
-  let reindex scope form {index; pending} =
-    let absent = copy (fun ty -> match ty.shape with Rigid r when r.abs == index -> Some (unit ()) | _ -> None) in
-    List.iter (fun (loc, indexed, plain) ->
-        let problem = first (expect plain (absent indexed)) (fun () ->
-            if mentions [index] plain then Some (Still_indexed form) else None)
+      | Unfold q ->
+        let body = fresh () in
+        let ty = recursive ~co:true (unit ()) (fun _ -> body) in
+        let q, problem = against expected ty (fun () -> pattern scope binds body q) in
+        let problem =
+          match problem, (prune expected).shape with
+          | Some _, Recurs {co = true; index; _} ->
+            begin match (prune index).shape with Rigid {abs; _} -> Some (Unfolds_unmade abs.name) | _ -> problem end
+          | _ -> problem
         in
-        Option.iter (scope.report loc) problem)
-      (List.rev !pending)
+        node (Unfold q) ty problem
 
-  (* Checks a pattern against the type of what it matches, adding the names
-     it binds to [binds]. Given a [layer], it's a recur's root pattern, whose
-     unrolling at the top gives that layer, rather than the matched type's. *)
-  let rec pattern ?layer scope binds expected (p : _ Pat.untyped) : _ pat =
-    let node pat ty problem = pmark scope {pat; ty; loc = p.loc} problem in
-    match p.pat with
-    | Var name -> node (Var name) expected (bind binds name expected)
+      | As (q, name) ->
+        let q = pattern ?layer scope binds expected q in
+        node (As (q, name)) expected (bind binds name expected)
 
-    | Wildcard -> hole scope p.loc expected; node Wildcard expected None
+      | The (ann, q) ->
+        let ty = annotation scope p.loc ann in
+        let q = pattern ?layer scope binds (repr ty) q in
+        node (The (ann, q)) ty (expect expected ty)
 
-    | Tuple items ->
-      let slots = List.map (fun _ -> fresh ()) items in
-      let ty = tuple slots in
-      let items, problem = against expected ty (fun () -> List.map2 (pattern scope binds) slots items) in
-      node (Tuple items) ty problem
+      | Literal n ->
+        let n = {n with notation = n.notation} in (* a copy, to fill in if inferred *)
+        let ty, problem = literal scope p.loc n in
+        node (Literal n) ty (found expected ty problem)
 
-    (* With `..`, it matches records with more fields *)
-    | Record {fields; rest} ->
-      let slots = slots fields in
-      let ty = record slots ?rest:(if rest then Some (fresh ()) else None) in
-      let fields, problem = against expected ty (fun () -> each (pattern scope binds) fields slots) in
-      node (Record {fields; rest}) ty problem
+      (* Both sides must bind the same names, with the same types. All of them
+         are bound either way, so none are found unbound. *)
+      | Or (q, r) ->
+        let left = ref [] and right = ref [] in
+        let q = pattern ?layer scope left expected q in
+        let r = pattern ?layer scope right expected r in
+        let same = List.compare_lengths !left !right = 0
+                   && List.for_all (fun (name, _) -> List.mem_assoc name !right) !left in
+        let problem =
+          if not same then Some Or_binds
+          else List.find_map (fun (name, ty) -> expect ty (List.assoc name !right)) !left
+        in
+        let extra = List.filter (fun (name, _) -> not (List.mem_assoc name !left)) !right in
+        let bound = List.filter_map (fun (name, ty) -> bind binds name ty) (!left @ extra) in
+        node (Or (q, r)) expected (first problem (fun () -> List.nth_opt bound 0))
 
-    | Variant (tag, q) ->
-      let payload = if q = None then unit () else fresh () in
-      let ty = tagged tag payload in
-      let q, problem = against expected ty (fun () -> Option.map (pattern scope binds payload) q) in
-      node (Variant (tag, q)) ty problem
+    let rec check scope expected (e : _ Expr.untyped) : _ expr =
+      let node expr ty problem = mark scope {expr; ty; loc = e.loc; comment = e.comment} problem in
+      match e.expr with
+      | Var name ->
+        begin match List.assoc_opt name scope.vars with
+          | Some ty ->
+            let ty = instantiate ty in
+            node (Var name) ty (expect expected ty)
+          | None -> node (Var name) expected (Some (Unbound_variable name))
+        end
 
-    | Roll q ->
-      begin match layer with
-        | Some layer -> node (Roll (pattern scope binds layer q)) expected None
-        | None ->
-          let body = fresh () in
-          let ty = recursive (fresh ()) (fun _ -> body) in
-          let q, problem = against expected ty (fun () -> pattern scope binds body q) in
-          node (Roll q) ty problem
-      end
+      | Hole -> hole scope e.loc expected; node Hole expected None
 
-    (* Only codata that's all there, with its index absent, can be
-       unfolded. Its layer's existentials, if it's known to have any, are
-       opened, each to a new abstract type. *)
-    | Unfold q when (match (prune expected).shape with Recurs {co = true; exists = _ :: _; _} -> true | _ -> false) ->
-      let ty = prune expected in
-      let r = match ty.shape with Recurs r -> r | _ -> assert false in
-      let problem = expect (unit ()) r.index in
-      node (Unfold (pattern scope binds (open_layer ty r) q)) ty problem
+      | Literal n ->
+        let n = {n with notation = n.notation} in (* a copy, to fill in if inferred *)
+        let ty, problem = literal scope e.loc n in
+        node (Literal n) ty (found expected ty problem)
 
-    | Unfold q ->
-      let body = fresh () in
-      let ty = recursive ~co:true (unit ()) (fun _ -> body) in
-      let q, problem = against expected ty (fun () -> pattern scope binds body q) in
-      let problem =
-        match problem, (prune expected).shape with
-        | Some _, Recurs {co = true; index; _} ->
-          begin match (prune index).shape with Rigid {abs; _} -> Some (Unfolds_unmade abs.name) | _ -> problem end
-        | _ -> problem
-      in
-      node (Unfold q) ty problem
+      (* A file that can't be imported has an error as its type, saying why *)
+      | Import hash ->
+        begin match List.assoc_opt (Expr.import_name hash) scope.vars with
+          | Some {shape = Error problem; _} -> node (Import hash) expected (Some problem)
+          | Some ty ->
+            let ty = instantiate ty in
+            node (Import hash) ty (expect expected ty)
+          | None -> node (Import hash) expected (Some (Unimportable {hash; why = "it isn't there"}))
+        end
 
-    | As (q, name) ->
-      let q = pattern ?layer scope binds expected q in
-      node (As (q, name)) expected (bind binds name expected)
+      (* A field of a variable whose type is known to be a record with it:
+         only the field's type is instantiated, rather than the whole
+         record's, like a module's for each of its functions used *)
+      | Field ({expr = Var v; loc; comment}, name)
+        when (match Option.map prune (List.assoc_opt v scope.vars) with
+            | Some {shape = Record r; _} -> List.mem_assoc name (members `Record r)
+            | _ -> false) ->
+        let row = match (prune (List.assoc v scope.vars)).shape with Record r -> r | _ -> assert false in
+        let ty = instantiate (List.assoc name (members `Record row)) in
+        let left = mark scope {expr = Var v; ty = record [name, ty] ~rest:(fresh ()); loc; comment} None in
+        node (Field (left, name)) ty (expect expected ty)
 
-    | The (ann, q) ->
-      let ty = annotation scope p.loc ann in
-      let q = pattern ?layer scope binds (repr ty) q in
-      node (The (ann, q)) ty (expect expected ty)
+      | Field (left, name) ->
+        let left = check scope (fresh ()) left in
+        let ty = fresh () in
+        let record = record [name, ty] ~rest:(fresh ()) in
+        node (Field (left, name)) ty (found expected ty (expect record left.ty))
 
-    | Literal n ->
-      let n = {n with notation = n.notation} in (* a copy, to fill in if inferred *)
-      let ty, problem = literal scope p.loc n in
-      node (Literal n) ty (found expected ty problem)
-
-    (* Both sides must bind the same names, with the same types. All of them
-       are bound either way, so none are found unbound. *)
-    | Or (q, r) ->
-      let left = ref [] and right = ref [] in
-      let q = pattern ?layer scope left expected q in
-      let r = pattern ?layer scope right expected r in
-      let same = List.compare_lengths !left !right = 0
-                 && List.for_all (fun (name, _) -> List.mem_assoc name !right) !left in
-      let problem =
-        if not same then Some Or_binds
-        else List.find_map (fun (name, ty) -> expect ty (List.assoc name !right)) !left
-      in
-      let extra = List.filter (fun (name, _) -> not (List.mem_assoc name !left)) !right in
-      let bound = List.filter_map (fun (name, ty) -> bind binds name ty) (!left @ extra) in
-      node (Or (q, r)) expected (first problem (fun () -> List.nth_opt bound 0))
-
-  let rec check scope expected (e : _ Expr.untyped) : _ expr =
-    let node expr ty problem = mark scope {expr; ty; loc = e.loc; comment = e.comment} problem in
-    match e.expr with
-    | Var name ->
-      begin match List.assoc_opt name scope.vars with
-        | Some ty ->
-          let ty = instantiate ty in
-          node (Var name) ty (expect expected ty)
-        | None -> node (Var name) expected (Some (Unbound_variable name))
-      end
-
-    | Hole -> hole scope e.loc expected; node Hole expected None
-
-    | Literal n ->
-      let n = {n with notation = n.notation} in (* a copy, to fill in if inferred *)
-      let ty, problem = literal scope e.loc n in
-      node (Literal n) ty (found expected ty problem)
-
-    (* A file that can't be imported has an error as its type, saying why *)
-    | Import hash ->
-      begin match List.assoc_opt (Expr.import_name hash) scope.vars with
-        | Some {shape = Error problem; _} -> node (Import hash) expected (Some problem)
-        | Some ty ->
-          let ty = instantiate ty in
-          node (Import hash) ty (expect expected ty)
-        | None -> node (Import hash) expected (Some (Unimportable {hash; why = "it isn't there"}))
-      end
-
-    (* A field of a variable whose type is known to be a record with it:
-       only the field's type is instantiated, rather than the whole
-       record's, like a module's for each of its functions used *)
-    | Field ({expr = Var v; loc; comment}, name)
-      when (match Option.map prune (List.assoc_opt v scope.vars) with
-          | Some {shape = Record r; _} -> List.mem_assoc name (members `Record r)
-          | _ -> false) ->
-      let row = match (prune (List.assoc v scope.vars)).shape with Record r -> r | _ -> assert false in
-      let ty = instantiate (List.assoc name (members `Record row)) in
-      let left = mark scope {expr = Var v; ty = record [name, ty] ~rest:(fresh ()); loc; comment} None in
-      node (Field (left, name)) ty (expect expected ty)
-
-    | Field (left, name) ->
-      let left = check scope (fresh ()) left in
-      let ty = fresh () in
-      let record = record [name, ty] ~rest:(fresh ()) in
-      node (Field (left, name)) ty (found expected ty (expect record left.ty))
-
-    (* Each argument is checked against the parameter of the function the
-       ones before it give *)
-    | Apply {f; args} ->
-      let f = check scope (fresh ()) f in
-      let rec apply i fn problem = function
-        | [] -> [], fn, problem
-        | arg :: rest ->
-          let fn = open_exists fn in
-          let input = fresh () and output = fresh () in
-          let too_many =
-            match (prune fn).shape with
-            | Var _ | Function _ | Error _ -> None
-            | _ when i > 0 -> Some (Too_many_arguments {given = List.length args; takes = i})
-            | _ -> None
-          in
-          let arg, mismatch =
-            match too_many with
-            | Some _ -> check scope input arg, too_many
-            | None -> against (func input output) fn (fun () -> check scope input arg)
-          in
-          let args, output, problem = apply (i + 1) output (first problem (fun () -> mismatch)) rest in
-          arg :: args, output, problem
-      in
-      let args, output, problem = apply 0 f.ty None args in
-      node (Apply {f; args}) output (found expected output problem)
-
-    (* Each clause's pattern is checked before its body, so its variables'
-       types are known there.
-
-       Like a function's body, each clause's body is checked a function
-       level deeper, against a copy of the type expected, so the abstract
-       types it introduces are existential. Clauses with them are joined as
-       if each were a function called right away: their types must be the
-       same up to renaming them, and the match opens them afresh. *)
-    | Match (left, clauses) ->
-      let ty = fresh () in
-      let left = check scope ty left in
-      let joined = ref None and earlier = ref [] in
-      let clauses = List.mapi (fun i (pat, body) ->
-          let binds = ref [] in
-          let pat = pattern scope binds ty pat in
-          (* A clause's variables are only what gets past the clauses
-             before, and what its pattern matches *)
-          let pat = narrow !earlier binds pat in
-          earlier := !earlier @ [pat];
-          incr fun_level;
-          let output = refresh () expected in
-          let body = check (within scope ~const:false !binds) output body in
-          decr fun_level;
-          let exists = existentials output in
-          let problem =
-            if exists = [] then expect expected output
-            else
-              let thunk = func (unit ()) output ~exists in
-              match !joined with
-              | None -> joined := Some (thunk, i); None
-              | Some (first, _) -> expect first thunk
-          in
-          pat, mark scope body problem)
-          clauses
-      in
-      (* The first clause with existentials is where they don't match the
-         other clauses, if they don't *)
-      let clauses =
-        match !joined with
-        | None -> clauses
-        | Some (first, at) ->
-          let opened = match (open_exists first).shape with Function fn -> fn.output | _ -> assert false in
-          let problem = expect expected opened in
-          List.mapi (fun i (pat, body) -> pat, if i = at then mark scope body problem else body) clauses
-      in
-      node (Match (left, clauses)) expected (exhaustive (List.map fst clauses))
-
-    | Tuple items ->
-      let slots = List.map (fun _ -> fresh ()) items in
-      let ty = tuple slots in
-      let items, problem = against expected ty (fun () -> List.map2 (check scope) slots items) in
-      node (Tuple items) ty problem
-
-    (* `{f = x, ..r}` has r's fields, other than f, which it may or may not
-       have, so a field can be replaced by one of another type *)
-    | Record {fields; rest} ->
-      let slots = slots fields in
-      let tail = Option.map (fun _ -> fresh ()) rest in
-      let ty = record slots ?rest:tail in
-      let extended = make (Record {fields = List.map (fun (name, _) -> name, fresh ()) slots; rest = tail}) in
-      let (fields, rest), problem =
-        against expected ty (fun () ->
-            let fields = each (check scope) fields slots in
-            fields, Option.map (check scope extended) rest)
-      in
-      node (Record {fields; rest}) ty problem
-
-    | Variant (tag, x) ->
-      let payload = if x = None then unit () else fresh () in
-      let ty = tagged tag payload in
-      let x, problem = against expected ty (fun () -> Option.map (check scope payload) x) in
-      node (Variant (tag, x)) ty problem
-
-    | Roll x ->
-      let body = fresh () in
-      let ty = recursive (unit ()) (fun _ -> body) in
-      let x, problem = against expected ty (fun () -> check scope body x) in
-      node (Roll x) ty problem
-
-    (* A layer of codata has the index of what's below it, so within a
-       `corecur`, a layer over what it's yet to make is yet to be too *)
-    | Fold x ->
-      let body = fresh () in
-      let ty = recursive ~co:true (fresh ()) (fun _ -> body) in
-      let x, problem = against expected ty (fun () -> check scope body x) in
-      node (Fold x) ty problem
-
-    (* `forget e` is e, without the innermost `recur`'s index, and `^e` is e,
-       with the innermost `corecur`'s *)
-    | Forget x ->
-      let indexed = fresh () and plain = fresh () in
-      let x = check scope indexed x in
-      begin match scope.recursion with
-        | Some {pending; _} ->
-          pending := (e.loc, indexed, plain) :: !pending;
-          node (Forget x) plain (expect expected plain)
-        | None -> node (Forget x) expected (Some (Outside "forget"))
-      end
-
-    | Finished x ->
-      let indexed = fresh () and plain = fresh () in
-      let x = check scope plain x in
-      begin match scope.corecursion with
-        | Some {pending; _} ->
-          pending := (e.loc, indexed, plain) :: !pending;
-          node (Finished x) indexed (expect expected indexed)
-        | None -> node (Finished x) expected (Some (Outside "^"))
-      end
-
-    (* p and e are checked a level deeper, so that p's variables are
-       generalized for body. They're known before running if everything e
-       uses is. *)
-    | Let {pat; defn; body} ->
-      let const =
-        List.for_all (fun name -> List.mem name scope.consts)
-          (Expr.free (fun (e : _ Expr.untyped) -> e.expr) (fun (p : _ Pat.untyped) -> p.pat) defn)
-      in
-      incr level;
-      let ty = fresh () and binds = ref [] in
-      let pat = pattern scope binds ty pat in
-      let defn = check scope ty defn in
-      let pat = pmark scope pat (exhaustive [pat]) in
-      decr level;
-      List.iter (fun (_, ty) -> generalize ty) !binds;
-      let body = check (within scope ~const !binds) expected body in
-      node (Let {pat; defn; body}) expected None
-
-    (* body sees t as a new abstract type *)
-    | Abstract (name, body) ->
-      let scope = {scope with types = (name, rigid name (fresh ())) :: scope.types} in
-      node (Abstract (name, check scope expected body)) expected None
-
-    (* body's annotations see T as the annotation, whose variables are
-       generalized like a let's, so each use of T has its own *)
-    | Alias (name, ann, body) ->
-      incr level;
-      let ty = annotation scope e.loc ann in
-      decr level;
-      generalize ty;
-      let scope = {scope with types = (name, ty) :: scope.types} in
-      node (Alias (name, ann, check scope expected body)) expected None
-
-    | The (ann, x) ->
-      let ty = annotation scope e.loc ann in
-      let x = check scope (repr ty) x in
-      node (The (ann, x)) ty (expect expected ty)
-
-    (* `e using v.f...` has e's type, with the notation's note, so its values
-       are shown in it *)
-    | Notated (x, (name, fields)) ->
-      let ty, problem = with_notation scope name (fun binding -> shown binding fields) in
-      let x = check scope ty x in
-      node (Notated (x, (name, fields))) ty (found expected ty problem)
-
-    | Function {params; body} ->
-      let (params, body), ty, problem = lambda scope expected params body in
-      node (Function {params; body}) ty problem
-
-    (* body is checked with the builder bound like a let's, so each bind and
-       pure instantiates its type *)
-    | With {builder; body} ->
-      incr level;
-      let ty = fresh () in
-      let builder = check scope ty builder in
-      decr level;
-      generalize ty;
-      let body = check (within scope ~const:false [Expr.builder_name, ty]) expected body in
-      node (With {builder; body}) expected None
-
-    (* `let p <- e in body` is checked as builder.bind e (fun p -> body) *)
-    | Bind {pat; defn; body} ->
-      let bind, problem = builder scope "bind" in
-      let defn_ty = fresh () and rest = fresh () and output = fresh () in
-      let shape = func defn_ty (func rest output) in
-      let ((defn, pat, body), continuation), mismatch =
-        against shape bind (fun () ->
-            let defn = check scope defn_ty defn in
-            let (params, body), ty, problem = lambda scope rest [pat] body in
-            (* The builder may run it more than once, each time with its
-               own abstract types *)
-            let problem =
-              match ty.shape with
-              | Function {exists = abs :: _; _} -> Some (Escapes_bind abs.name)
-              | _ -> problem
+      (* Each argument is checked against the parameter of the function the
+         ones before it give *)
+      | Apply {f; args} ->
+        let f = check scope (fresh ()) f in
+        let rec apply i fn problem = function
+          | [] -> [], fn, problem
+          | arg :: rest ->
+            let fn = open_exists fn in
+            let input = fresh () and output = fresh () in
+            let too_many =
+              match (prune fn).shape with
+              | Var _ | Function _ | Error _ -> None
+              | _ when i > 0 -> Some (Too_many_arguments {given = List.length args; takes = i})
+              | _ -> None
             in
-            (defn, List.hd params, body), problem)
+            let arg, mismatch =
+              match too_many with
+              | Some _ -> check scope input arg, too_many
+              | None -> against (func input output) fn (fun () -> check scope input arg)
+            in
+            let args, output, problem = apply (i + 1) output (first problem (fun () -> mismatch)) rest in
+            arg :: args, output, problem
+        in
+        let args, output, problem = apply 0 f.ty None args in
+        node (Apply {f; args}) output (found expected output problem)
+
+      (* Each clause's pattern is checked before its body, so its variables'
+         types are known there.
+
+         Like a function's body, each clause's body is checked a function
+         level deeper, against a copy of the type expected, so the abstract
+         types it introduces are existential. Clauses with them are joined as
+         if each were a function called right away: their types must be the
+         same up to renaming them, and the match opens them afresh. *)
+      | Match (left, clauses) ->
+        let ty = fresh () in
+        let left = check scope ty left in
+        let joined = ref None and earlier = ref [] in
+        let clauses = List.mapi (fun i (pat, body) ->
+            let binds = ref [] in
+            let pat = pattern scope binds ty pat in
+            (* A clause's variables are only what gets past the clauses
+               before, and what its pattern matches *)
+            let pat = narrow !earlier binds pat in
+            earlier := !earlier @ [pat];
+            incr fun_level;
+            let output = refresh () expected in
+            let body = check (within scope ~const:false !binds) output body in
+            decr fun_level;
+            let exists = existentials output in
+            let problem =
+              if exists = [] then expect expected output
+              else
+                let thunk = func (unit ()) output ~exists in
+                match !joined with
+                | None -> joined := Some (thunk, i); None
+                | Some (first, _) -> expect first thunk
+            in
+            pat, mark scope body problem)
+            clauses
+        in
+        (* The first clause with existentials is where they don't match the
+           other clauses, if they don't *)
+        let clauses =
+          match !joined with
+          | None -> clauses
+          | Some (first, at) ->
+            let opened = match (open_exists first).shape with Function fn -> fn.output | _ -> assert false in
+            let problem = expect expected opened in
+            List.mapi (fun i (pat, body) -> pat, if i = at then mark scope body problem else body) clauses
+        in
+        node (Match (left, clauses)) expected (exhaustive (List.map fst clauses))
+
+      | Tuple items ->
+        let slots = List.map (fun _ -> fresh ()) items in
+        let ty = tuple slots in
+        let items, problem = against expected ty (fun () -> List.map2 (check scope) slots items) in
+        node (Tuple items) ty problem
+
+      (* `{f = x, ..r}` has r's fields, other than f, which it may or may not
+         have, so a field can be replaced by one of another type *)
+      | Record {fields; rest} ->
+        let slots = slots fields in
+        let tail = Option.map (fun _ -> fresh ()) rest in
+        let ty = record slots ?rest:tail in
+        let extended = make (Record {fields = List.map (fun (name, _) -> name, fresh ()) slots; rest = tail}) in
+        let (fields, rest), problem =
+          against expected ty (fun () ->
+              let fields = each (check scope) fields slots in
+              fields, Option.map (check scope extended) rest)
+        in
+        node (Record {fields; rest}) ty problem
+
+      | Variant (tag, x) ->
+        let payload = if x = None then unit () else fresh () in
+        let ty = tagged tag payload in
+        let x, problem = against expected ty (fun () -> Option.map (check scope payload) x) in
+        node (Variant (tag, x)) ty problem
+
+      | Roll x ->
+        let body = fresh () in
+        let ty = recursive (unit ()) (fun _ -> body) in
+        let x, problem = against expected ty (fun () -> check scope body x) in
+        node (Roll x) ty problem
+
+      (* A layer of codata has the index of what's below it, so within a
+         `corecur`, a layer over what it's yet to make is yet to be too *)
+      | Fold x ->
+        let body = fresh () in
+        let ty = recursive ~co:true (fresh ()) (fun _ -> body) in
+        let x, problem = against expected ty (fun () -> check scope body x) in
+        node (Fold x) ty problem
+
+      (* `forget e` is e, without the innermost `recur`'s index, and `^e` is e,
+         with the innermost `corecur`'s *)
+      | Forget x ->
+        let indexed = fresh () and plain = fresh () in
+        let x = check scope indexed x in
+        begin match scope.recursion with
+          | Some {pending; _} ->
+            pending := (e.loc, indexed, plain) :: !pending;
+            node (Forget x) plain (expect expected plain)
+          | None -> node (Forget x) expected (Some (Outside "forget"))
+        end
+
+      | Finished x ->
+        let indexed = fresh () and plain = fresh () in
+        let x = check scope plain x in
+        begin match scope.corecursion with
+          | Some {pending; _} ->
+            pending := (e.loc, indexed, plain) :: !pending;
+            node (Finished x) indexed (expect expected indexed)
+          | None -> node (Finished x) expected (Some (Outside "^"))
+        end
+
+      (* p and e are checked a level deeper, so that p's variables are
+         generalized for body. They're known before running if everything e
+         uses is. *)
+      | Let {pat; defn; body} ->
+        let const =
+          List.for_all (fun name -> List.mem name scope.consts)
+            (Expr.free (fun (e : _ Expr.untyped) -> e.expr) (fun (p : _ Pat.untyped) -> p.pat) defn)
+        in
+        incr level;
+        let ty = fresh () and binds = ref [] in
+        let pat = pattern scope binds ty pat in
+        let defn = check scope ty defn in
+        let pat = pmark scope pat (exhaustive [pat]) in
+        decr level;
+        List.iter (fun (_, ty) -> generalize ty) !binds;
+        let body = check (within scope ~const !binds) expected body in
+        node (Let {pat; defn; body}) expected None
+
+      (* body sees t as a new abstract type *)
+      | Abstract (name, body) ->
+        let scope = {scope with types = (name, rigid name (fresh ())) :: scope.types} in
+        node (Abstract (name, check scope expected body)) expected None
+
+      (* body's annotations see T as the annotation, whose variables are
+         generalized like a let's, so each use of T has its own *)
+      | Alias (name, ann, body) ->
+        incr level;
+        let ty = annotation scope e.loc ann in
+        decr level;
+        generalize ty;
+        let scope = {scope with types = (name, ty) :: scope.types} in
+        node (Alias (name, ann, check scope expected body)) expected None
+
+      | The (ann, x) ->
+        let ty = annotation scope e.loc ann in
+        let x = check scope (repr ty) x in
+        node (The (ann, x)) ty (expect expected ty)
+
+      (* `e using v.f...` has e's type, with the notation's note, so its values
+         are shown in it *)
+      | Notated (x, (name, fields)) ->
+        let ty, problem = with_notation scope name (fun binding -> shown binding fields) in
+        let x = check scope ty x in
+        node (Notated (x, (name, fields))) ty (found expected ty problem)
+
+      | Function {params; body} ->
+        let (params, body), ty, problem = lambda scope expected params body in
+        node (Function {params; body}) ty problem
+
+      (* body is checked with the builder bound like a let's, so each bind and
+         pure instantiates its type *)
+      | With {builder; body} ->
+        incr level;
+        let ty = fresh () in
+        let builder = check scope ty builder in
+        decr level;
+        generalize ty;
+        let body = check (within scope ~const:false [Expr.builder_name, ty]) expected body in
+        node (With {builder; body}) expected None
+
+      (* `let p <- e in body` is checked as builder.bind e (fun p -> body) *)
+      | Bind {pat; defn; body} ->
+        let bind, problem = builder scope "bind" in
+        let defn_ty = fresh () and rest = fresh () and output = fresh () in
+        let shape = func defn_ty (func rest output) in
+        let ((defn, pat, body), continuation), mismatch =
+          against shape bind (fun () ->
+              let defn = check scope defn_ty defn in
+              let (params, body), ty, problem = lambda scope rest [pat] body in
+              (* The builder may run it more than once, each time with its
+                 own abstract types *)
+              let problem =
+                match ty.shape with
+                | Function {exists = abs :: _; _} -> Some (Escapes_bind abs.name)
+                | _ -> problem
+              in
+              (defn, List.hd params, body), problem)
+        in
+        let problem = first problem (fun () -> first mismatch (fun () -> continuation)) in
+        node (Bind {pat; defn; body}) output (found expected output problem)
+
+      (* `pure e` is checked as builder.pure e *)
+      | Pure x ->
+        let pure, problem = builder scope "pure" in
+        let arg = fresh () and output = fresh () in
+        let shape = func arg output in
+        let x, mismatch = against shape pure (fun () -> check scope arg x) in
+        node (Pure x) output (found expected output (first problem (fun () -> mismatch)))
+
+      (* `recur name(p <- e, acc = init, ...) do body`. Within body, [name]
+         continues with a subterm of e and new accumulators. p matches e, and
+         its `&` unrolls e's top layer, whose subterms get a fresh index, so
+         only they can be continued with. The index is one of the abstract
+         types each iteration introduces, which can't leave it, except that
+         the result may give out subterms: on the way out the index becomes
+         e's own, since they're still e's subterms. What p binds with `as`,
+         outside its `&`, is e itself, at e's own type.
+
+         The accumulators are parameters of the result, as if body were
+         `fun acc ... -> body`, so the index can't be passed back in,
+         through them or any other parameter of the result: the next
+         iteration, or whoever applies the result, would take what it's given
+         as its own subterms. That's checked by the index's polarity in the
+         result's type, and its escaping anywhere else like an existential's
+         level.
+
+         p and the accumulators are checked a function level deeper, so the
+         variables in them can't be unified with anything outside, and the
+         index can be in an accumulator's type where it's taken in, like a
+         continuation's parameter. The inits are checked there too, before
+         body, so their types (and existential types) are known in it; they
+         can't call [name], so being given subterms is harmless. e is only
+         checked against the layer p matches once body is. *)
+      | Recur {name; root; input; accs; body} ->
+        let input_ty = fresh () in
+        let level = !fun_level + 1 in
+        fun_level := level;
+        let binds = ref [] in
+        let root_ty = fresh () in
+        let rec unrolls (p : _ Pat.untyped) =
+          match p.pat with
+          | Roll _ -> true
+          | As (q, _) | The (_, q) -> unrolls q
+          | Or (q, r) -> unrolls q && unrolls r
+          | _ -> false
+        in
+        let unrolled = match root.pat with Wildcard -> true | _ -> unrolls root in
+        let root = pattern ~layer:root_ty scope binds input_ty root in
+        let root = pmark scope root (if unrolled then exhaustive [root] else Some Not_unrolled) in
+        decr fun_level;
+        let input = check scope input_ty input in
+        fun_level := level;
+        let accs = List.map (fun (p, init) ->
+            let ty = fresh () in
+            let p = pattern scope binds ty p in
+            let init = check scope ty init in
+            ty, (pmark scope p (exhaustive [p]), init))
+            accs
+        in
+        let acc_tys = List.map fst accs and accs = List.map snd accs in
+        let index = abstract name (unit ()) in
+        let layer = recursive (make (Rigid {abs = index; view = unit ()})) (fun _ -> root_ty) in
+        (* What's known of e's type already is known in body too, like which
+           of its functions have existential types. It's a copy, with fresh
+           variables for what isn't known, so body can't unify the index with
+           them, and fresh indices, since which of its recursive types are
+           subterms is up to body. *)
+        if (match (prune input_ty).shape with Recurs r -> not r.co | _ -> false) then
+          ignore (expect layer (refresh ~index:(fun _ -> fresh ()) () input_ty));
+        let output = fresh () in
+        let curried inputs = List.fold_right func inputs output in
+        let continue_ty = curried (layer :: acc_tys) in
+        let counter = !counter in (* abstract types made after this are made within *)
+        let recursion = {index; pending = ref []} in
+        let inner = within {scope with recursion = Some recursion} ~const:false (!binds @ [name, continue_ty]) in
+        let body = check inner output body in
+        reindex scope "forget" recursion;
+        decr fun_level;
+        let result = curried acc_tys in
+        let problem =
+          if index.fun_level < level then Some (Index_escapes {name; co = false})
+          else if negative index result then Some Index_passed_in
+          else
+            List.find_opt (fun abs -> abs.id > counter) (abstracts result)
+            |> Option.map (fun abs -> Escapes_recursion abs.name)
+        in
+        let outer = fresh () in
+        let copy = copy (fun ty -> match ty.shape with Rigid x when x.abs == index -> Some outer | _ -> None) in
+        let layer_ty = copy layer and ty = copy output in
+        let problem = first problem (fun () -> expect layer_ty input_ty) in
+        node (Recur {name; root; input; accs; body}) ty (found expected ty problem)
+
+      (* `corecur name(seed = init, ...) do body`, the dual of `recur`: body is
+         the top layer of codata, and [name] makes what's below it, from new
+         seeds, when it's looked at. What [name] gives has a fresh index, as
+         does a layer over it, and only codata with its index absent can be
+         unfolded, so body can't look at what it's yet to make, which would
+         never end. Each look runs body once, so codata is productive. On the
+         way out, the index becomes absent, since it's all there to look at.
+         `^e` gives finished codata the index, so it can go below the layer.
+
+         The index can be anywhere within body, even in the seeds, since
+         what has it can only be passed along: it's never made to give
+         anything. As in a `recur`, it can't escape. The abstract types each
+         iteration introduces can't go on to the next in its seeds, but they
+         can be in the layer it makes, whose existentials they become, like a
+         function's. The seeds are checked a function level deeper, like a
+         `recur`'s accumulators. *)
+      | Corecur {name; seeds; body} ->
+        let level = !fun_level + 1 in
+        fun_level := level;
+        let binds = ref [] in
+        let seeds = List.map (fun (p, init) ->
+            let ty = fresh () in
+            let p = pattern scope binds ty p in
+            let init = check scope ty init in
+            ty, (pmark scope p (exhaustive [p]), init))
+            seeds
+        in
+        let seed_tys = List.map fst seeds and seeds = List.map snd seeds in
+        let index = abstract name (unit ()) in
+        let layer = fresh () in
+        let unmade = recursive ~co:true (make (Rigid {abs = index; view = unit ()})) (fun _ -> layer) in
+        let continue_ty = List.fold_right func seed_tys unmade in
+        let counter = !counter in
+        let corecursion = {index; pending = ref []} in
+        let inner = within {scope with corecursion = Some corecursion} ~const:false (!binds @ [name, continue_ty]) in
+        let body = check inner layer body in
+        reindex scope "^" corecursion;
+        decr fun_level;
+        let made abs = abs.id > counter in
+        let problem =
+          if index.fun_level < level then Some (Index_escapes {name; co = true})
+          else
+            (* In the seeds, or anywhere outside *)
+            List.find_opt made (abstracts (tuple seed_tys))
+            |> Option.fold ~some:Option.some ~none:(List.find_opt (fun abs -> made abs && abs.fun_level < level) (abstracts layer))
+            |> Option.map (fun abs -> Escapes_recursion abs.name)
+        in
+        let ty = copy (fun ty -> match ty.shape with Rigid x when x.abs == index -> Some (unit ()) | _ -> None) unmade in
+        begin match ty.shape with
+          | Recurs r -> r.exists <- List.filter made (abstracts r.body)
+          | _ -> assert false
+        end;
+        node (Corecur {name; seeds; body}) ty (found expected ty problem)
+
+    (* The field [name] of the innermost `with`'s builder, a fresh instance of
+       it, opened like a function that's applied *)
+    and builder scope name =
+      match List.assoc_opt Expr.builder_name scope.vars with
+      | None -> fresh (), Some (No_builder name)
+      | Some ty ->
+        let field = fresh () in
+        let problem = expect (record [name, field] ~rest:(fresh ())) (instantiate ty) in
+        open_exists field, problem
+
+    (* A function's parameters and body, and its type, and the problem with
+       it, if any: that it isn't the type expected, among others. Each
+       parameter after the first is a function's within it.
+
+       The parameter and body are checked against a refreshed copy of the
+       function type expected, unless it has existential types, which the
+       body determines. They're copies so that the function's own abstract
+       types aren't unified with variables from outside it, which would make
+       them the outside's (see [occurs]) rather than existential. *)
+    and lambda ?(bound = []) scope expected params body =
+      let param, params = match params with p :: ps -> p, ps | [] -> invalid_arg "lambda" in
+      incr fun_level;
+      let input, output =
+        match (prune expected).shape with
+        | Function fn when fn.exists = [] ->
+          let copy = refresh () in
+          copy fn.input, copy fn.output
+        | _ -> fresh (), fresh ()
       in
-      let problem = first problem (fun () -> first mismatch (fun () -> continuation)) in
-      node (Bind {pat; defn; body}) output (found expected output problem)
-
-    (* `pure e` is checked as builder.pure e *)
-    | Pure x ->
-      let pure, problem = builder scope "pure" in
-      let arg = fresh () and output = fresh () in
-      let shape = func arg output in
-      let x, mismatch = against shape pure (fun () -> check scope arg x) in
-      node (Pure x) output (found expected output (first problem (fun () -> mismatch)))
-
-    (* `recur name(p <- e, acc = init, ...) do body`. Within body, [name]
-       continues with a subterm of e and new accumulators. p matches e, and
-       its `&` unrolls e's top layer, whose subterms get a fresh index, so
-       only they can be continued with. The index is one of the abstract
-       types each iteration introduces, which can't leave it, except that
-       the result may give out subterms: on the way out the index becomes
-       e's own, since they're still e's subterms. What p binds with `as`,
-       outside its `&`, is e itself, at e's own type.
-
-       The accumulators are parameters of the result, as if body were
-       `fun acc ... -> body`, so the index can't be passed back in,
-       through them or any other parameter of the result: the next
-       iteration, or whoever applies the result, would take what it's given
-       as its own subterms. That's checked by the index's polarity in the
-       result's type, and its escaping anywhere else like an existential's
-       level.
-
-       p and the accumulators are checked a function level deeper, so the
-       variables in them can't be unified with anything outside, and the
-       index can be in an accumulator's type where it's taken in, like a
-       continuation's parameter. The inits are checked there too, before
-       body, so their types (and existential types) are known in it; they
-       can't call [name], so being given subterms is harmless. e is only
-       checked against the layer p matches once body is. *)
-    | Recur {name; root; input; accs; body} ->
-      let input_ty = fresh () in
-      let level = !fun_level + 1 in
-      fun_level := level;
-      let binds = ref [] in
-      let root_ty = fresh () in
-      let rec unrolls (p : _ Pat.untyped) =
-        match p.pat with
-        | Roll _ -> true
-        | As (q, _) | The (_, q) -> unrolls q
-        | Or (q, r) -> unrolls q && unrolls r
-        | _ -> false
+      (* What the parameters before it bind, it can't *)
+      let binds = ref bound in
+      let param = pattern scope binds input param in
+      let problem = exhaustive [param] in
+      let inner = within scope ~const:false (List.take (List.length !binds - List.length bound) !binds) in
+      let (params, body), within_problem =
+        match params with
+        | [] -> ([], check inner output body), None
+        | _ ->
+          let (params, body), _, problem = lambda ~bound:!binds inner output params body in
+          (params, body), problem
       in
-      let unrolled = match root.pat with Wildcard -> true | _ -> unrolls root in
-      let root = pattern ~layer:root_ty scope binds input_ty root in
-      let root = pmark scope root (if unrolled then exhaustive [root] else Some Not_unrolled) in
       decr fun_level;
-      let input = check scope input_ty input in
-      fun_level := level;
-      let accs = List.map (fun (p, init) ->
-          let ty = fresh () in
-          let p = pattern scope binds ty p in
-          let init = check scope ty init in
-          ty, (pmark scope p (exhaustive [p]), init))
-          accs
+      let exists = existentials output in
+      let escapes = if mentions exists input then Some Escapes_parameter else None in
+      let ty = func input output ~exists in
+      let problem = first problem (fun () -> first within_problem (fun () -> escapes)) in
+      (param :: params, body), ty, found expected ty problem
+
+    (* The problems with patterns that have literals, once
+       [read] gives the patterns they're read as, where checking would have
+       found them *)
+    let exhaustive_read read (program : _ expr) =
+      let problems = ref [] in
+      (* Unless checking found them missing something already *)
+      let check ty loc pats =
+        if unread pats && not (is_error ty) then
+          Option.iter (fun problem -> problems := (loc, problem) :: !problems) (exhaustive ~read pats)
       in
-      let acc_tys = List.map fst accs and accs = List.map snd accs in
-      let index = abstract name (unit ()) in
-      let layer = recursive (make (Rigid {abs = index; view = unit ()})) (fun _ -> root_ty) in
-      (* What's known of e's type already is known in body too, like which
-         of its functions have existential types. It's a copy, with fresh
-         variables for what isn't known, so body can't unify the index with
-         them, and fresh indices, since which of its recursive types are
-         subterms is up to body. *)
-      if (match (prune input_ty).shape with Recurs r -> not r.co | _ -> false) then
-        ignore (expect layer (refresh ~index:(fun _ -> fresh ()) () input_ty));
-      let output = fresh () in
-      let curried inputs = List.fold_right func inputs output in
-      let continue_ty = curried (layer :: acc_tys) in
-      let counter = !counter in (* abstract types made after this are made within *)
-      let recursion = {index; pending = ref []} in
-      let inner = within {scope with recursion = Some recursion} ~const:false (!binds @ [name, continue_ty]) in
-      let body = check inner output body in
-      reindex scope "forget" recursion;
-      decr fun_level;
-      let result = curried acc_tys in
-      let problem =
-        if index.fun_level < level then Some (Index_escapes {name; co = false})
-        else if negative index result then Some Index_passed_in
-        else
-          List.find_opt (fun abs -> abs.id > counter) (abstracts result)
-          |> Option.map (fun abs -> Escapes_recursion abs.name)
+      let rec go (e : _ expr) =
+        begin match e.expr with
+          | Match (_, clauses) -> check e.ty e.loc (List.map fst clauses)
+          | Let {pat; _} -> check pat.ty pat.loc [pat]
+          | Function {params; _} -> List.iter (fun (p : _ pat) -> check e.ty e.loc [p]) params
+          | Recur {root; accs; _} -> List.iter (fun (p : _ pat) -> check p.ty p.loc [p]) (root :: List.map fst accs)
+          | Corecur {seeds; _} -> List.iter (fun (p : _ pat) -> check p.ty p.loc [p]) (List.map fst seeds)
+          | Bind {pat; _} -> check e.ty e.loc [pat]
+          | _ -> ()
+        end;
+        ignore (Expr.map go Fun.id e.expr)
       in
-      let outer = fresh () in
-      let copy = copy (fun ty -> match ty.shape with Rigid x when x.abs == index -> Some outer | _ -> None) in
-      let layer_ty = copy layer and ty = copy output in
-      let problem = first problem (fun () -> expect layer_ty input_ty) in
-      node (Recur {name; root; input; accs; body}) ty (found expected ty problem)
+      go program;
+      List.rev !problems
 
-    (* `corecur name(seed = init, ...) do body`, the dual of `recur`: body is
-       the top layer of codata, and [name] makes what's below it, from new
-       seeds, when it's looked at. What [name] gives has a fresh index, as
-       does a layer over it, and only codata with its index absent can be
-       unfolded, so body can't look at what it's yet to make, which would
-       never end. Each look runs body once, so codata is productive. On the
-       way out, the index becomes absent, since it's all there to look at.
-       `^e` gives finished codata the index, so it can go below the layer.
-
-       The index can be anywhere within body, even in the seeds, since
-       what has it can only be passed along: it's never made to give
-       anything. As in a `recur`, it can't escape. The abstract types each
-       iteration introduces can't go on to the next in its seeds, but they
-       can be in the layer it makes, whose existentials they become, like a
-       function's. The seeds are checked a function level deeper, like a
-       `recur`'s accumulators. *)
-    | Corecur {name; seeds; body} ->
-      let level = !fun_level + 1 in
-      fun_level := level;
-      let binds = ref [] in
-      let seeds = List.map (fun (p, init) ->
-          let ty = fresh () in
-          let p = pattern scope binds ty p in
-          let init = check scope ty init in
-          ty, (pmark scope p (exhaustive [p]), init))
-          seeds
-      in
-      let seed_tys = List.map fst seeds and seeds = List.map snd seeds in
-      let index = abstract name (unit ()) in
-      let layer = fresh () in
-      let unmade = recursive ~co:true (make (Rigid {abs = index; view = unit ()})) (fun _ -> layer) in
-      let continue_ty = List.fold_right func seed_tys unmade in
-      let counter = !counter in
-      let corecursion = {index; pending = ref []} in
-      let inner = within {scope with corecursion = Some corecursion} ~const:false (!binds @ [name, continue_ty]) in
-      let body = check inner layer body in
-      reindex scope "^" corecursion;
-      decr fun_level;
-      let made abs = abs.id > counter in
-      let problem =
-        if index.fun_level < level then Some (Index_escapes {name; co = true})
-        else
-          (* In the seeds, or anywhere outside *)
-          List.find_opt made (abstracts (tuple seed_tys))
-          |> Option.fold ~some:Option.some ~none:(List.find_opt (fun abs -> made abs && abs.fun_level < level) (abstracts layer))
-          |> Option.map (fun abs -> Escapes_recursion abs.name)
-      in
-      let ty = copy (fun ty -> match ty.shape with Rigid x when x.abs == index -> Some (unit ()) | _ -> None) unmade in
-      begin match ty.shape with
-        | Recurs r -> r.exists <- List.filter made (abstracts r.body)
-        | _ -> assert false
-      end;
-      node (Corecur {name; seeds; body}) ty (found expected ty problem)
-
-  (* The field [name] of the innermost `with`'s builder, a fresh instance of
-     it, opened like a function that's applied *)
-  and builder scope name =
-    match List.assoc_opt Expr.builder_name scope.vars with
-    | None -> fresh (), Some (No_builder name)
-    | Some ty ->
-      let field = fresh () in
-      let problem = expect (record [name, field] ~rest:(fresh ())) (instantiate ty) in
-      open_exists field, problem
-
-  (* A function's parameters and body, and its type, and the problem with
-     it, if any: that it isn't the type expected, among others. Each
-     parameter after the first is a function's within it.
-
-     The parameter and body are checked against a refreshed copy of the
-     function type expected, unless it has existential types, which the
-     body determines. They're copies so that the function's own abstract
-     types aren't unified with variables from outside it, which would make
-     them the outside's (see [occurs]) rather than existential. *)
-  and lambda ?(bound = []) scope expected params body =
-    let param, params = match params with p :: ps -> p, ps | [] -> invalid_arg "lambda" in
-    incr fun_level;
-    let input, output =
-      match (prune expected).shape with
-      | Function fn when fn.exists = [] ->
-        let copy = refresh () in
-        copy fn.input, copy fn.output
-      | _ -> fresh (), fresh ()
-    in
-    (* What the parameters before it bind, it can't *)
-    let binds = ref bound in
-    let param = pattern scope binds input param in
-    let problem = exhaustive [param] in
-    let inner = within scope ~const:false (List.take (List.length !binds - List.length bound) !binds) in
-    let (params, body), within_problem =
-      match params with
-      | [] -> ([], check inner output body), None
-      | _ ->
-        let (params, body), _, problem = lambda ~bound:!binds inner output params body in
-        (params, body), problem
-    in
-    decr fun_level;
-    let exists = existentials output in
-    let escapes = if mentions exists input then Some Escapes_parameter else None in
-    let ty = func input output ~exists in
-    let problem = first problem (fun () -> first within_problem (fun () -> escapes)) in
-    (param :: params, body), ty, found expected ty problem
-
-  (* The problems with patterns that have literals, once
-     [read] gives the patterns they're read as, where checking would have
-     found them *)
-  let exhaustive_read read (program : _ expr) =
-    let problems = ref [] in
-    (* Unless checking found them missing something already *)
-    let check ty loc pats =
-      if unread pats && not (is_error ty) then
-        Option.iter (fun problem -> problems := (loc, problem) :: !problems) (exhaustive ~read pats)
-    in
-    let rec go (e : _ expr) =
-      begin match e.expr with
-        | Match (_, clauses) -> check e.ty e.loc (List.map fst clauses)
-        | Let {pat; _} -> check pat.ty pat.loc [pat]
-        | Function {params; _} -> List.iter (fun (p : _ pat) -> check e.ty e.loc [p]) params
-        | Recur {root; accs; _} -> List.iter (fun (p : _ pat) -> check p.ty p.loc [p]) (root :: List.map fst accs)
-        | Corecur {seeds; _} -> List.iter (fun (p : _ pat) -> check p.ty p.loc [p]) (List.map fst seeds)
-        | Bind {pat; _} -> check e.ty e.loc [pat]
-        | _ -> ()
-      end;
-      ignore (Expr.map go Fun.id e.expr)
-    in
-    go program;
-    List.rev !problems
-
-  (* A program, with [vars] in scope, is checked like a let's definition *)
-  let program ?(vars = []) ?holes report e =
-    level := 0;
-    fun_level := 0;
-    let inferred = ref [] in
-    let scope = {vars; types = []; consts = List.map fst vars; report; holes; inferred;
-                 recursion = None; corecursion = None} in
-    let e = check scope (fresh ()) e in
-    infer report (List.rev !inferred);
-    decr level;
-    generalize e.ty;
-    e
+    (* A program, with [vars] in scope, is checked like a let's definition *)
+    let program ?(vars = []) ?holes report e =
+      level := 0;
+      fun_level := 0;
+      let inferred = ref [] in
+      let scope = {vars; types = []; consts = List.map fst vars; report; holes; inferred;
+                   recursion = None; corecursion = None} in
+      let e = check scope (fresh ()) e in
+      infer report (List.rev !inferred);
+      decr level;
+      generalize e.ty;
+      e
+  end
+  include Checking
 end
 
 module Parsing = struct
