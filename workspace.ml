@@ -4182,12 +4182,17 @@ and replay ctx ~values p (d : drawn_node) =
 
 (* The text typed in place of the node being replaced, and its selection,
    as the browser has them *)
+(* Where the text in the browser is within all the text typed, as it was
+   last put there, which it's typed into until it's drawn again *)
+let area_span = ref (0, 0)
+
 let read_text st (r : replacing) =
   (* The text and selection in the browser, of the word being typed, or all
      of the text *)
-  let start, stop = match r.view with Word {start; stop; _} when not r.comment -> start, stop | _ -> 0, String.length r.prompt.text in
+  let start, stop = !area_span in
   let text = Js.Opt.case st.area##.textContent (fun () -> "") Js.to_string in
   let length = String.length text in
+  area_span := (start, start + length);
   let offset node offset =
     let node : Dom.node Js.t = Js.Opt.get node (fun () -> raise Not_found) in
     let is_text = Js.Opt.case st.area##.firstChild (fun () -> false) (fun child -> child == node) in
@@ -4207,6 +4212,7 @@ let read_text st (r : replacing) =
    all of the text, and focuses it *)
 let show_text st (r : replacing) =
   let first, last = match r.view with Word {start; stop; _} when not r.comment -> start, stop | _ -> 0, String.length r.prompt.text in
+  area_span := (first, last);
   let text = String.sub r.prompt.text first (last - first) in
   let current = Js.Opt.case st.area##.textContent (fun () -> "") Js.to_string in
   if current <> text then st.area##.textContent := Js.some (Js.string text);
@@ -4237,6 +4243,10 @@ type analysis = {
 }
 
 let analysis = ref None
+
+(* The analysis the program was last drawn from, whose slots are those on
+   the page *)
+let drawn_from = ref None
 
 (* Calls [f] once the browser has had a turn. A message is used, since
    setTimeout waits at least 4ms once it's called repeatedly. *)
@@ -4309,7 +4319,12 @@ let rec continue_later st ev =
             all || Paths.mem changed path
             || match assoc slots_index path ev.slots with Some (Call _, _) -> true | _ -> false
           in
-          let slots = List.filter refill !slot_elements in
+          (* Not until the program's drawn from it *)
+          let slots =
+            match !drawn_from with
+            | Some d when d == a -> List.filter refill !slot_elements
+            | _ -> []
+          in
           if slots <> [] then begin
             (* Inputs for arguments in values are taken out and put back *)
             let focused = focused_arguments () in
@@ -4578,6 +4593,7 @@ and draw_whole st = timed "draw" @@ fun () ->
   typing_pause := None;
   Paths.reset node_elements;
   let a = analyse st in
+  drawn_from := Some a;
   let {program; problems; warnings; evaluation = values; holes; _} = a in
   (* The tab shown: the source, or the whole program's type or value *)
   let source = !tab = Source_tab in
@@ -4741,19 +4757,31 @@ and draw_whole st = timed "draw" @@ fun () ->
 (* What's typed, drawn as it's typed: only its completions, at once, and
    the rest, the program read with it, checked and run, once typing pauses,
    since doing that for each character is slow. The text's drawn already,
-   where it's typed, unless it's moved, as when a space makes it a word. *)
+   where it's typed, and it's drawn again where it goes, as when a space
+   makes it a word, once typing pauses too. *)
 let draw_typed st (r : replacing) =
   match !last_drawn, !analysis with
-  | Some {was_typed = Some (where, grouped); _}, Some a when where = placement r && grouped = r.grouped && not r.comment ->
-    refresh_completions st a.holes r;
+  | Some {was_typed = Some (where, grouped); _}, Some a when not r.comment ->
+    (* What can be chosen is found at the hole in the program as last
+       checked, which is where the text is only if it hasn't moved since *)
     clear_menus ();
-    draw_completions st.typing r.prompt (options r) (fun c ->
-        read_text st r;
-        choose_completion r.prompt c;
-        relive st r;
-        !redraw ());
+    if where = placement r && grouped = r.grouped then begin
+      refresh_completions st a.holes r;
+      draw_completions st.typing r.prompt (options r) (fun c ->
+          read_text st r;
+          choose_completion r.prompt c;
+          relive st r;
+          !redraw ())
+    end;
     Option.iter Dom_html.clearTimeout !typing_pause;
-    typing_pause := Some (Dom_html.setTimeout (fun () -> typing_pause := None; draw st) 150.)
+    (* Once typing pauses, it's checked, and then, once the browser's had a
+       turn to take what's typed next, drawn, unless more is, which will be *)
+    typing_pause := Some (Dom_html.setTimeout (fun () ->
+        typing_pause := None;
+        let a = analyse st in
+        soon (fun () ->
+            let drawn = match !drawn_from with Some d -> d == a | None -> false in
+            if !typing_pause = None && not drawn then draw st)) 150.)
   | _ -> draw st
 
 let move st path = if find untyped (root st) path <> None then st.cursor <- path
