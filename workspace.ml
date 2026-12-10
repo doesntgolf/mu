@@ -3778,7 +3778,7 @@ let make_line indent =
    node, with the same problems and slots within it, its elements can be
    used again rather than made anew. What drawing it noted, by path
    relative to it, is noted again at its new path. *)
-type flags = bool option * (string * string) option * bool * bool * bool * bool * bool
+type flags = bool option * (string * string) option * bool * bool * bool * bool
 
 type item = Problem of string | Warning of string | Slot_of of bool * int
 
@@ -3793,7 +3793,7 @@ type drawn_node = {
   comments_of : (path * Dom_html.element Js.t) list;
   element : Dom_html.element Js.t option;
   reported : notice list; (* problems told to what's around it, oldest first *)
-  parts_of : (int * drawn_node) list;
+  parts_of : (path * drawn_node) list; (* by path relative to it *)
   reusable : bool; (* drawn with nothing being typed in it, nor a decorated cursor *)
 }
 
@@ -3803,7 +3803,7 @@ type noting = {
   mutable rows_in : (path * (Dom_html.element Js.t * [`Down | `Across | `Last])) list;
   mutable comments_in : (path * Dom_html.element Js.t) list;
   mutable element_in : Dom_html.element Js.t option;
-  mutable parts_in : (int * drawn_node) list;
+  mutable parts_in : (path * drawn_node) list;
 }
 
 let frames : noting list ref = ref []
@@ -3844,7 +3844,7 @@ let candidates map key : drawn_node list =
   Js.Optdef.case (Js.Unsafe.meth_call map "get" [|key|]) (fun () -> []) (fun found -> Obj.magic found)
 
 (* Every node drawn, by identity, for the next drawing *)
-let keep_drawn (all : (int * drawn_node) list) =
+let keep_drawn (all : (path * drawn_node) list) =
   let map = Js.Unsafe.new_obj Js.Unsafe.global##._Map [||] in
   let rec go (d : drawn_node) =
     Option.iter (fun key ->
@@ -3979,71 +3979,106 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
            one, both where they'd be drawn anyway *)
         if lead <> None then new_line ?lead (!line != (el :> Dom.node Js.t) && !indented)
     in
-    let breaks =
-      List.mapi (fun i child -> if block then line_break node i child else None) (children typed node)
-    in
-    (* Brackets go on their own lines only when what's between them does *)
-    let bracketed = List.exists Option.is_some breaks && closing_break node <> None in
-    let gap = Buffer.create 16 in
-    let take () = let g = Buffer.contents gap in Buffer.clear gap; g in
-    let drawn =
-      match inferred st path node with
-      | Some _ -> List.map (fun n -> Text (write_literal n)) (Option.to_list (literal_at st path))
-      | None -> parts ?sugared ~comments:false ~imports:!import_shown typed node
-    in
-    (* A line's keywords, which are drawn with it *)
-    let drawn = match keywords with Some (before, after) -> Text before :: drawn @ [Text after] | None -> drawn in
-    let drawn, keywords_of_line =
-      match drawn with
-      | [Text before; Part line; Text after; Part rest] when chained typed node -> [Part line; Part rest], Some (before, trim_end after)
-      | drawn -> drawn, None
-    in
-    let drawn = parenthesized st path drawn in
-    let unchecked_parts = Array.of_list (children untyped unchecked) in
-    ignore (List.fold_left (fun i -> function
-        | Text t -> Buffer.add_string gap t; i
-        | Part child ->
-          let g = take () in
-          (* Space after an opening bracket, to line up with the separators *)
-          let g = if i = 0 && bracketed && String.trim g <> "" then String.trim g ^ " " else g in
-          let p = path @ [i] in
-          (* A comment goes before the separator of a line it starts, and
-             before the value shown beside the line it's on. An entry's or
-             item's value's comment goes before it, and the name with it. *)
-          let last = i = 1 && chained typed node && not (chained typed child) in
-          let continues = i = 1 && chained typed node && chained typed child in
-          let keywords = if i = 0 then keywords_of_line else None in
-          let lead, comment_drawn =
-            match child with
-            | Entry (_, x) -> comment_part st ctx (p @ [0]) x, true
-            | _ when comment_drawn && i = 0 -> None, false
-            | _ -> comment_part st ctx p child, false
+    if chained typed node then begin
+      (* Its rows: the first child of each construct in it, with the
+         construct's keywords, and then the second child of the last *)
+      let rec rows rel (link : checked) (unchecked : tree) =
+        match children typed link, children untyped unchecked, parts ~comments:false typed link with
+        | [row; rest], [unchecked_row; unchecked_rest], [Text before; Part _; Text after; Part _] ->
+          let here = rel, rel @ [0], row, unchecked_row, Some (before, trim_end after) in
+          if chained typed rest then here :: rows (rel @ [1]) rest unchecked_rest
+          else [here; rel, rel @ [1], rest, unchecked_rest, None]
+        | _ -> invalid_arg "rows"
+      in
+      (* What's told of the rest of the chain after a row is told after it
+         all, as it's drawn as the rows within it *)
+      let told = ref [] in
+      List.iteri (fun i (link, rel, child, unchecked_child, keywords) ->
+          let p = path @ rel and last = keywords = None in
+          if i > 0 && not last then
+            told := !told @ List.filter_map (fun (q, message) -> if q = path @ link then Some message else None) ctx.problems;
+          (* The comment on the rest of the chain is its first row's, and
+             the chain's own is drawn with what it's in *)
+          let lead =
+            if last then comment_part st ctx p child
+            else if link = [] then None
+            else Option.bind (find typed node link) (comment_part st ctx (path @ link))
           in
-          Option.iter (fun el -> if chained typed child then note_comment ctx (p @ [0]) el) lead;
-          if last then Option.iter (note_comment ctx p) lead;
-          put ?lead g (List.nth breaks i);
-          let down = match child with Binding _ | Bound _ | Declaration _ -> true | Acc _ -> false | _ -> block in
-          resume ();
-          let item =
-            match form typed node with
-            | "tuple" -> true
-            | "apply" -> i > 0
-            | "fun" -> i < List.length (children typed node) - 1
-            | _ -> false
-          in
-          let flags = Some (shows_sugar typed node i), keywords, continues, down, last, item, comment_drawn in
-          Dom.appendChild !line (draw_part st ctx ~report flags i p child unchecked_parts.(i));
-          (* What's being typed after what it ends *)
+          Option.iter (note_comment ctx p) lead;
+          (* What's told of the chain itself goes after its first row *)
+          let held = !pending in
+          if i = 0 then pending := [];
+          new_line ?lead false;
+          if i = 0 then pending := held;
+          let flags = Some false, keywords, true, last, false, false in
+          Dom.appendChild !line (draw_part st ctx ~report flags p child unchecked_child);
           if typed_after st p then begin
             ctx.placed <- true;
             Dom.appendChild !line (text " ");
             Dom.appendChild !line st.typing
           end;
-          after_block := ends_block child;
-          i + 1)
-        0 drawn);
-    let g = take () in
-    if bracketed then put (String.trim g) (closing_break node) else put g None;
+          after_block := ends_block child)
+        (rows [] node unchecked);
+      List.iter (fun message -> report {message; warning = false}) !told
+    end
+    else begin
+      let breaks =
+        List.mapi (fun i child -> if block then line_break node i child else None) (children typed node)
+      in
+      (* Brackets go on their own lines only when what's between them does *)
+      let bracketed = List.exists Option.is_some breaks && closing_break node <> None in
+      let gap = Buffer.create 16 in
+      let take () = let g = Buffer.contents gap in Buffer.clear gap; g in
+      let drawn =
+        match inferred st path node with
+        | Some _ -> List.map (fun n -> Text (write_literal n)) (Option.to_list (literal_at st path))
+        | None -> parts ?sugared ~comments:false ~imports:!import_shown typed node
+      in
+      (* A line's keywords, which are drawn with it *)
+      let drawn = match keywords with Some (before, after) -> Text before :: drawn @ [Text after] | None -> drawn in
+      let drawn = parenthesized st path drawn in
+      let unchecked_parts = Array.of_list (children untyped unchecked) in
+      ignore (List.fold_left (fun i -> function
+          | Text t -> Buffer.add_string gap t; i
+          | Part child ->
+            let g = take () in
+            (* Space after an opening bracket, to line up with the separators *)
+            let g = if i = 0 && bracketed && String.trim g <> "" then String.trim g ^ " " else g in
+            let p = path @ [i] in
+            (* A comment goes before the separator of a line it starts, and
+               before the value shown beside the line it's on. An entry's or
+               item's value's comment goes before it, and the name with it. *)
+            let lead, comment_drawn =
+              match child with
+              | Entry (_, x) -> comment_part st ctx (p @ [0]) x, true
+              | _ when comment_drawn && i = 0 -> None, false
+              | _ -> comment_part st ctx p child, false
+            in
+            Option.iter (fun el -> if chained typed child then note_comment ctx (p @ [0]) el) lead;
+            put ?lead g (List.nth breaks i);
+            let down = match child with Binding _ | Bound _ | Declaration _ -> true | Acc _ -> false | _ -> block in
+            resume ();
+            let item =
+              match form typed node with
+              | "tuple" -> true
+              | "apply" -> i > 0
+              | "fun" -> i < List.length (children typed node) - 1
+              | _ -> false
+            in
+            let flags = Some (shows_sugar typed node i), None, down, false, item, comment_drawn in
+            Dom.appendChild !line (draw_part st ctx ~report flags p child unchecked_parts.(i));
+            (* What's being typed after what it ends *)
+            if typed_after st p then begin
+              ctx.placed <- true;
+              Dom.appendChild !line (text " ");
+              Dom.appendChild !line st.typing
+            end;
+            after_block := ends_block child;
+            i + 1)
+          0 drawn);
+      let g = take () in
+      if bracketed then put (String.trim g) (closing_break node) else put g None;
+    end;
     (* An inferred notation is shown only while it's selected, and apart from
        what's written *)
     if path = st.cursor && shows_cursor st then
@@ -4061,7 +4096,7 @@ let rec render st ctx ~report ?sugared ?keywords ?(continues = false) ?(down = f
    what was drawn of the same part before, if it can be, or else anew. What
    was drawn where text is being typed, or the cursor's decorated, can't be
    used again. *)
-and draw_part st ctx ~report flags i p child unchecked =
+and draw_part st ctx ~report flags p child unchecked =
   let within = items_within p in
   let settled = not (List.exists (fun u -> is_prefix p u) !unsettled) in
   let key = identity unchecked in
@@ -4095,9 +4130,9 @@ and draw_part st ctx ~report flags i p child unchecked =
         else None
       in
       let told = ref [] in
-      let sugared, keywords, continues, down, last, item, comment_drawn = flags in
+      let sugared, keywords, down, last, item, comment_drawn = flags in
       let dom =
-        render st ctx ~report:(fun n -> told := n :: !told; report n) ?sugared ?keywords ~continues ~down ~last ~item
+        render st ctx ~report:(fun n -> told := n :: !told; report n) ?sugared ?keywords ~down ~last ~item
           ~comment_drawn p child unchecked
       in
       frames := List.tl !frames;
@@ -4105,7 +4140,7 @@ and draw_part st ctx ~report flags i p child unchecked =
        element = frame.element_in; reported = List.rev !told;
        parts_of = List.rev frame.parts_in; reusable = settled}
   in
-  (match !frames with f :: _ -> f.parts_in <- (i, d) :: f.parts_in | [] -> ());
+  (match !frames with f :: _ -> f.parts_in <- (relative f.at p, d) :: f.parts_in | [] -> ());
   d.dom
 
 (* Notes again what drawing a node noted, at its path now, with its slot
@@ -4122,8 +4157,8 @@ and replay ctx ~values p (d : drawn_node) =
   List.iter (fun (rel, row) -> ctx.rows <- (p @ rel, row) :: ctx.rows) d.rows_of;
   List.iter (fun (rel, el) -> ctx.line_comments <- (p @ rel, el) :: ctx.line_comments) d.comments_of;
   Option.iter (fun el -> Paths.replace node_elements p el; set_path el p) d.element;
-  List.iter (fun (i, (part : drawn_node)) ->
-      replay ctx ~values:(if part.values_at == before then values else part.values_at) (p @ [i]) part)
+  List.iter (fun (rel, (part : drawn_node)) ->
+      replay ctx ~values:(if part.values_at == before then values else part.values_at) (p @ rel) part)
     d.parts_of
 
 (* The text typed in place of the node being replaced, and its selection,
