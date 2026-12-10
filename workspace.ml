@@ -3349,6 +3349,33 @@ let at_child at i (child : tree) =
 
 (* What a node was drawn as, kept so that if it's drawn again from the same
    node, drawn the same way, its elements can be used again *)
+(* A row of a chain, drawn as its line and the comment before it, which a
+   drawing of the chain in place keeps where it is if its row's drawn as it
+   was, so it isn't laid out again *)
+type row_drawn = {
+  row_el : Dom.node Js.t;
+  row_comment : string option;
+  row_typed : bool; (* with text typed in its line, or its comment *)
+  row_nodes : Dom.node Js.t list;
+  row_code : Dom.node Js.t; (* what's in its line *)
+}
+
+(* Makes [parent]'s children [wanted], moving as few as it can, as each one
+   moved is laid out again: those not wanted go, and then each wanted is put
+   where it goes, if it isn't there *)
+let reconcile (parent : Dom.node Js.t) (wanted : Dom.node Js.t list) =
+  let set = Js.Unsafe.new_obj Js.Unsafe.global##._Set [||] in
+  List.iter (fun n -> ignore (Js.Unsafe.meth_call set "add" [|Js.Unsafe.inject n|])) wanted;
+  let children = parent##.childNodes in
+  for i = children##.length - 1 downto 0 do
+    Js.Opt.iter (children##item i) (fun c ->
+        if not (Js.to_bool (Js.Unsafe.meth_call set "has" [|Js.Unsafe.inject c|])) then Dom.removeChild parent c)
+  done;
+  List.iteri (fun i w ->
+      let current = parent##.childNodes##item i in
+      if not (Js.Opt.case current (fun () -> false) (fun c -> c == w)) then Dom.insertBefore parent w current)
+    wanted
+
 type drawn_node = {
   fragment : tree; (* the node, whose identity is what it's drawn from *)
   how : drawing;
@@ -4151,7 +4178,7 @@ let link_comment st (comment : Dom_html.element Js.t) (row : Dom_html.element Js
    is drawn on it once they're found. A chain is drawn as its rows, a line
    each, and then its last expression, each row with its construct's
    keywords. *)
-let rec render st ctx how at path (node : tree) : Dom.node Js.t =
+let rec render ?into st ctx how at path (node : tree) : Dom.node Js.t =
   match (replacing st) with
   | Some r when not r.comment && (match r.view with Whole -> r.path = path | Word {at = Into at; _} -> at = path | _ -> false) ->
     ctx.placed <- true;
@@ -4166,8 +4193,9 @@ let rec render st ctx how at path (node : tree) : Dom.node Js.t =
     end
   | _ ->
     let block = is_block node in
-    (* Inline, even for blocks, whose lines are divs within *)
-    let el = Dom_html.createSpan doc in
+    (* Inline, even for blocks, whose lines are divs within. Drawn [into] the
+       element it was drawn as before, if it's given. *)
+    let el = match into with Some el -> el | None -> Dom_html.createSpan doc in
     (* What's selected is marked once the program's drawn *)
     (* A row is laid out down, on a line of its own, or across. A chain's
        last expression is a row that stays last. *)
@@ -4234,33 +4262,57 @@ let rec render st ctx how at path (node : tree) : Dom.node Js.t =
           :: if chained untyped rest then rows (rel @ [1]) rest else [rel @ [1], None]
         | _ -> invalid_arg "rows"
       in
-      List.iter (fun (rel, keywords) ->
-          let p = path @ rel and last = keywords = None in
-          let link = List.take (List.length rel - 1) rel in
-          let child = get untyped node rel in
-          let link_at = match get untyped node link with E e -> {node = e.loc; up = 0; below = []} | _ -> at in
-          let child_at = at_child link_at (if last then 1 else 0) child in
-          (* The comment on the rest of the chain is its first row's, and
-             the chain's own is drawn with what it's in *)
-          let lead =
-            if last then comment_part st ctx p child
-            else if link = [] then None
-            else Option.bind (find untyped node link) (comment_part st ctx (path @ link))
-          in
-          Option.iter (fun el -> set_at el child_at; register_comment el child_at) lead;
-          new_line ?lead false;
-          let trailing = if last && ends_block child then (passed_on := true; how.trailing) else None in
-          let how = {plainly with sugared = Some false; keywords; down = true; last; trailing} in
-          let row = draw_part st ctx how child_at p child in
-          Dom.appendChild !line row;
-          Option.iter (fun lead -> Option.iter (link_comment st lead) (registered !elements child_at)) lead;
-          if typed_after st p then begin
-            ctx.placed <- true;
-            Dom.appendChild !line (text " ");
-            Dom.appendChild !line st.typing
-          end;
-          after_block := ends_block child)
-        (rows [] node)
+      (* Each row's line, and the comment before it, kept from the drawing it's
+         drawn into, if its row's drawn as it was *)
+      let before : row_drawn list =
+        match into with
+        | Some old -> Js.Optdef.get (Js.Unsafe.get old "muRows") (fun () -> [])
+        | None -> []
+      in
+      let rows =
+        List.map (fun (rel, keywords) ->
+            let p = path @ rel and last = keywords = None in
+            let link = List.take (List.length rel - 1) rel in
+            let child = get untyped node rel in
+            let link_at = match get untyped node link with E e -> {node = e.loc; up = 0; below = []} | _ -> at in
+            let child_at = at_child link_at (if last then 1 else 0) child in
+            (* The comment on the rest of the chain is its first row's, and
+               the chain's own is drawn with what it's in *)
+            let commented =
+              if last then Some (p, child)
+              else if link = [] then None
+              else Option.map (fun n -> path @ link, n) (find untyped node link)
+            in
+            let comment = match commented with Some (_, E e) -> e.comment | _ -> None in
+            let writing = match commented, (replacing st) with Some (q, _), Some r -> r.comment && r.path = q | _ -> false in
+            let trailing = if last && ends_block child then (passed_on := true; how.trailing) else None in
+            let how = {plainly with sugared = Some false; keywords; down = true; last; trailing} in
+            let row = draw_part st ctx how child_at p child in
+            let typed = writing || typed_after st p || row == (st.typing :> Dom.node Js.t) in
+            after_block := ends_block child;
+            match List.find_opt (fun u -> u.row_el == row && u.row_comment = comment && not u.row_typed && not typed) before with
+            | Some u -> line := u.row_code; u
+            | None ->
+              let lead = Option.bind commented (fun (q, n) -> comment_part st ctx q n) in
+              Option.iter (fun el -> set_at el child_at; register_comment el child_at) lead;
+              let div, code, _ = make_line ~indented:false in
+              Dom.appendChild code row;
+              Option.iter (fun lead -> Option.iter (link_comment st lead) (registered !elements child_at)) lead;
+              if typed_after st p then begin
+                ctx.placed <- true;
+                Dom.appendChild code (text " ");
+                Dom.appendChild code st.typing
+              end;
+              line := (code :> Dom.node Js.t);
+              {row_el = row; row_comment = comment; row_typed = typed; row_code = (code :> Dom.node Js.t);
+               row_nodes = List.map (fun (l : Dom_html.element Js.t) -> (l :> Dom.node Js.t)) (Option.to_list lead @ [div])})
+          (rows [] node)
+      in
+      Js.Unsafe.set el "muRows" rows;
+      let wanted = List.concat_map (fun u -> u.row_nodes) rows in
+      match into with
+      | Some _ -> reconcile (el :> Dom.node Js.t) wanted
+      | None -> List.iter (Dom.appendChild el) wanted
     end
     else begin
       let breaks =
@@ -5338,7 +5390,11 @@ let keep_slots () =
         let kept : (bool * int * Dom_html.element Js.t) Js.Optdef.t = Js.Unsafe.get node "muSlot" in
         Js.Optdef.iter kept (fun (_, _, outer) ->
             if Js.Unsafe.get outer "muPlaced" = !slots_placed then
-              Option.iter (fun values -> Dom.appendChild values outer) (values_of node)))
+              Option.iter (fun (values : Dom_html.element Js.t) ->
+                  (* Where it is already, it stays, as moving it lays it out again *)
+                  if not (Js.Opt.case outer##.parentNode (fun () -> false) (fun p -> p == (values :> Dom.node Js.t))) then
+                    Dom.appendChild values outer)
+                (values_of node)))
   done
 
 (* The drawing of the program [a]'s of, if it's the one drawn *)
@@ -5480,7 +5536,6 @@ and draw_whole st = timed "draw" @@ fun () ->
   let focused = focused_arguments () in
   (* While what's drawn again is still in the page, to be found *)
   clear_menus ();
-  editor##.innerHTML := Js.string "";
   let selected = if shows_cursor st then selection st else [] in
   let unsettled =
     match (replacing st) with
@@ -5495,23 +5550,44 @@ and draw_whole st = timed "draw" @@ fun () ->
   (* The comment on a chain is its first row's *)
   let first_row = if chained untyped root then Some (at_child at 0 (List.hd (children untyped root))) else None in
   Option.iter (fun el -> Option.iter (fun at -> set_at el at; register_comment el at) first_row) comment;
-  Option.iter (Dom.appendChild editor) comment;
+  (* A chain's drawn into what it was drawn as before, if it's alone on the
+     program's first line, so the lines of its rows drawn as they were stay
+     where they are, and aren't laid out again *)
+  let before =
+    match registered !elements at with
+    | Some old
+      when Js.to_bool (Js.Unsafe.get old "isConnected") && Js.Optdef.test (Js.Unsafe.get old "muRows")
+           && first_row <> None && grouped st [] = 0 && not (typed_after st [])
+           && not (match (replacing st) with Some r -> not r.comment && r.path = [] | None -> false) ->
+      Option.bind (closest old ".line") (fun line ->
+          if Js.Opt.case line##.parentNode (fun () -> false) (fun p -> p == (editor :> Dom.node Js.t))
+          then Js.Opt.to_option (Js.Opt.map old##.parentNode (fun code -> old, line, code))
+          else None)
+    | _ -> None
+  in
   (* The program's first line, which its other lines are within *)
-  let div, first, _ = make_line ~indented:false in
-  Dom.appendChild editor div;
-  let around c = if grouped st [] > 0 then Dom.appendChild first (code (String.make (grouped st []) c)) in
-  around '(';
-  Dom.appendChild first (timed "render" (fun () -> render st ctx plainly at [] root));
+  let div, first =
+    match before with
+    | Some (_, line, code) -> (line :> Dom.node Js.t), code
+    | None ->
+      editor##.innerHTML := Js.string "";
+      let div, first, _ = make_line ~indented:false in
+      (div :> Dom.node Js.t), (first :> Dom.node Js.t)
+  in
+  let around c = if grouped st [] > 0 then [code (String.make (grouped st []) c)] else [] in
+  let drawn =
+    timed "render" (fun () -> render ?into:(Option.map (fun (old, _, _) -> old) before) st ctx plainly at [] root)
+  in
   Option.iter (fun comment -> Option.iter (fun at -> Option.iter (link_comment st comment) (registered !elements at)) first_row)
     comment;
   keep_drawn ctx.parts;
-  around ')';
-  if typed_after st [] then begin
-    ctx.placed <- true;
-    Dom.appendChild first (text " ");
-    Dom.appendChild first st.typing
-  end;
-  if (replacing st) <> None && not ctx.placed then Dom.appendChild first st.typing;
+  let typed_after_root = typed_after st [] in
+  if typed_after_root then ctx.placed <- true;
+  reconcile first
+    (around '(' @ [drawn] @ around ')'
+     @ (if typed_after_root then [text " "; (st.typing :> Dom.node Js.t)] else [])
+     @ (if (replacing st) <> None && not ctx.placed then [(st.typing :> Dom.node Js.t)] else []));
+  reconcile (editor :> Dom.node Js.t) (List.map (fun (c : Dom_html.element Js.t) -> (c :> Dom.node Js.t)) (Option.to_list comment) @ [div]);
   let set id s = (Dom_html.getElementById id)##.textContent := Js.some (Js.string s) in
   (* Why the prelude didn't load, and what's happened in the editor *)
   set "output" (String.concat "\n" (List.filter (( <> ) "") [prelude_error; st.message]));
