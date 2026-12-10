@@ -3790,7 +3790,7 @@ let draw_display ?(each = fun _ _ -> ()) ?(before = []) st (el : Dom_html.elemen
         let params = Array.of_list params in
         List.iteri (fun i piece ->
             if i > 0 then Dom.appendChild span (argument_input st key (i - 1) params.(i - 1));
-            if piece <> "" then Dom.appendChild span (code piece))
+            if piece <> "" then Dom.appendChild span (text (arrows piece)))
           texts;
         let r = Dom_html.createSpan doc in
         r##.className := Js.string (match returned with
@@ -3989,7 +3989,7 @@ let problem_block ?(cursor = false) ~indented notice =
     @ (if cursor then ["cursor"] else [])
   in
   el##.className := Js.string (String.concat " " classes);
-  Dom.appendChild el (code notice.message);
+  Dom.appendChild el (text (arrows notice.message));
   (el :> Dom.node Js.t)
 
 (* Problems that are only warnings: literals whose notations aren't inferred,
@@ -5261,18 +5261,32 @@ let annotating st ctx (a : analysis) () =
   ctx.analysed <- Some a;
   unmark ~kind:".node" ["error"; "warning"];
   remove_all ".problem";
-  (* A node's element, or if it has none, like a link of a chain, the
-     nearest one it's within *)
+  (* A node's element, or a link of a chain's row's, since what's wrong with
+     a link, like an alias's annotation, is its line's, or if it has none,
+     the nearest one it's within *)
+  let row path =
+    match find untyped (E a.of_doc) path with
+    | Some node when chained untyped node -> path @ [0]
+    | _ -> path
+  in
   let rec element path =
     match element_at a.of_doc path, split path with
     | Some el, _ -> Some el
     | None, Some (up, _) -> element up
     | None, None -> None
   in
+  let element path = element (row path) in
   let by_path l = List.stable_sort (fun (p, _) (q, _) -> compare_paths p q) l in
-  let problems = a.problems @ ev.problems in
+  (* Each once, as a node told the same twice, like an unknown type used
+     twice in an alias, can't tell which is which *)
+  let problems =
+    List.fold_left (fun seen (path, message) ->
+        if List.exists (fun (q, m) -> same_path q path && String.equal m message) seen then seen else (path, message) :: seen)
+      [] (a.problems @ ev.problems)
+    |> List.rev
+  in
   let mark name (path, _) =
-    Option.iter (fun (el : Dom_html.element Js.t) -> el##.classList##add (Js.string name)) (element_at a.of_doc path)
+    Option.iter (fun (el : Dom_html.element Js.t) -> el##.classList##add (Js.string name)) (element_at a.of_doc (row path))
   in
   List.iter (mark "error") problems;
   List.iter (fun (path, _ as w) -> if not (List.mem_assoc path problems) then mark "warning" w) a.warnings;
