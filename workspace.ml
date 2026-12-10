@@ -2904,11 +2904,14 @@ type scope = {
 let evaluation doc (program : path Type.expr) errors =
   (* The program's imports are the same in whatever's made from it *)
   let scope = match locate [] (E doc) with E located -> linked located | _ -> prelude in
-  let values = layout [] 0 [] program and types = type_items program in
-  let static = List.filter_map (fun (path, _) -> if List.mem_assoc path values then None else Some path) types in
+  (* The slots with types alone, which are given their text as they're drawn *)
+  let values = layout [] 0 [] program in
+  let valued = Paths.create 64 in
+  List.iter (fun (path, _) -> Paths.replace valued path ()) values;
+  let only_typed = List.filter (fun ((path, _), _) -> not (Paths.mem valued path)) (type_layout 0 [] program) in
   let ev = {
-    slots = values @ List.map (fun path -> path, (Value, fst (List.assoc path types))) static;
-    static; types = List.map (fun (path, (_, items)) -> path, items) types;
+    slots = values @ List.map fst only_typed;
+    static = List.map (fun ((path, _), _) -> path) only_typed; types = [];
     found = []; calls = []; applied = []; outside = None; problems = []; rest = None;
   } in
   let found path items = ev.found <- (path, items) :: ev.found in
@@ -3457,14 +3460,21 @@ let rec pieces d =
 let draw_display ?(each = fun _ _ -> ()) ?(before = []) st (el : Dom_html.element Js.t) d =
   el##.innerHTML := Js.string "";
   let drawn = ref [] in
+  let before =
+    let t = Paths.create 16 in
+    List.iter (fun (part, x) -> Paths.replace t part x) before;
+    t
+  in
   let rec draw_in (parent : Dom_html.element Js.t) d =
     List.iter (function
         | Shown_text t -> Dom.appendChild parent (text (arrows t))
         | Piece p ->
-          match List.assoc_opt p.part before with
+          match Paths.find_opt before p.part with
           | Some (old, span) when old = p ->
             (* What's within it is as it was, too *)
-            drawn := List.filter (fun (part, _) -> is_prefix p.part part) before @ !drawn;
+            List.iter (fun (q : piece) ->
+                Option.iter (fun x -> drawn := (q.part, x) :: !drawn) (Paths.find_opt before q.part))
+              (pieces [Piece p]);
             Dom.appendChild parent span
           | _ -> Dom.appendChild parent (piece p))
       d
@@ -3601,6 +3611,13 @@ let fill_slot st ev path ((outer, el) : Dom_html.element Js.t * Dom_html.element
   let whole = match st.picked with Some (p, _) -> p = path | None -> false in
   (* What's selected is shown whole, rather than cut off *)
   if whole then outer##.classList##add (Js.string "picked") else outer##.classList##remove (Js.string "picked")
+
+(* The program's source, printed only while it's shown *)
+let show_source st =
+  let pre = Dom_html.getElementById "source" in
+  Js.Opt.iter pre##.parentNode (fun details ->
+      if Js.to_bool (Js.Unsafe.get details "open") then
+        pre##.textContent := Js.some (Js.string (print untyped (E st.doc))))
 
 (* The input for arguments that's focused, if one is, and what's selected
    in it, so it can be focused again once it's drawn again *)
@@ -4688,7 +4705,7 @@ and draw_whole st = timed "draw" @@ fun () ->
   let set id s = (Dom_html.getElementById id)##.textContent := Js.some (Js.string s) in
   (* Why the prelude didn't load, and what's happened in the editor *)
   set "output" (String.concat "\n" (List.filter (( <> ) "") [prelude_error; st.message]));
-  set "source" (print untyped (E st.doc));
+  show_source st;
   Option.iter (show_text st) st.replacing;
   link_line_comments st ctx;
   !after_draw ();
@@ -5352,6 +5369,9 @@ let () =
      what it can *)
   if profiling then
     Js.Unsafe.set Dom_html.window "muDrawAnew" (Js.wrap_callback (fun () -> last_drawn := None; forget_drawn (); draw st));
+  Js.Opt.iter (Dom_html.getElementById "source")##.parentNode (fun details ->
+      ignore (Dom_html.addEventListener (Js.Unsafe.coerce details : Dom_html.element Js.t) (Dom_html.Event.make "toggle")
+                (Dom_html.handler (fun _ -> show_source st; Js._true)) Js._false));
   let inside = Dom_html.handler (fun ev -> Dom_html.stopPropagation ev; Js._true) in
   area##.onclick := inside;
   area##.ondblclick := inside;
