@@ -3700,7 +3700,9 @@ let comment_part st ctx path (node : checked) : Dom_html.element Js.t option =
     end
     else begin
       let lines = String.split_on_char '\n' (Option.value e.comment ~default:"") in
-      Dom.appendChild el (text (String.concat "\n" (List.map (( ^ ) "; ") lines)))
+      let span = Dom_html.createSpan doc in
+      Dom.appendChild span (text (String.concat "\n" (List.map (( ^ ) "; ") lines)));
+      Dom.appendChild el span
     end;
     Some el
   | _ -> None

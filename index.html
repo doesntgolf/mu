@@ -93,7 +93,6 @@
        within its line, starts below it, so the lines between run beside
        it. Only a value's first lines are shown, unless it's
        picked, or being typed in. */
-    #editor .line > .code { display: block; }
     #editor .line > .values { float: right; width: var(--room); margin-right: calc(-1 * var(--room)); color: var(--dim); }
     #editor .line > .values:empty { display: none; }
     #editor :is(.line:has(> .values:not(:empty)), .problem) { clear: right; }
@@ -171,22 +170,29 @@
     /* A literal's notation, inferred rather than written */
     .inferred { color: var(--dim); }
     .node { border-radius: 3px; }
+    /* What's picked out is its text, and its lines' and comments', from
+       where each starts, the whole height of the line */
+    span.node, .line > .code, .comment > span { padding-block: 0.2em; }
     /* What clicking selects: the innermost node under the pointer, with its
        lines, or a row and the comment on its line, where either is under it */
-    :where(.node:hover:not(:has(.node:hover)), .node.hover),
-    :where(.node:hover:not(:has(.node:hover)), .node.hover) :is(.line > .code, .comment) { background: var(--hover); }
-    .node.selected, .node.selected :is(.line > .code, .comment) { background: var(--select); }
+    :where(.node:hover:not(:has(.node:hover)), .node.hover):not(.comment),
+    :where(.node:hover:not(:has(.node:hover)), .node.hover) :is(.line > .code, .comment > span),
+    :where(.node:hover:not(:has(.node:hover)), .node.hover).comment > span { background: var(--hover); }
+    .node.selected:not(.comment), .node.selected :is(.line > .code, .comment > span),
+    .node.selected.comment > span { background: var(--select); }
     /* Selected rows other than the cursor's, which the selection moves from */
-    .node.selected.with-cursor, .node.selected.with-cursor :is(.line > .code, .comment) { background: var(--select-also); }
+    .node.selected.with-cursor:not(.comment), .node.selected.with-cursor :is(.line > .code, .comment > span),
+    .node.selected.with-cursor.comment > span { background: var(--select-also); }
     /* Where rows are inserted, before and after the selected ones: lines
        above and below them, or bars on either side */
     :is(.mark-above, .mark-start, .mark-end) { position: relative; }
     :is(.mark-above, .mark-start)::before, .mark-end::after, .mark-below::after {
-      content: ""; background: var(--mark); border-radius: 1px; pointer-events: none; }
+      content: ""; background: var(--mark); border-radius: 1px; pointer-events: none; z-index: 1; }
     .mark-above::before { position: absolute; left: 0; right: 0; top: -1px; height: 2px; }
     .mark-start::before { position: absolute; left: -2px; top: 0; bottom: 0; width: 2px; }
     .mark-end::after { position: absolute; left: 100%; top: 0; bottom: 0; width: 2px; }
-    .mark-below::after { display: block; height: 2px; margin: -1px 0 -1px calc(-1 * var(--wrap)); }
+    /* Over what's picked out on the lines either side of it */
+    .mark-below::after { display: block; position: relative; height: 2px; margin: -1px 0 -1px calc(-1 * var(--wrap)); }
     /* A comment, on a line before what it's on */
     .comment { color: var(--dim); font-style: italic; }
     .error { text-decoration: underline wavy var(--error); text-underline-offset: 3px; }
