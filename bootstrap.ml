@@ -586,22 +586,6 @@ module Type = struct
     go abs.repr view;
     List.map snd !found
 
-  (* A type shown as a stream of text, with where its parts start and stop *)
-  type layout =
-    | Text of string
-    | Start of int list
-    | Stop of int list
-
-  (* The text of [items], and the spans of its parts *)
-  let lay_out items =
-    let buf = Buffer.create 64 and spans = ref [] and starts = ref [] in
-    List.iter (function
-        | Text t -> Buffer.add_string buf t
-        | Start path -> starts := (path, Buffer.length buf) :: !starts
-        | Stop path -> spans := (path, (List.assoc path !starts, Buffer.length buf)) :: !spans)
-      items;
-    Buffer.contents buf, !spans
-
   (* A variable that appears once is shown as `*`, or a row variable as
      nothing after `..`, since its name would say nothing. So the variables
      are counted first, then shown. Types shown all together share their
@@ -609,9 +593,8 @@ module Type = struct
      them. Each comes with the spans of its parts, by their paths, and the
      parts that are groups. *)
   let show_all_parts tys =
-    let items = ref [] and groups = ref [] in
-    let emit item = items := item :: !items in
-    let add t = emit (Text t) in
+    let buf = Buffer.create 64 and spans = ref [] and groups = ref [] in
+    let add t = Buffer.add_string buf t in
     let count = ref 0 and vars = ref [] and recs = ref [] in
     let uses = ref [] and counting = ref true in
     let next () =
@@ -638,14 +621,15 @@ module Type = struct
         add closing
       end
     in
-    let rec go ty =
+    let part f =
       let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
-      let outer = !within in
+      let outer = !within and start = Buffer.length buf in
       within := Some (path, ref 0);
-      emit (Start path);
-      shape ty;
-      emit (Stop path);
+      f ();
+      spans := (path, (start, Buffer.length buf)) :: !spans;
       within := outer
+    in
+    let rec go ty = part (fun () -> shape ty)
 
     (* A variable, counted while counting, and then named, if it's used
        more than once *)
@@ -705,14 +689,8 @@ module Type = struct
             add (Printf.sprintf "exists %s. " (String.concat ", " (List.map (fun abs -> abs.name) exists)));
           match (prune output).shape with
           | Function fn when exists = [] ->
-            (* The rest is a part of its own, though it's on these lines *)
-            let path = match !within with Some (path, parts) -> incr parts; path @ [!parts - 1] | None -> [] in
-            let outer = !within in
-            within := Some (path, ref 0);
-            emit (Start path);
-            steps fn.input fn.exists fn.output;
-            emit (Stop path);
-            within := outer
+            (* The rest is a part of its own *)
+            part (fun () -> steps fn.input fn.exists fn.output)
           | _ -> go output
         in
         steps input exists output
@@ -802,12 +780,12 @@ module Type = struct
     count := 0;
     vars := [];
     List.map (fun ty ->
-        items := [];
+        Buffer.clear buf;
+        spans := [];
         groups := [];
         recs := [];
         go ty;
-        let text, spans = lay_out (List.rev !items) in
-        text, spans, !groups)
+        Buffer.contents buf, !spans, !groups)
       tys
 
   (* Each type's text and the spans of its parts *)
@@ -4230,17 +4208,22 @@ let once () : Parsing.span Runtime.cache =
     | Some value -> Done value
     | None -> Runtime.after (find ()) (fun value -> Hashtbl.replace values node.loc value; Done value)
 
-(* A program checked, its literals read, and run, with [prelude]'s names in
-   scope: its typed tree, its value, and its literals, or its errors *)
-let evaluate prelude code =
-  match check ~vars:prelude.vars (Parsing.parse code) with
-  | exception Parsing.Syntax_error {pos; msg; _} -> Error (Parsing.describe code pos msg)
-  | _, (_ :: _ as errors) -> Error (describe_errors code errors)
-  | e, [] ->
+(* A program checked, its literals read, and run, with [scope]'s names in
+   scope: its typed tree, its value, and its literals, or its typed tree and
+   its errors *)
+let run_in scope e =
+  let typed, errors = check ~vars:scope.vars e in
+  if errors <> [] then Error (typed, errors)
+  else
     let cache = once () in
-    match Runtime.finish (Runtime.read ~cache ~bindings:prelude.bindings prelude.vars prelude.env e) with
-    | _, (_ :: _ as errors) -> Error (describe_errors code errors)
-    | literals, [] -> Ok (e, Runtime.finish (Runtime.eval ~cache ~literals prelude.env e), literals)
+    match Runtime.finish (Runtime.read ~cache ~bindings:scope.bindings scope.vars scope.env typed) with
+    | _, (_ :: _ as unread) -> Error (typed, unread)
+    | literals, [] -> Ok (typed, Runtime.finish (Runtime.eval ~cache ~literals scope.env typed), literals)
+
+let evaluate prelude code =
+  match Parsing.parse code with
+  | exception Parsing.Syntax_error {pos; msg; _} -> Error (Parsing.describe code pos msg)
+  | e -> Result.map_error (fun (_, errors) -> describe_errors code errors) (run_in prelude e)
 
 let load_prelude source =
   let error msg = Error ("in the prelude, " ^ msg) in
@@ -4271,13 +4254,16 @@ type files = (string, (file, string) result) Hashtbl.t
 
 let files () : files = Hashtbl.create 8
 
-(* What a program imports: hashes, and names *)
-let imports (e : _ Expr.untyped) =
-  let prefix = String.length (Expr.import_name "") in
-  Expr.free (fun (e : _ Expr.untyped) -> e.expr) (fun (p : _ Pat.untyped) -> p.pat) e
-  |> List.filter Expr.is_import
-  |> List.map (fun name -> String.sub name prefix (String.length name - prefix))
-  |> List.sort_uniq String.compare
+(* Each import in a program, where it is, and what it imports: a hash, or a
+   name *)
+let imports_in (e : 'loc Expr.untyped) =
+  let found = ref [] in
+  ignore (Expr.free (fun (e : 'loc Expr.untyped) -> e.expr) (fun (p : 'loc Pat.untyped) -> p.pat) e
+            ~each:(fun (e : 'loc Expr.untyped) _ ->
+                match e.expr with Import target -> found := (e.loc, target) :: !found | _ -> ()));
+  List.rev !found
+
+let imports e = List.sort_uniq String.compare (List.map snd (imports_in e))
 
 (* A name, which only the environment knows *)
 let unnamed name = if Expr.is_hash name then Ok name else Error "names are only known in the environment"
@@ -4322,22 +4308,13 @@ and load prelude store files hash =
           match Parsing.parse text with
           | exception Parsing.Syntax_error {pos; msg; _} -> Error ("it has errors, " ^ Parsing.describe text pos msg)
           | e ->
+            match run_in (link prelude store files e) e with
+            | Ok (typed, value, literals) -> Ok {ty = typed.ty; value; bindings = Runtime.bindings literals; errors = None}
             (* One with errors isn't run, since it might never end, so its
                value is a hole *)
-            let scope = link prelude store files e in
-            let typed, type_errors = check ~vars:scope.vars e in
-            let broken errors =
+            | Error (typed, errors) ->
               Ok {ty = typed.ty; value = Runtime.hole; bindings = Runtime.no_bindings;
                   errors = Some (describe_errors text errors)}
-            in
-            if type_errors <> [] then broken type_errors
-            else
-              let cache = once () in
-              match Runtime.finish (Runtime.read ~cache ~bindings:scope.bindings scope.vars scope.env typed) with
-              | _, (_ :: _ as unread) -> broken unread
-              | literals, [] ->
-                Ok {ty = typed.ty; value = Runtime.finish (Runtime.eval ~cache ~literals scope.env typed);
-                    bindings = Runtime.bindings literals; errors = None}
       in
       Hashtbl.replace files hash file;
       file
