@@ -4627,7 +4627,11 @@ let source_of = function
    hole, with its text kept in the message, so it isn't lost *)
 let read_program target = timed "read program" @@ fun () ->
   let source = source_of target in
-  try strip (Parsing.parse source), ""
+  (* The prelude's comments are a line each, which wraps as text does *)
+  let rec unwrap (e : expr) : expr =
+    {e with expr = Expr.map unwrap Fun.id e.expr; comment = Option.map (String.map (function '\n' -> ' ' | c -> c)) e.comment}
+  in
+  try (if target = In_prelude then unwrap else Fun.id) (strip (Parsing.parse source)), ""
   with Parsing.Syntax_error {pos; msg; _} ->
     hole_expr (), "The program saved before doesn't read (" ^ Parsing.describe source pos msg ^ "), so here it is:\n" ^ source
 
