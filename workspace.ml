@@ -2742,8 +2742,21 @@ let applied_within (base : expr) steps args : expr =
 (* A function type's parameters' types, and what it returns once it's given
    them all, as text, with the same names for the same variables. A
    parameter that's a function is in parentheses, as it is in the type. *)
+(* Each type's text and the spans of its parts, as it's shown, which is
+   kept with the type, since it's shown again and again as it's drawn *)
+let shown_types = Js.Unsafe.new_obj Js.Unsafe.global##._WeakMap [||]
+
+let show_spans (ty : Type.t) =
+  let found : (string * (int list * (int * int)) list) Js.Optdef.t =
+    Js.Unsafe.meth_call shown_types "get" [|Js.Unsafe.inject ty|]
+  in
+  Js.Optdef.get found (fun () ->
+      let shown = List.hd (Type.show_all_spans [ty]) in
+      ignore (Js.Unsafe.meth_call shown_types "set" [|Js.Unsafe.inject ty; Js.Unsafe.inject shown|]);
+      shown)
+
 let signature ?(n = max_int) ty =
-  let text, spans = List.hd (Type.show_all_spans [ty]) in
+  let text, spans = show_spans ty in
   let at path = match List.assoc_opt path spans with Some (a, b) -> String.sub text a (b - a) | None -> "" in
   let rec go path = function
     | param :: rest when List.length path < n ->
