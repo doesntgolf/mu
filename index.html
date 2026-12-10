@@ -122,11 +122,11 @@
     .part.selected { background: var(--select); color: var(--fg); border-radius: 3px; }
     /* A type that another on its line already shows */
     .value.covered { display: none; }
-    /* A group that's a block has its items a line to each, after their
-       commas, lined up under its opening bracket, and its closing bracket
-       on a line of its own */
-    .group.block { display: inline-block; vertical-align: top; }
-    .group.block > :is(.item + .item, .close) { display: block; }
+    /* A group that's a block has its items a line to each, before their
+       commas, further in than its opening bracket's line, and its closing
+       bracket on a line of its own */
+    .group.block > :is(.item, .close) { display: block; }
+    .group.block > .item { padding-left: 2ch; }
     /* A value still being found: dots, from one to three and round again */
     .pending::after { content: "..."; display: inline-block; vertical-align: bottom;
                       overflow: hidden; width: 3ch; font-family: ui-monospace, monospace; animation: dots 1.2s steps(3, end) infinite; }
@@ -195,8 +195,9 @@
     .mark-start::before { position: absolute; left: -2px; top: 0; bottom: 0; width: 2px; }
     .mark-end::after { position: absolute; left: 100%; top: 0; bottom: 0; width: 2px; }
     .mark-below::after { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; }
-    /* A comment, on a line before what it's on */
+    /* A comment, on a line before what it's on, apart from what's above */
     .comment { color: var(--dim); font-style: italic; }
+    #editor .comment { margin-top: 0.5em; }
     .error { text-decoration: underline wavy var(--error); text-underline-offset: 3px; }
     /* Told only while selected */
     .node.warning { text-decoration: underline wavy var(--warning); text-underline-offset: 3px; }

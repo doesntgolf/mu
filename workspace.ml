@@ -324,7 +324,7 @@ let construct ?(sugared = false) ?(imports = Fun.id) s node =
             | _ -> bad ())
       | Corecur {name; seeds; body} ->
         let n = List.length seeds in
-        expr "corecur" (List.map (fun (q, init) -> Acc (q, init)) seeds @ [E body])
+        expr ~lines:Body "corecur" (List.map (fun (q, init) -> Acc (q, init)) seeds @ [E body])
           (lazy (Write ("corecur " ^ name ^ "(") :: each 0 n @ [Write ") do "; Child (n, Bare)]))
           (fun cs ->
              match List.rev cs with
@@ -2515,9 +2515,15 @@ let line_break node i child =
   (* After the scrutinee and the opening bracket, and each comma *)
   | Clauses -> when_ (i > 0) (Ends_line {indented = true})
   | Items -> Some (Ends_line {indented = true})
-  (* A chain, or a match that's a block, starts a line of its own *)
+  (* A chain, a recur or corecur, or a match that's a block, starts a line
+     of its own *)
   | Inline ->
-    let starts_lines = chained typed child || ((construct typed child).lines = Clauses && is_block child) in
+    let starts_lines =
+      match (construct typed child).lines with
+      | Chain | Body -> true
+      | Clauses -> is_block child
+      | Inline | Items -> false
+    in
     when_ (last && starts_lines) (Ends_line {indented = true})
 
 (* Whether a node is drawn ending with a line of its own, so what's after it
@@ -3633,8 +3639,19 @@ let draw_display ?(each = fun _ _ -> ()) ?(before = []) st (el : Dom_html.elemen
     List.iter (fun (part, x) -> Paths.replace t part x) before;
     t
   in
-  let rec draw_in (parent : Dom_html.element Js.t) d =
-    List.iter (function
+  (* Whether it ends with a group that's a block, whose closing bracket
+     what's after it follows *)
+  let rec ends_block = function
+    | Piece {form = Group {block; _}; _} -> block
+    | Piece {form = Plain | Inputs _; contents; _} -> (match List.rev contents with d :: _ -> ends_block d | [] -> false)
+    | Shown_text _ | Piece {form = Document _; _} -> false
+  in
+  (* With [after] at its end, like an item's comma *)
+  let rec draw_in ?after (parent : Dom_html.element Js.t) d =
+    let last = List.length d - 1 in
+    List.iteri (fun i x ->
+        match x with
+        | Piece p when i = last && after <> None && ends_block x -> Dom.appendChild parent (piece ?after p)
         | Shown_text t -> Dom.appendChild parent (text (arrows t))
         | Piece p ->
           match Paths.find_opt before p.part with
@@ -3645,14 +3662,17 @@ let draw_display ?(each = fun _ _ -> ()) ?(before = []) st (el : Dom_html.elemen
               (pieces [Piece p]);
             Dom.appendChild parent span
           | _ -> Dom.appendChild parent (piece p))
-      d
-  and piece p =
+      d;
+    match List.rev d with
+    | x :: _ when ends_block x -> ()
+    | _ -> Option.iter (fun t -> Dom.appendChild parent (text t)) after
+  and piece ?after p =
     let span = Dom_html.createSpan doc in
     span##.className := Js.string "part";
     each p.part span;
     drawn := (p.part, (p, span)) :: !drawn;
     begin match p.form with
-      | Plain -> draw_in span p.contents
+      | Plain -> draw_in ?after span p.contents
       | Document blocks -> Dom.appendChild span (draw_document blocks)
       (* An input at each of its marks, and then what it returns *)
       | Inputs {key; texts; params; returned} ->
@@ -3665,23 +3685,24 @@ let draw_display ?(each = fun _ _ -> ()) ?(before = []) st (el : Dom_html.elemen
         r##.className := Js.string (match returned with
             | `Pending -> "returned pending" | `Wrong -> "returned wrong"
             | `Not_called -> "returned type" | `Returned -> "returned");
-        draw_in r p.contents;
+        draw_in ?after r p.contents;
         Dom.appendChild span r
-      (* Its items, each on a line of its own, after its comma, if it's a
+      (* Its items, each on a line of its own, before its comma, if it's a
          block, and its closing bracket too *)
       | Group {block; opening; items; closing} ->
         span##.className := Js.string (if block then "part group block" else "part group");
-        Dom.appendChild span (text (if block then opening ^ " " else opening));
+        Dom.appendChild span (text opening);
+        let last = List.length items - 1 in
         List.iteri (fun i item ->
             let el = Dom_html.createSpan doc in
             el##.className := Js.string "item";
-            if i > 0 then Dom.appendChild el (text ", ");
-            draw_in el item;
+            if i > 0 && not block then Dom.appendChild el (text ", ");
+            draw_in ?after:(if block && i < last then Some "," else None) el item;
             Dom.appendChild span el)
           items;
         let close = Dom_html.createSpan doc in
         if block then close##.className := Js.string "close";
-        Dom.appendChild close (text closing);
+        Dom.appendChild close (text (closing ^ Option.value after ~default:""));
         Dom.appendChild span close
     end;
     span
