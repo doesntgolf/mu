@@ -2287,10 +2287,12 @@ let insert_row st side =
       | None -> st.message <- "can't insert a row here"
       | Some (root, row) ->
         change st root row;
-        (* An entry's typed whole, so it can be named *)
-        if form untyped (get untyped root row) <> "entry" then
-          Option.iter (fun h -> st.cursor <- h)
-            (List.find_opt (is_prefix row) (holes (E st.doc)));
+        (* An entry's typed whole, so it can be named, as is a chain's line,
+           so it can be any construct's *)
+        begin match get untyped root row with
+          | Entry _ | Binding _ -> ()
+          | _ -> Option.iter (fun h -> st.cursor <- h) (List.find_opt (is_prefix row) (holes (E st.doc)))
+        end;
         start_replace st
 
 (* Replaces the selected node with a hole, or removes it from its list if
@@ -5272,6 +5274,13 @@ let normal_key st key ~shift =
     end;
     true
   | "ArrowDown" | "j" -> collapse (); move st (st.cursor @ [0]); true
+  (* The next hole, or with Shift, the one before *)
+  | "Tab" ->
+    let holes = holes (root st) in
+    let ahead = if shift then List.rev (List.filter (fun h -> h < st.cursor) holes) else List.filter (fun h -> h > st.cursor) holes in
+    collapse ();
+    (match ahead with h :: _ -> st.cursor <- h; st.message <- "" | [] -> st.message <- "no more holes that way");
+    true
   | "Enter" | "r" -> start_replace st; true
   | "Escape" -> deselect st; true
   | "v" -> pick_beside st; true
@@ -5450,7 +5459,7 @@ let () =
         (* With nothing selected, a key that moves the cursor only selects
            where it was again, and undo still undoes *)
         | None when (match st.mode with Idle -> true | _ -> false) ->
-          if key = "u" then normal_key st key ~shift:false
+          if key = "u" || key = "Tab" then normal_key st key ~shift:(Js.to_bool ev##.shiftKey)
           else if List.mem key ["ArrowLeft"; "ArrowRight"; "ArrowUp"; "ArrowDown"; "h"; "j"; "k"; "l"; "Enter"] then
             (select st; true)
           else false
