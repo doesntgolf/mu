@@ -204,16 +204,216 @@ and atomic_annotation = function
   | Function _ | Rec _ | Corec _ as ty -> "(" ^ annotation ty ^ ")"
   | ty -> annotation ty
 
-(* A node's concrete syntax: its text, and the nodes within it. A function
-   can be [sugared], written `(x) = e`. An expression's comment is a line
-   before it for each of its lines, unless [comments] is false. *)
+(* How a construct's children are laid out on lines, when it spans several *)
+type lines =
+  | Inline (* within its line, unless it ends with a chain, which starts one *)
+  | Chain (* a line, and then what follows it, on lines of their own *)
+  | Body (* its last child, its body, on lines of its own, further in *)
+  | Items (* each item after the first starting a line, as does the closing bracket *)
+  | Clauses (* as items, further in, and on lines of their own if there's more than one *)
+
+(* Where a child's written, which decides whether it's in parentheses: as
+   it is, or as an argument, a payload, or what a field's taken of, what's
+   applied, the operand of a prefix, what a postfix follows, a parameter or
+   a pattern's payload, a pattern after `&` or `~`, or either side of `or`,
+   or before `as` *)
+type place = Bare | Argument | Applied | Operand | Postfixed | Parameter | Rolled | Or_left | Or_right | As_left
+
+(* A construct's concrete syntax: its text, and its children, by index *)
+type syntax = Write of string | Child of int * place
+
+(* What a construct is rebuilt as from new children *)
+type ('e, 'p) rebuilt = Expr_shape of ('e, 'p) Expr.t | Pat_shape of 'p Pat.t | Wrapper of ('e, 'p) node
+
+(* Everything about a node of the program that depends on what construct it
+   is: its form's name, its children, its syntax, how it's laid out, and
+   how it's rebuilt from new children *)
+type ('e, 'p) construct = {
+  form : string;
+  children : ('e, 'p) node list;
+  syntax : syntax list Lazy.t;
+  lines : lines;
+  rebuild : ('e, 'p) node list -> ('e, 'p) rebuilt;
+}
+
+(* A function can be [sugared], written `(x) = e`, and an import's shown as
+   [imports] says *)
+let construct ?(sugared = false) ?(imports = Fun.id) s node =
+  let bad () = invalid_arg "rebuild" in
+  let e = function E x -> x | _ -> bad () and p = function P x -> x | _ -> bad () in
+  let entries get cs = List.map (function Entry (name, x) -> name, get x | _ -> bad ()) cs in
+  let accs = List.map (function Acc (q, init) -> q, init | _ -> bad ()) in
+  let make ?(lines = Inline) form children syntax rebuild = {form; children; syntax; lines; rebuild} in
+  let expr ?lines form children syntax rebuild = make ?lines form children syntax (fun cs -> Expr_shape (rebuild cs)) in
+  let pat ?lines form children syntax rebuild = make ?lines form children syntax (fun cs -> Pat_shape (rebuild cs)) in
+  let wrapper form children syntax rebuild = make form children syntax (fun cs -> Wrapper (rebuild cs)) in
+  (* [n] children from [first], with [sep] between them *)
+  let each ?(place = Bare) ?(sep = ", ") first n =
+    List.concat (List.init n (fun i -> (if i = 0 then [] else [Write sep]) @ [Child (first + i, place)]))
+  in
+  let bracketed opening closing n = lazy (Write opening :: each 0 n @ [Write closing]) in
+  let one f = function [x] -> f x | _ -> bad () in
+  let none x = function [] -> x | _ -> bad () in
+  match node with
+  | E x ->
+    let open Expr in
+    begin match s.of_expr x with
+      | Var name -> expr "var" [] (lazy [Write name]) (none (Var name))
+      | Hole -> expr "hole" [] (lazy [Write "_"]) (none Hole)
+      | Literal n -> expr "literal" [] (lazy [Write (write_literal n)]) (none (Literal n))
+      | Import target -> expr "import" [] (lazy [Write ("import " ^ imports target)]) (none (Import target))
+      | Tuple items ->
+        expr ~lines:Items "tuple" (List.map (fun x -> E x) items) (bracketed "(" ")" (List.length items))
+          (fun cs -> Tuple (List.map e cs))
+      | Record {fields; rest} ->
+        let children = List.map (fun (name, x) -> Entry (name, E x)) fields @ Option.to_list (Option.map (fun r -> Rest (Some (E r))) rest) in
+        expr ~lines:Items "record" children (bracketed "{" "}" (List.length children)) (fun cs ->
+            let cs, rest = match List.rev cs with Rest (Some r) :: rest -> List.rev rest, Some (e r) | _ -> cs, None in
+            Record {fields = entries e cs; rest})
+      | Field (l, name) ->
+        expr "field" [E l] (lazy [Child (0, Argument); Write ("." ^ name)]) (one (fun l -> Field (e l, name)))
+      | Variant (tag, payload) ->
+        let variant = function [] -> Variant (tag, None) | [x] -> Variant (tag, Some (e x)) | _ -> bad () in
+        begin match payload with
+          | None -> expr "variant" [] (lazy [Write ("#" ^ tag)]) variant
+          | Some x -> expr "variant" [E x] (lazy [Write ("#" ^ tag ^ " "); Child (0, Argument)]) variant
+        end
+      | Match (l, clauses) ->
+        expr ~lines:Clauses "match" (E l :: List.map (fun (q, b) -> Clause (q, b)) clauses)
+          (lazy (Child (0, Postfixed) :: Write " [" :: each 1 (List.length clauses) @ [Write "]"]))
+          (function l :: cs -> Match (e l, List.map (function Clause (q, b) -> q, b | _ -> bad ()) cs) | [] -> bad ())
+      | Function {params; body} ->
+        let n = List.length params in
+        let arrow, start = if sugared then " = ", " " else " -> ", "fun " in
+        expr "fun" (List.map (fun q -> P q) params @ [E body])
+          (lazy (Write start :: each ~place:Parameter ~sep:" " 0 n @ [Write arrow; Child (n, Bare)]))
+          (fun cs ->
+             match List.rev cs with
+             | E body :: (_ :: _ as params) -> Function {params = List.rev_map p params; body}
+             | _ -> bad ())
+      | Apply {f; args} ->
+        expr "apply" (List.map (fun x -> E x) (f :: args))
+          (lazy (Child (0, Applied) :: List.concat (List.mapi (fun i _ -> [Write " "; Child (i + 1, Argument)]) args)))
+          (function f :: (_ :: _ as args) -> Apply {f = e f; args = List.map e args} | _ -> bad ())
+      | Let {pat; defn; body} ->
+        expr ~lines:Chain "let" [Binding (pat, defn); E body] (lazy [Write "let "; Child (0, Bare); Write " in "; Child (1, Bare)])
+          (function [Binding (pat, defn); body] -> Let {pat; defn; body = e body} | _ -> bad ())
+      | Bind {pat; defn; body} ->
+        expr ~lines:Chain "bind" [Bound (pat, defn); E body] (lazy [Write "let "; Child (0, Bare); Write " in "; Child (1, Bare)])
+          (function [Bound (pat, defn); body] -> Bind {pat; defn; body = e body} | _ -> bad ())
+      | Abstract (name, body) ->
+        expr ~lines:Chain "abstract" [Declaration (name, None); E body]
+          (lazy [Write "abstract "; Child (0, Bare); Write " in "; Child (1, Bare)])
+          (function [Declaration (name, None); body] -> Abstract (name, e body) | _ -> bad ())
+      | Alias (name, ann, body) ->
+        expr ~lines:Chain "alias" [Declaration (name, Some ann); E body]
+          (lazy [Write "type "; Child (0, Bare); Write " in "; Child (1, Bare)])
+          (function [Declaration (name, Some ann); body] -> Alias (name, ann, e body) | _ -> bad ())
+      | Recur {name; root; input; accs = a; body} ->
+        let n = List.length a in
+        expr ~lines:Body "recur" (P root :: E input :: List.map (fun (q, init) -> Acc (q, init)) a @ [E body])
+          (lazy ([Write ("recur " ^ name ^ "("); Child (0, Bare); Write " <- "; Child (1, Bare)]
+                 @ List.concat (List.init n (fun i -> [Write ", "; Child (i + 2, Bare)]))
+                 @ [Write ") do "; Child (n + 2, Bare)]))
+          (function
+            | P root :: E input :: cs ->
+              begin match List.rev cs with
+                | E body :: a -> Recur {name; root; input; accs = accs (List.rev a); body}
+                | _ -> bad ()
+              end
+            | _ -> bad ())
+      | Corecur {name; seeds; body} ->
+        let n = List.length seeds in
+        expr "corecur" (List.map (fun (q, init) -> Acc (q, init)) seeds @ [E body])
+          (lazy (Write ("corecur " ^ name ^ "(") :: each 0 n @ [Write ") do "; Child (n, Bare)]))
+          (fun cs ->
+             match List.rev cs with
+             | E body :: seeds -> Corecur {name; seeds = accs (List.rev seeds); body}
+             | _ -> bad ())
+      | The (ann, r) ->
+        expr "the" [T ann; E r] (lazy [Write "the "; Child (0, Bare); Write " "; Child (1, Operand)])
+          (function [T ann; r] -> The (ann, e r) | _ -> bad ())
+      | Notated (r, notation) ->
+        expr "notated" [E r] (lazy [Child (0, Postfixed); Write (" using " ^ String.concat "." (fst notation :: snd notation))])
+          (one (fun r -> Notated (e r, notation)))
+      | With {builder; body} ->
+        expr "with" [E builder; E body] (lazy [Write "with "; Child (0, Bare); Write " do "; Child (1, Bare)])
+          (function [builder; body] -> With {builder = e builder; body = e body} | _ -> bad ())
+      | Roll r -> expr "roll" [E r] (lazy [Write "&"; Child (0, Operand)]) (one (fun r -> Roll (e r)))
+      | Forget r -> expr "forget" [E r] (lazy [Write "forget "; Child (0, Operand)]) (one (fun r -> Forget (e r)))
+      | Fold r -> expr "fold" [E r] (lazy [Write "~"; Child (0, Operand)]) (one (fun r -> Fold (e r)))
+      | Finished r -> expr "finished" [E r] (lazy [Write "^"; Child (0, Operand)]) (one (fun r -> Finished (e r)))
+      | Pure r -> expr "pure" [E r] (lazy [Write "pure "; Child (0, Operand)]) (one (fun r -> Pure (e r)))
+    end
+  | P q ->
+    let open Pat in
+    begin match s.of_pat q with
+      | Var name -> pat "var" [] (lazy [Write name]) (none (Var name))
+      | Wildcard -> pat "wildcard" [] (lazy [Write "_"]) (none Wildcard)
+      | Literal n -> pat "literal" [] (lazy [Write (write_literal n)]) (none (Literal n))
+      | Tuple items ->
+        pat ~lines:Items "tuple" (List.map (fun q -> P q) items) (bracketed "(" ")" (List.length items))
+          (fun cs -> Tuple (List.map p cs))
+      | Record {fields; rest} ->
+        let children = List.map (fun (name, q) -> Entry (name, P q)) fields @ (if rest then [Rest None] else []) in
+        pat ~lines:Items "record" children (bracketed "{" "}" (List.length children)) (fun cs ->
+            let cs, rest = match List.rev cs with Rest None :: rest -> List.rev rest, true | _ -> cs, false in
+            Record {fields = entries p cs; rest})
+      | Variant (tag, payload) ->
+        let variant = function [] -> Variant (tag, None) | [q] -> Variant (tag, Some (p q)) | _ -> bad () in
+        begin match payload with
+          | None -> pat "variant" [] (lazy [Write ("#" ^ tag)]) variant
+          | Some q -> pat "variant" [P q] (lazy [Write ("#" ^ tag ^ " "); Child (0, Parameter)]) variant
+        end
+      | Roll r -> pat "roll" [P r] (lazy [Write "&"; Child (0, Rolled)]) (one (fun r -> Roll (p r)))
+      | Unfold r -> pat "unfold" [P r] (lazy [Write "~"; Child (0, Rolled)]) (one (fun r -> Unfold (p r)))
+      | The (ann, r) ->
+        pat "the" [T ann; P r] (lazy [Write "the "; Child (0, Bare); Write " "; Child (1, Bare)])
+          (function [T ann; r] -> The (ann, p r) | _ -> bad ())
+      | Or (l, r) ->
+        pat "or" [P l; P r] (lazy [Child (0, Or_left); Write " or "; Child (1, Or_right)])
+          (function [l; r] -> Or (p l, p r) | _ -> bad ())
+      | As (l, name) -> pat "as" [P l] (lazy [Child (0, As_left); Write (" as " ^ name)]) (one (fun l -> As (p l, name)))
+    end
+  | T ann -> wrapper "type" [] (lazy [Write (annotation ann)]) (none (T ann))
+  | Entry (name, x) ->
+    let syntax =
+      if sugar s node then [Write name; Child (0, Bare)]
+      (* Punned, for what's named after it, which is the whole of the text *)
+      else if punned s name x then [Child (0, Bare)]
+      else [Write (name ^ " = "); Child (0, Bare)]
+    in
+    wrapper "entry" [x] (lazy syntax) (one (fun x -> Entry (name, x)))
+  | Rest (Some x) -> wrapper "rest" [x] (lazy [Write ".."; Child (0, Bare)]) (one (fun x -> Rest (Some x)))
+  | Rest None -> wrapper "rest" [] (lazy [Write ".."]) (none (Rest None))
+  | Clause (q, b) ->
+    wrapper "clause" [P q; E b] (lazy [Child (0, Bare); Write " -> "; Child (1, Bare)])
+      (function [P q; E b] -> Clause (q, b) | _ -> bad ())
+  | Binding (q, d) ->
+    let syntax = if sugar s node then [Child (0, Bare); Child (1, Bare)] else [Child (0, Bare); Write " = "; Child (1, Bare)] in
+    wrapper "binding" [P q; E d] (lazy syntax) (function [P q; E d] -> Binding (q, d) | _ -> bad ())
+  | Bound (q, d) ->
+    wrapper "bound" [P q; E d] (lazy [Child (0, Bare); Write " <- "; Child (1, Bare)])
+      (function [P q; E d] -> Bound (q, d) | _ -> bad ())
+  | Acc (q, d) ->
+    wrapper "accumulator" [P q; E d] (lazy [Child (0, Bare); Write " = "; Child (1, Bare)])
+      (function [P q; E init] -> Acc (q, init) | _ -> bad ())
+  | Declaration (name, None) -> wrapper "declaration" [] (lazy [Write name]) (none (Declaration (name, None)))
+  | Declaration (name, Some ann) ->
+    wrapper "declaration" [T ann] (lazy [Write (name ^ " = "); Child (0, Bare)])
+      (one (function T ann -> Declaration (name, Some ann) | _ -> bad ()))
+
+let children s node = (construct s node).children
+let form s node = (construct s node).form
+
+(* A node's concrete syntax: its text, and the nodes within it. An
+   expression's comment is a line before it for each of its lines, unless
+   [comments] is false. *)
 type ('e, 'p) part = Text of string | Part of ('e, 'p) node
 
-let parts ?(sugared = false) ?(comments = true) ?(imports = Fun.id) s node =
-  let sep_by sep groups =
-    List.concat (List.mapi (fun i group -> if i = 0 then group else Text sep :: group) groups)
-  in
-  let parens cond node = if cond then [Text "("; Part node; Text ")"] else [Part node] in
+let parts ?sugared ?(comments = true) ?imports s node =
+  let c = construct ?sugared ?imports s node in
+  let children = Array.of_list c.children in
   (* A comment before an expression is read with it, except before an
      argument, or what a postfix follows, where it would be on the postfix *)
   let commented x = comments && s.comment_of x <> None in
@@ -232,16 +432,6 @@ let parts ?(sugared = false) ?(comments = true) ?(imports = Fun.id) s node =
     | Let _ | Function _ | Abstract _ | Alias _ | Recur _ | Corecur _ | With _ | Bind _ -> true
     | _ -> false
   in
-  let postfixed x = match s.of_expr x with Match _ | Notated _ -> true | _ -> false in
-  (* The operand of `&`, `~`, `^`, `forget`, `the T` and `pure`, which takes
-     no postfix *)
-  let operand x = parens (open_ended x || postfixed x) (E x) in
-  (* What a match or `using` follows. A literal before `using` would be its
-     notation. *)
-  let postfix_base x =
-    let literal = match s.of_expr x with Literal _ -> true | _ -> false in
-    parens (open_ended x || commented x || literal) (E x)
-  in
   let atomic_pattern q =
     match s.of_pat q with
     | Var _ | Wildcard | Tuple _ | Record _ | Variant (_, None) -> true
@@ -254,157 +444,36 @@ let parts ?(sugared = false) ?(comments = true) ?(imports = Fun.id) s node =
     | Roll r | Unfold r -> (match s.of_pat r with Or _ | As _ -> false | _ -> open_pattern r)
     | _ -> false
   in
-  let params ps = sep_by " " (List.map (fun q -> parens (not (atomic_pattern q)) (P q)) ps) in
-  let function_parts arrow f =
-    match s.of_expr f with
-    | Function {params = ps; body} -> params ps @ [Text (" " ^ arrow ^ " "); Part (E body)]
-    | _ -> invalid_arg "function_parts"
+  let alternatives q = match s.of_pat q with Or _ | As _ -> true | _ -> false in
+  let in_parentheses place child =
+    match place, child with
+    | Argument, E x -> not (atomic x)
+    (* A tag before arguments would take the first as its payload *)
+    | Applied, E x -> not (atomic x) || (match s.of_expr x with Variant _ -> true | _ -> false)
+    (* A prefix takes no postfix *)
+    | Operand, E x -> open_ended x || (match s.of_expr x with Match _ | Notated _ -> true | _ -> false)
+    (* A literal before `using` would be its notation *)
+    | Postfixed, E x -> open_ended x || commented x || (match s.of_expr x with Literal _ -> true | _ -> false)
+    | Parameter, P q -> not (atomic_pattern q)
+    | Rolled, P q -> alternatives q
+    | Or_left, P q -> alternatives q || open_pattern q
+    | Or_right, P q -> (match s.of_pat q with As _ -> true | _ -> false)
+    | As_left, P q -> open_pattern q
+    | _ -> false
   in
-  match node with
-  | E x ->
-    let comment =
-      match s.comment_of x with
-      | Some c when comments -> List.map (fun line -> Text ("; " ^ line ^ "\n")) (String.split_on_char '\n' c)
-      | _ -> []
-    in
-    comment @ begin match s.of_expr x with
-      | Var name -> [Text name]
-      | Hole -> [Text "_"]
-      | Literal n -> [Text (write_literal n)]
-      | Import target -> [Text ("import " ^ imports target)]
-      | Tuple items -> Text "(" :: sep_by ", " (List.map (fun x -> [Part (E x)]) items) @ [Text ")"]
-      | Record {fields; rest} ->
-        let entries = List.map (fun (name, x) -> [Part (Entry (name, E x))]) fields in
-        let rest = match rest with Some r -> [[Part (Rest (Some (E r)))]] | None -> [] in
-        Text "{" :: sep_by ", " (entries @ rest) @ [Text "}"]
-      | Field (l, name) -> parens (not (atomic l)) (E l) @ [Text ("." ^ name)]
-      | Variant (tag, None) -> [Text ("#" ^ tag)]
-      | Variant (tag, Some x) -> Text ("#" ^ tag ^ " ") :: parens (not (atomic x)) (E x)
-      | Match (l, clauses) ->
-        postfix_base l
-        @ Text " [" :: sep_by ", " (List.map (fun (q, b) -> [Part (Clause (q, b))]) clauses) @ [Text "]"]
-      | Function _ when sugared -> Text " " :: function_parts "=" x
-      | Function _ -> Text "fun " :: function_parts "->" x
-      | Apply {f; args} ->
-        (* A tag before arguments would take the first as its payload *)
-        let bare = atomic f && (match s.of_expr f with Variant _ -> false | _ -> true) in
-        parens (not bare) (E f) @ List.concat_map (fun x -> Text " " :: parens (not (atomic x)) (E x)) args
-      | Let {pat; defn; body} -> [Text "let "; Part (Binding (pat, defn)); Text " in "; Part (E body)]
-      | Roll r -> Text "&" :: operand r
-      | Recur {name; root; input; accs; body} ->
-        [Text ("recur " ^ name ^ "("); Part (P root); Text " <- "; Part (E input)]
-        @ List.concat_map (fun (q, init) -> [Text ", "; Part (Acc (q, init))]) accs
-        @ [Text ") do "; Part (E body)]
-      | Forget r -> Text "forget " :: operand r
-      | Fold r -> Text "~" :: operand r
-      | Corecur {name; seeds; body} ->
-        [Text ("corecur " ^ name ^ "(")]
-        @ sep_by ", " (List.map (fun (q, init) -> [Part (Acc (q, init))]) seeds)
-        @ [Text ") do "; Part (E body)]
-      | Finished r -> Text "^" :: operand r
-      | The (ann, r) -> [Text "the "; Part (T ann); Text " "] @ operand r
-      | Notated (r, (name, fields)) -> postfix_base r @ [Text (" using " ^ String.concat "." (name :: fields))]
-      | With {builder; body} -> [Text "with "; Part (E builder); Text " do "; Part (E body)]
-      | Bind {pat; defn; body} -> [Text "let "; Part (Bound (pat, defn)); Text " in "; Part (E body)]
-      | Pure r -> Text "pure " :: operand r
-      | Abstract (name, body) -> [Text "abstract "; Part (Declaration (name, None)); Text " in "; Part (E body)]
-      | Alias (name, ann, body) -> [Text "type "; Part (Declaration (name, Some ann)); Text " in "; Part (E body)]
-    end
-  | P q ->
-    begin match s.of_pat q with
-      | Var name -> [Text name]
-      | Wildcard -> [Text "_"]
-      | Literal n -> [Text (write_literal n)]
-      | Tuple items -> Text "(" :: sep_by ", " (List.map (fun x -> [Part (P x)]) items) @ [Text ")"]
-      | Record {fields; rest} ->
-        let entries = List.map (fun (name, x) -> [Part (Entry (name, P x))]) fields in
-        let rest = if rest then [[Part (Rest None)]] else [] in
-        Text "{" :: sep_by ", " (entries @ rest) @ [Text "}"]
-      | Variant (tag, None) -> [Text ("#" ^ tag)]
-      | Variant (tag, Some r) -> Text ("#" ^ tag ^ " ") :: parens (not (atomic_pattern r)) (P r)
-      | Roll r -> Text "&" :: parens (match s.of_pat r with Or _ | As _ -> true | _ -> false) (P r)
-      | Unfold r -> Text "~" :: parens (match s.of_pat r with Or _ | As _ -> true | _ -> false) (P r)
-      | The (ann, r) -> [Text "the "; Part (T ann); Text " "; Part (P r)]
-      | Or (l, r) ->
-        parens (match s.of_pat l with Or _ | As _ -> true | _ -> open_pattern l) (P l)
-        @ Text " or " :: parens (match s.of_pat r with As _ -> true | _ -> false) (P r)
-      | As (l, name) -> parens (open_pattern l) (P l) @ [Text (" as " ^ name)]
-    end
-  | T ann -> [Text (annotation ann)]
-  | Entry (name, x) when sugar s node -> [Text name; Part x]
-  (* Punned, for what's named after it, which is the whole of the text *)
-  | Entry (name, x) when punned s name x -> [Part x]
-  | Entry (name, x) -> [Text (name ^ " = "); Part x]
-  | Rest (Some x) -> [Text ".."; Part x]
-  | Rest None -> [Text ".."]
-  | Clause (q, b) -> [Part (P q); Text " -> "; Part (E b)]
-  | Binding (q, d) when sugar s node -> [Part (P q); Part (E d)]
-  | Binding (q, d) | Acc (q, d) -> [Part (P q); Text " = "; Part (E d)]
-  | Bound (q, d) -> [Part (P q); Text " <- "; Part (E d)]
-  | Declaration (name, None) -> [Text name]
-  | Declaration (name, Some ann) -> [Text (name ^ " = "); Part (T ann)]
-
-let children s node =
-  let es = List.map (fun x -> E x) and ps = List.map (fun q -> P q) in
-  let accs = List.map (fun (q, init) -> Acc (q, init)) in
-  match node with
-  | E x ->
-    begin match s.of_expr x with
-      | Var _ | Hole | Literal _ | Import _ | Variant (_, None) -> []
-      | Tuple items -> es items
-      | Record {fields; rest} ->
-        List.map (fun (name, x) -> Entry (name, E x)) fields @ Option.to_list (Option.map (fun r -> Rest (Some (E r))) rest)
-      | Field (x, _) | Variant (_, Some x) | Roll x | Forget x | Fold x | Finished x | Pure x | Notated (x, _) -> [E x]
-      | Match (l, clauses) -> E l :: List.map (fun (q, b) -> Clause (q, b)) clauses
-      | Function {params; body} -> ps params @ [E body]
-      | Apply {f; args} -> es (f :: args)
-      | Let {pat; defn; body} -> [Binding (pat, defn); E body]
-      | Bind {pat; defn; body} -> [Bound (pat, defn); E body]
-      | Recur {root; input; accs = a; body; _} -> P root :: E input :: accs a @ [E body]
-      | Corecur {seeds; body; _} -> accs seeds @ [E body]
-      | The (ann, x) -> [T ann; E x]
-      | With {builder; body} -> [E builder; E body]
-      | Abstract (name, body) -> [Declaration (name, None); E body]
-      | Alias (name, ann, body) -> [Declaration (name, Some ann); E body]
-    end
-  | P q ->
-    begin match s.of_pat q with
-      | Var _ | Wildcard | Literal _ | Variant (_, None) -> []
-      | Tuple items -> ps items
-      | Record {fields; rest} ->
-        List.map (fun (name, q) -> Entry (name, P q)) fields @ (if rest then [Rest None] else [])
-      | Variant (_, Some q) | Roll q | Unfold q | As (q, _) -> [P q]
-      | The (ann, q) -> [T ann; P q]
-      | Or (l, r) -> [P l; P r]
-    end
-  | T _ | Rest None | Declaration (_, None) -> []
-  | Entry (_, x) | Rest (Some x) -> [x]
-  | Clause (q, e) | Binding (q, e) | Bound (q, e) | Acc (q, e) -> [P q; E e]
-  | Declaration (_, Some ann) -> [T ann]
-
-let form s = function
-  | E x ->
-    begin match s.of_expr x with
-      | Tuple _ -> "tuple" | Record _ -> "record" | Field _ -> "field" | Variant _ -> "variant" | Match _ -> "match"
-      | Function _ -> "fun" | Apply _ -> "apply" | Import _ -> "import" | Var _ -> "var" | Let _ -> "let"
-      | Roll _ -> "roll" | Recur _ -> "recur" | Forget _ -> "forget" | Fold _ -> "fold"
-      | Corecur _ -> "corecur" | Finished _ -> "finished" | The _ -> "the" | Abstract _ -> "abstract"
-      | Alias _ -> "alias" | Literal _ -> "literal" | With _ -> "with" | Bind _ -> "bind"
-      | Pure _ -> "pure" | Notated _ -> "notated" | Hole -> "hole"
-    end
-  | P q ->
-    begin match s.of_pat q with
-      | Var _ -> "var" | Wildcard -> "wildcard" | Tuple _ -> "tuple" | Record _ -> "record" | Variant _ -> "variant"
-      | Roll _ -> "roll" | Unfold _ -> "unfold" | The _ -> "the" | Or _ -> "or" | As _ -> "as" | Literal _ -> "literal"
-    end
-  | T _ -> "type"
-  | Entry _ -> "entry"
-  | Rest _ -> "rest"
-  | Clause _ -> "clause"
-  | Binding _ -> "binding"
-  | Bound _ -> "bound"
-  | Declaration _ -> "declaration"
-  | Acc _ -> "accumulator"
+  let comment =
+    match node with
+    | E x when comments ->
+      Option.fold ~none:[] ~some:(fun c -> List.map (fun line -> Text ("; " ^ line ^ "\n")) (String.split_on_char '\n' c))
+        (s.comment_of x)
+    | _ -> []
+  in
+  comment @ List.concat_map (function
+      | Write t -> [Text t]
+      | Child (i, place) ->
+        let child = children.(i) in
+        if in_parentheses place child then [Text "("; Part child; Text ")"] else [Part child])
+    (Lazy.force c.syntax)
 
 (* Holes, and wildcards, which are what's missing from a pattern *)
 let is_hole s = function
@@ -417,7 +486,7 @@ let hole node = is_hole untyped node
 (* Constructs that bind names for what follows them, a line each, ending in
    `in`: lets, binds, abstract types and aliases. Their first child is the
    line, and their second, what follows. *)
-let chained s node = List.mem (form s node) ["let"; "bind"; "abstract"; "alias"]
+let chained s node = (construct s node).lines = Chain
 
 let rec find s node = function
   | [] -> Some node
@@ -467,112 +536,21 @@ let print_spans_at ?comments root path =
   print_spans ~sugared:(sugared root path) ?comments untyped (get untyped root path)
 let print_at ?comments root path = fst (print_spans_at ?comments root path)
 
-(* A node with new children, which must be the kinds of node it can hold, and
-the location [loc], if it has one *)
-let rebuild_at (type a l) (loc : l) (node : (a Expr.untyped, a Pat.untyped) node)
-    (children : (l Expr.untyped, l Pat.untyped) node list) : (l Expr.untyped, l Pat.untyped) node =
-  let bad () = invalid_arg "rebuild" in
-  let e = function E x -> x | _ -> bad () in
-  let p = function P x -> x | _ -> bad () in
-  let entries get cs = List.map (function Entry (name, x) -> name, get x | _ -> bad ()) cs in
-  match node, children with
-  | E x, cs ->
-    let shape : (l Expr.untyped, l Pat.untyped) Expr.t =
-      match x.expr, cs with
-      | Tuple _, cs -> Tuple (List.map e cs)
-      | Record _, cs ->
-        let cs, rest =
-          match List.rev cs with
-          | Rest (Some r) :: rest -> List.rev rest, Some (e r)
-          | _ -> cs, None
-        in
-        Record {fields = entries e cs; rest}
-      | Field (_, name), [l] -> Field (e l, name)
-      | Variant (tag, _), [] -> Variant (tag, None)
-      | Variant (tag, _), [x] -> Variant (tag, Some (e x))
-      | Match _, l :: cs ->
-        Match (e l, List.map (function Clause (q, b) -> q, b | _ -> bad ()) cs)
-      | Function _, cs ->
-        begin match List.rev cs with
-          | E body :: (_ :: _ as params) -> Function {params = List.rev_map p params; body}
-          | _ -> bad ()
-        end
-      | Apply _, f :: (_ :: _ as args) -> Apply {f = e f; args = List.map e args}
-      | Let _, [Binding (pat, defn); body] -> Let {pat; defn; body = e body}
-      | Roll _, [r] -> Roll (e r)
-      | Recur r, P root :: E input :: cs ->
-        begin match List.rev cs with
-          | E body :: accs ->
-            let accs = List.rev_map (function Acc (q, init) -> q, init | _ -> bad ()) accs in
-            Recur {name = r.name; root; input; accs; body}
-          | _ -> bad ()
-        end
-      | Forget _, [r] -> Forget (e r)
-      | Fold _, [r] -> Fold (e r)
-      | Corecur r, cs ->
-        begin match List.rev cs with
-          | E body :: seeds ->
-            let seeds = List.rev_map (function Acc (q, init) -> q, init | _ -> bad ()) seeds in
-            Corecur {name = r.name; seeds; body}
-          | _ -> bad ()
-        end
-      | Finished _, [r] -> Finished (e r)
-      | The _, [T ann; r] -> The (ann, e r)
-      | Notated (_, notation), [r] -> Notated (e r, notation)
-      | With _, [builder; body] -> With {builder = e builder; body = e body}
-      | Bind _, [Bound (pat, defn); body] -> Bind {pat; defn; body = e body}
-      | Pure _, [r] -> Pure (e r)
-      | Abstract _, [Declaration (name, None); body] -> Abstract (name, e body)
-      | Alias _, [Declaration (name, Some ann); body] -> Alias (name, ann, e body)
-      | Var name, [] -> Var name
-      | Import hash, [] -> Import hash
-      | Literal n, [] -> Literal n
-      | Hole, [] -> Hole
-      | _ -> bad ()
-    in
-    E {expr = shape; loc; comment = x.comment}
-  | P x, cs ->
-    let shape : l Pat.untyped Pat.t =
-      match x.pat, cs with
-      | Tuple _, cs -> Tuple (List.map p cs)
-      | Record _, cs ->
-        let cs, rest =
-          match List.rev cs with
-          | Rest None :: rest -> List.rev rest, true
-          | _ -> cs, false
-        in
-        Record {fields = entries p cs; rest}
-      | Variant (tag, _), [] -> Variant (tag, None)
-      | Variant (tag, _), [q] -> Variant (tag, Some (p q))
-      | Roll _, [r] -> Roll (p r)
-      | Unfold _, [r] -> Unfold (p r)
-      | The _, [T ann; r] -> The (ann, p r)
-      | Or _, [l; r] -> Or (p l, p r)
-      | As (_, name), [l] -> As (p l, name)
-      | Var name, [] -> Var name
-      | Wildcard, [] -> Wildcard
-      | Literal n, [] -> Literal n
-      | _ -> bad ()
-    in
-    P {pat = shape; loc}
-  | T ann, [] -> T ann
-  | Entry (name, _), [x] -> Entry (name, x)
-  | Rest (Some _), [x] -> Rest (Some x)
-  | Rest None, [] -> Rest None
-  | Clause _, [P q; E b] -> Clause (q, b)
-  | Binding _, [P q; E d] -> Binding (q, d)
-  | Bound _, [P q; E d] -> Bound (q, d)
-  | Declaration (name, None), [] -> Declaration (name, None)
-  | Declaration (name, Some _), [T ann] -> Declaration (name, Some ann)
-  | Acc _, [P q; E init] -> Acc (q, init)
-  | _ -> bad ()
+(* [node] with new children, which must be the kinds of node it can hold,
+   and the id [id], if it has one *)
+let rebuild_with id (node : tree) children : tree =
+  match node, (construct untyped node).rebuild children with
+  | E x, Expr_shape expr -> E {x with expr; loc = id}
+  | P x, Pat_shape pat -> P {pat; loc = id}
+  | _, Wrapper node -> node
+  | _ -> invalid_arg "rebuild"
 
 (* A copy of [node], with new ids *)
-let rec renumber (node : tree) = rebuild_at (new_id ()) node (List.map renumber (children untyped node))
+let rec renumber (node : tree) = rebuild_with (new_id ()) node (List.map renumber (children untyped node))
 
 (* [node] with new children, keeping its id *)
 let rebuild (node : tree) (children : tree list) : tree =
-  rebuild_at (match node with E e -> e.loc | P p -> p.loc | _ -> 0) node children
+  rebuild_with (match node with E e -> e.loc | P p -> p.loc | _ -> 0) node children
 
 (* Each expression and pattern in a program, by id, and where it is *)
 type tree_index = {paths : (id, path) Hashtbl.t; nodes : (id, tree) Hashtbl.t}
@@ -2507,11 +2485,14 @@ let blocks = kept_with_expressions ()
 
 let rec is_block node =
   blocks (fun node ->
-      match node, form typed node with
-      | E (e : _ Type.expr), _ when e.comment <> None -> true
-      | _, ("let" | "bind" | "abstract" | "alias" | "recur") -> true
-      | _, "match" -> List.length (children typed node) > 2 || List.exists is_block (children typed node)
-      | _ -> List.exists is_block (children typed node))
+      match node with
+      | E (e : _ Type.expr) when e.comment <> None -> true
+      | _ ->
+        let c = construct typed node in
+        match c.lines with
+        | Chain | Body -> true
+        | Clauses -> List.length c.children > 2 || List.exists is_block c.children
+        | Inline | Items -> List.exists is_block c.children)
     node
 
 (* Where a block's lines break. Keywords like `in` and `->` end a line, and
@@ -2523,15 +2504,15 @@ let rec is_block node =
 type break = Ends_line of {indented : bool} | Starts_line of {indented : bool}
 
 let line_break node i child =
-  let last = i = List.length (children typed node) - 1 in
+  let c = construct typed node in
+  let last = i = List.length c.children - 1 in
   let when_ cond break = if cond then Some break else None in
-  match form typed node with
-  | "let" | "bind" | "abstract" | "alias" -> when_ last (Ends_line {indented = false})
-  | "recur" -> when_ last (Ends_line {indented = true})
-  | "match" -> when_ (i > 0) (Starts_line {indented = true})
-  | "record" | "tuple" -> when_ (i > 0) (Starts_line {indented = false})
-  (* Other blocks can start on the same line, and break within *)
-  | _ -> when_ (last && chained typed child) (Ends_line {indented = true})
+  match c.lines with
+  | Chain -> when_ last (Ends_line {indented = false})
+  | Body -> when_ last (Ends_line {indented = true})
+  | Clauses -> when_ (i > 0) (Starts_line {indented = true})
+  | Items -> when_ (i > 0) (Starts_line {indented = false})
+  | Inline -> when_ (last && chained typed child) (Ends_line {indented = true})
 
 (* Whether a node is drawn ending with a line of its own, so what's after it
    starts a line: a block whose lines break, or that ends with one that does.
@@ -2547,10 +2528,10 @@ let rec ends_block node =
     node
 
 let closing_break node =
-  match form typed node with
-  | "match" -> Some (Starts_line {indented = true})
-  | "record" | "tuple" -> Some (Starts_line {indented = false})
-  | _ -> None
+  match (construct typed node).lines with
+  | Clauses -> Some (Starts_line {indented = true})
+  | Items -> Some (Starts_line {indented = false})
+  | Inline | Chain | Body -> None
 
 let text s = (doc##createTextNode (Js.string s) :> Dom.node Js.t)
 
