@@ -18,7 +18,8 @@
       }
     }
     body { margin: 0; background: var(--bg); color: var(--fg);
-           font: 15px/1.6 ui-monospace, Menlo, Consolas, monospace; }
+           font: 15px/1.6 system-ui, sans-serif; }
+    pre, code { font: inherit; }
     /* The programs saved, down the side, and the one open beside them, or
        with too little room for that, the programs above it */
     body { display: flex; align-items: flex-start; }
@@ -127,15 +128,14 @@
     .group.block > :is(.item + .item, .close) { display: block; }
     /* A value still being found: dots, from one to three and round again */
     .pending::after { content: "..."; display: inline-block; vertical-align: bottom;
-                      overflow: hidden; width: 3ch; animation: dots 1.2s steps(3, end) infinite; }
+                      overflow: hidden; width: 3ch; font-family: ui-monospace, monospace; animation: dots 1.2s steps(3, end) infinite; }
     @keyframes dots { from { width: 1ch; } to { width: 4ch; } }
     @media (prefers-reduced-motion: reduce) { .pending::after { animation: none; } }
     /* A function returned, called right after the call that returned it */
     .value .value { margin-left: 0; }
     /* A document: beside the program, on its line, with its blocks run
        together, and when it's picked, laid out whole under the program */
-    .doc { font-family: system-ui, sans-serif; color: var(--fg); }
-    .doc code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.9em; }
+    .doc { color: var(--fg); }
     .doc a { color: var(--mark); }
     .value .doc { display: inline; }
     .value .doc :is(p, h1, h2, h3, h4, h5, h6, ul, li, pre) { display: inline; margin: 0; padding: 0;
@@ -187,14 +187,13 @@
     .node.selected.with-cursor.comment > span { background: var(--select-also); }
     /* Where rows are inserted, before and after the selected ones: lines
        above and below them, or bars on either side */
-    :is(.mark-above, .mark-start, .mark-end) { position: relative; }
+    :is(.mark-above, .mark-below, .mark-start, .mark-end) { position: relative; }
     :is(.mark-above, .mark-start)::before, .mark-end::after, .mark-below::after {
       content: ""; background: var(--mark); border-radius: 1px; pointer-events: none; z-index: 1; }
     .mark-above::before { position: absolute; left: 0; right: 0; top: -1px; height: 2px; }
     .mark-start::before { position: absolute; left: -2px; top: 0; bottom: 0; width: 2px; }
     .mark-end::after { position: absolute; left: 100%; top: 0; bottom: 0; width: 2px; }
-    /* Over what's picked out on the lines either side of it */
-    .mark-below::after { display: block; position: relative; height: 2px; margin: -1px 0 -1px calc(-1 * var(--wrap)); }
+    .mark-below::after { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; }
     /* A comment, on a line before what it's on */
     .comment { color: var(--dim); font-style: italic; }
     .error { text-decoration: underline wavy var(--error); text-underline-offset: 3px; }
@@ -207,7 +206,7 @@
                border-left: 2px solid var(--error); border-radius: 0 3px 3px 0;
                background: var(--error-bg); color: var(--error); font-size: 13px;
                white-space: pre-wrap; }
-    .form-hole, .form-wildcard { background: var(--hole); padding: 0 2px; }
+    .form-hole { background: var(--hole); padding: 0 2px; }
     .indent { padding-left: 2ch; }
     .problem.indent { margin-left: 2ch; padding-left: 8px; }
     .problem.warning { border-left-color: var(--warning); background: var(--warning-bg); color: var(--warning); }

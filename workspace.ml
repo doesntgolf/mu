@@ -2512,9 +2512,13 @@ let line_break node i child =
   match c.lines with
   | Chain -> when_ last (Ends_line {indented = false})
   | Body -> when_ last (Ends_line {indented = true})
-  | Clauses -> when_ (i > 0) (Starts_line {indented = true})
-  | Items -> when_ (i > 0) (Starts_line {indented = false})
-  | Inline -> when_ (last && chained typed child) (Ends_line {indented = true})
+  (* After the scrutinee and the opening bracket, and each comma *)
+  | Clauses -> when_ (i > 0) (Ends_line {indented = true})
+  | Items -> Some (Ends_line {indented = true})
+  (* A chain, or a match that's a block, starts a line of its own *)
+  | Inline ->
+    let starts_lines = chained typed child || ((construct typed child).lines = Clauses && is_block child) in
+    when_ (last && starts_lines) (Ends_line {indented = true})
 
 (* Whether a node is drawn ending with a line of its own, so what's after it
    starts a line: a block whose lines break, or that ends with one that does.
@@ -2531,8 +2535,7 @@ let rec ends_block node =
 
 let closing_break node =
   match (construct typed node).lines with
-  | Clauses -> Some (Starts_line {indented = true})
-  | Items -> Some (Starts_line {indented = false})
+  | Clauses | Items -> Some (Starts_line {indented = false})
   | Inline | Chain | Body -> None
 
 let text s = (doc##createTextNode (Js.string s) :> Dom.node Js.t)
@@ -2566,7 +2569,24 @@ let arrows s =
   go 0;
   Buffer.contents buf
 
-let code s = text (arrows s)
+(* Code as it's shown, with its keywords in bold *)
+let code s =
+  let frag = doc##createDocumentFragment in
+  let add i j = if j > i then Dom.appendChild frag (text (arrows (String.sub s i (j - i)))) in
+  let last =
+    List.fold_left (fun i l ->
+        if not (match l.kind with Token t -> keyword t | _ -> false) then i
+        else begin
+          add i l.start;
+          let b = Dom_html.createB doc in
+          Dom.appendChild b (text (String.sub s l.start (l.stop - l.start)));
+          Dom.appendChild frag b;
+          l.stop
+        end)
+      0 (lex s)
+  in
+  add last (String.length s);
+  (frag :> Dom.node Js.t)
 
 let trim_end s =
   let n = ref (String.length s) in
@@ -3207,9 +3227,11 @@ type drawing = {
   last : bool; (* a chain's last expression *)
   item : bool; (* an item of a list across a line *)
   comment_drawn : bool; (* the comment on its first child drawn already, before it *)
+  trailing : string option; (* what's after it, like a comma, on the line it ends on *)
 }
 
-let plainly = {sugared = None; keywords = None; down = false; last = false; item = false; comment_drawn = false}
+let plainly = {sugared = None; keywords = None; down = false; last = false; item = false; comment_drawn = false;
+               trailing = None}
 
 type row_kind = [`Down | `Across | `Last]
 
@@ -3217,15 +3239,22 @@ type item = Problem of string | Warning of string | Slot_of of {call : bool; dep
 
 (* Which node an element's drawn for: one with an id, or a part of it,
    [below] it, like a let's binding, which has none of its own *)
-type at = {node : id; below : path}
+type at = {node : id; up : int; below : path}
+
+(* Where what an element's drawn for is, given where each id is *)
+let path_at (index : tree_index) at =
+  Option.map (fun path -> List.take (List.length path - at.up) path @ at.below) (Hashtbl.find_opt index.paths at.node)
 
 let set_at (el : Dom_html.element Js.t) (at : at) = Js.Unsafe.set el "muAt" (Js.Unsafe.inject at)
 
-(* What's [i]th within what's drawn for [at], as [child] *)
+(* What's [i]th within what's drawn for [at], as [child]. A row without an
+   id of its own is found by its first part's, so it can be moved. *)
 let at_child at i (child : checked) =
   match child with
-  | E e -> {node = e.loc; below = []}
-  | P p -> {node = p.loc; below = []}
+  | E e -> {node = e.loc; up = 0; below = []}
+  | P p -> {node = p.loc; up = 0; below = []}
+  | Entry (_, (E {loc; _} | P {loc; _})) | Rest (Some (E {loc; _} | P {loc; _})) -> {node = loc; up = 1; below = []}
+  | Clause (q, _) | Binding (q, _) | Bound (q, _) | Acc (q, _) -> {node = q.loc; up = 1; below = []}
   | _ -> {at with below = at.below @ [i]}
 
 (* What a node was drawn as, kept so that if it's drawn again from the same
@@ -3847,8 +3876,7 @@ let comment_part st ctx path (node : checked) : Dom_html.element Js.t option =
 (* Where the node an element's drawn for is in the program open *)
 let path_of st (el : Dom_html.element Js.t) =
   let at : at Js.Optdef.t = Js.Unsafe.get el "muAt" in
-  Option.bind (Js.Optdef.to_option at) (fun at ->
-      Option.map (fun path -> path @ at.below) (Hashtbl.find_opt (index_tree (root st)).paths at.node))
+  Option.bind (Js.Optdef.to_option at) (path_at (index_tree (root st)))
 
 (* Clicking a node's element selects the node, and double-clicking it
    replaces it *)
@@ -4047,7 +4075,7 @@ let rec render st ctx ~report how at path (node : checked) (unchecked : tree) : 
         new_line ?lead indent
       | Some (Starts_line {indented = indent}) ->
         new_line ?lead indent;
-        Dom.appendChild !line (code (String.trim gap ^ " "))
+        Dom.appendChild !line (code (String.trim gap))
       | None ->
         let gap = if !after_block then trim_start gap else gap in
         if gap <> "" then begin resume (); Dom.appendChild !line (code gap) end;
@@ -4055,6 +4083,7 @@ let rec render st ctx ~report how at path (node : checked) (unchecked : tree) : 
            one, both where they'd be drawn anyway *)
         if lead <> None then new_line ?lead (!line != (el :> Dom.node Js.t) && !indented)
     in
+    let passed_on = ref false in
     if chained typed node then begin
       (* Its rows, by path: the first child of each construct in it, with
          the construct's keywords, and then the second child of the last *)
@@ -4072,8 +4101,8 @@ let rec render st ctx ~report how at path (node : checked) (unchecked : tree) : 
           let p = path @ rel and last = keywords = None in
           let link = List.take (List.length rel - 1) rel in
           let child = get typed node rel and unchecked_child = get untyped unchecked rel in
-          let link_at = match get typed node link with E e -> {node = e.loc; below = []} | _ -> at in
-          let child_at = if last then at_child link_at 1 child else {link_at with below = [0]} in
+          let link_at = match get typed node link with E e -> {node = e.loc; up = 0; below = []} | _ -> at in
+          let child_at = at_child link_at (if last then 1 else 0) child in
           if i > 0 && not last then
             told := !told @ List.filter_map (fun (q, message) -> if q = path @ link then Some message else None) ctx.problems;
           (* The comment on the rest of the chain is its first row's, and
@@ -4089,7 +4118,8 @@ let rec render st ctx ~report how at path (node : checked) (unchecked : tree) : 
           if i = 0 then pending := [];
           new_line ?lead false;
           if i = 0 then pending := held;
-          let how = {plainly with sugared = Some false; keywords; down = true; last} in
+          let trailing = if last && ends_block child then (passed_on := true; how.trailing) else None in
+          let how = {plainly with sugared = Some false; keywords; down = true; last; trailing} in
           Dom.appendChild !line (draw_part st ctx ~report how child_at p child unchecked_child);
           if typed_after st p then begin
             ctx.placed <- true;
@@ -4117,13 +4147,24 @@ let rec render st ctx ~report how at path (node : checked) (unchecked : tree) : 
       let drawn = match how.keywords with Some (before, after) -> Text before :: drawn @ [Text after] | None -> drawn in
       let drawn = parenthesized st path drawn in
       let unchecked_parts = Array.of_list (children untyped unchecked) in
-      ignore (List.fold_left (fun i -> function
-          | Text t -> Buffer.add_string gap t; i
-          | Part child ->
+      let rec go i = function
+        | [] -> ()
+        | Text t :: rest -> Buffer.add_string gap t; go i rest
+        | Part child :: rest ->
             let g = take () in
-            (* Space after an opening bracket, to line up with the separators *)
-            let g = if i = 0 && bracketed && String.trim g <> "" then String.trim g ^ " " else g in
             let p = path @ [i] in
+            (* What separates it from the next, like a comma, goes after its
+               closing bracket, if it ends with one on a line of its own, as
+               does what's after this node, if it ends with it *)
+            let trailing, rest =
+              match rest with
+              | Text t :: (Part _ :: _ as rest) when block && ends_block child && not (typed_after st p) ->
+                Some (trim_end t), rest
+              | [] when how.trailing <> None && ends_block child && not (typed_after st p) ->
+                passed_on := true;
+                how.trailing, rest
+              | _ -> None, rest
+            in
             (* A comment goes before the separator of a line it starts, and
                before the value shown beside the line it's on. An entry's or
                item's value's comment goes before it, and the name with it. *)
@@ -4134,7 +4175,7 @@ let rec render st ctx ~report how at path (node : checked) (unchecked : tree) : 
               | _ -> comment_part st ctx p child, false
             in
             let child_at = at_child at i child in
-            Option.iter (fun el -> if chained typed child then set_at el {child_at with below = [0]}) lead;
+            Option.iter (fun el -> if chained typed child then set_at el {child_at with up = 0; below = [0]}) lead;
             put ?lead g (List.nth breaks i);
             let down = match child with Binding _ | Bound _ | Declaration _ -> true | Acc _ -> false | _ -> block in
             resume ();
@@ -4145,7 +4186,7 @@ let rec render st ctx ~report how at path (node : checked) (unchecked : tree) : 
               | "fun" -> i < List.length (children typed node) - 1
               | _ -> false
             in
-            let how = {plainly with sugared = Some (shows_sugar typed node i); down; item; comment_drawn} in
+            let how = {plainly with sugared = Some (shows_sugar typed node i); down; item; comment_drawn; trailing} in
             Dom.appendChild !line (draw_part st ctx ~report how child_at p child unchecked_parts.(i));
             (* What's being typed after what it ends *)
             if typed_after st p then begin
@@ -4153,9 +4194,10 @@ let rec render st ctx ~report how at path (node : checked) (unchecked : tree) : 
               Dom.appendChild !line (text " ");
               Dom.appendChild !line st.typing
             end;
-            after_block := ends_block child;
-            i + 1)
-          0 drawn);
+            after_block := ends_block child && trailing = None;
+            go (i + 1) rest
+      in
+      go 0 drawn;
       let g = take () in
       if bracketed then put (String.trim g) (closing_break node) else put g None;
     end;
@@ -4168,6 +4210,7 @@ let rec render st ctx ~report how at path (node : checked) (unchecked : tree) : 
           Dom.appendChild span (text (" using " ^ String.concat "." (name :: fields)));
           Dom.appendChild !line span)
         (inferred st path node);
+    if not !passed_on then Option.iter (fun t -> Dom.appendChild !line (code t)) how.trailing;
     (* A block's last line ends with it *)
     if block then flush ();
     (el :> Dom.node Js.t)
@@ -4429,8 +4472,7 @@ let comments_index = index ()
 let collect ctx (index : tree_index) (editor : Dom_html.element Js.t) =
   let path_of (el : Dom_html.element Js.t) =
     let at : at Js.Optdef.t = Js.Unsafe.get el "muAt" in
-    Option.bind (Js.Optdef.to_option at) (fun at ->
-        Option.map (fun path -> path @ at.below) (Hashtbl.find_opt index.paths at.node))
+    Option.bind (Js.Optdef.to_option at) (path_at index)
   in
   let each selector f =
     let found = editor##querySelectorAll (Js.string selector) in
@@ -4495,7 +4537,9 @@ let draw_row_marks ctx =
         Js.Opt.iter (Js.Unsafe.meth_call first "closest" [|Js.Unsafe.inject (Js.string ".line")|])
           (fun line -> mark line "mark-above")
     end;
-    if kind <> `Last then mark last "mark-below"
+    if kind <> `Last then
+      Js.Opt.iter (Js.Unsafe.meth_call last "closest" [|Js.Unsafe.inject (Js.string ".line")|])
+        (fun line -> mark line "mark-below")
   | _ -> ()
 
 (* The completions matching what's typed in place of a node, as a menu under
@@ -5050,7 +5094,7 @@ and draw_whole st = timed "draw" @@ fun () ->
              slot_lines = Paths.create 64; slot_shown = Paths.create 64; slot_parts = Paths.create 64;
              node_elements = Paths.create 256; merged = []} in
   let comment = comment_part st ctx [] root in
-  let at = {node = program.loc; below = []} in
+  let at = {node = program.loc; up = 0; below = []} in
   if chained typed root then Option.iter (fun el -> set_at el {at with below = [0]}) comment;
   Option.iter (Dom.appendChild editor) comment;
   (* The program's first line, which its other lines are within *)
