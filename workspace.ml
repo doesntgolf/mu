@@ -41,12 +41,16 @@ let ( let* ) = Option.bind
 
 type path = int list
 
+(* Paths compared as what they are, which is quicker than comparing them
+   as any value *)
+let same_path = List.equal Int.equal
+
 (* Tables by path. The standard hash only sees a list's first few items,
    which deep paths share, like those down a long chain of lets, so it's
    of the whole path. *)
 module Paths = Hashtbl.Make (struct
     type t = path
-    let equal = ( = )
+    let equal = same_path
     let hash path = List.fold_left (fun h i -> (h * 31) + i) 17 path land max_int
   end)
 
@@ -2717,8 +2721,17 @@ let rec type_layout depth path (e : id Type.expr) =
    slot outside any function is shown together with those within it, so a
    type variable has the same name in each. A type that's an error isn't
    shown, and nor are the [hidden] slots', which have none, so a variable
-   that appears once in those shown is shown as one. *)
-let type_items ?(hidden = []) program =
+   that appears once in those shown is shown as one. They're kept, and
+   found again only once the program or the slots hidden aren't those
+   they were found for. *)
+let type_items =
+  let last = ref None in
+  fun ?(hidden = []) program ->
+  match !last with
+  | Some (p, h, items) when p == program && List.equal same_path h hidden -> items
+  | _ ->
+  let hidden_set = Paths.create 64 in
+  List.iter (fun path -> Paths.replace hidden_set path ()) hidden;
   let rec groups = function
     | [] -> []
     | slot :: rest ->
@@ -2726,7 +2739,7 @@ let type_items ?(hidden = []) program =
       (slot :: inner) :: groups (List.drop (List.length inner) rest)
   in
   let show group =
-    let shown_at path ty = not (List.mem path hidden || Type.is_error (Type.prune ty)) in
+    let shown_at path ty = not (Paths.mem hidden_set path || Type.is_error (Type.prune ty)) in
     let tys = List.concat_map (fun ((path, _), bound) ->
         List.filter_map (fun (_, ty) -> if shown_at path ty then Some ty else None) bound) group in
     (* On one line, with its groups, which are drawn a line to each item if
@@ -2742,7 +2755,9 @@ let type_items ?(hidden = []) program =
         path, (depth, List.filter_map each bound))
       group
   in
-  List.concat_map show (groups (type_layout 0 [] program))
+  let items = List.concat_map show (groups (type_layout 0 [] program)) in
+  last := Some (program, hidden, items);
+  items
 
 (* Pieces of text one after another, where those shown are each a part,
    numbered in order, and the whole is one too. One shown alone is itself. *)
@@ -2861,10 +2876,10 @@ let splice s part (a, b) c =
   let shift x = if x >= b then x + n - (b - a) else x in
   let inner l = List.map (fun (p, x) -> part @ p, x) l in
   {text = String.sub s.text 0 a ^ c.text ^ String.sub s.text b (String.length s.text - b);
-   parts = List.filter_map (fun (p, (x, y)) -> if p = part then None else Some (p, (shift x, shift y))) s.parts
+   parts = List.filter_map (fun (p, (x, y)) -> if same_path p part then None else Some (p, (shift x, shift y))) s.parts
            @ List.map (fun (p, (x, y)) -> part @ p, (x + a, y + a)) c.parts;
    docs = s.docs @ inner c.docs;
-   fns = List.filter (fun (p, _) -> p <> part) s.fns @ inner c.fns;
+   fns = List.filter (fun (p, _) -> not (same_path p part)) s.fns @ inner c.fns;
    groups = s.groups @ List.map (fun p -> part @ p) c.groups}
 
 (* [s] with each function in it shown with its inputs, and then what it
@@ -2872,10 +2887,15 @@ let splice s part (a, b) c =
    it would, and in turn, the functions in that *)
 let rec called ev s =
   let pending = ev.rest <> None in
+  let span s part = List.find_map (fun (p, span) -> if same_path p part then Some span else None) s.parts in
   (* From the last, so where those before are stays the same *)
-  let fns = List.sort (fun (p, _) (q, _) -> compare (List.assoc_opt q s.parts) (List.assoc_opt p s.parts)) s.fns in
+  let fns =
+    List.map (fun (part, fn) -> Option.value (span s part) ~default:(-1, -1), (part, fn)) s.fns
+    |> List.stable_sort (fun ((a, b), _) ((c, d), _) -> if a <> c then Int.compare c a else Int.compare d b)
+    |> List.map snd
+  in
   List.fold_left (fun s (part, (fn : fn)) ->
-      match List.assoc_opt part s.parts with
+      match span s part with
       | None -> s
       | Some span ->
         let returned, r =
@@ -3338,7 +3358,6 @@ type drawn = {
   was_cursor : path;
   found_problems : (path * string) list;
   was_tab : tab;
-  was_arguments : (string list * arguments) option;
   was_picked : (path * int list) option;
   plain : bool; (* with nothing being typed, nor a menu *)
   (* Where the text typed was, and the parentheses typed and not closed *)
@@ -3778,6 +3797,19 @@ let draw_shown st ctx path (el : Dom_html.element Js.t) s =
   Paths.replace ctx.slot_parts path ([] :: List.map fst drawn)
 
 
+(* Whether two shown are the same, with their functions' types the same
+   ones, rather than equal, since comparing types could go on and on *)
+let same_shown (a : shown) (b : shown) =
+  a.text = b.text && a.parts = b.parts && a.docs = b.docs && a.groups = b.groups
+  && List.equal (fun (p, (f : fn)) (q, (g : fn)) ->
+      p = q && f.key = g.key && f.ty == g.ty && f.arity = g.arity && f.returned = g.returned
+      && match f.site, g.site with
+      | Call_at x, Call_at y -> same_path x y
+      | Within (x, s), Within (y, t) -> same_path x y && s == t
+      | Outside s, Outside t -> s == t
+      | _ -> false)
+    a.fns b.fns
+
 let fill_slot st ctx ev path {outer; showing = el} =
   let pending = ev.rest <> None in
   let value path =
@@ -3824,7 +3856,16 @@ let fill_slot st ctx ev path {outer; showing = el} =
         (if shown.text = "" then shown else concat [`Shown shown; `Text " = "]), "evaluating", "value pending"
       | None, _ -> combined types [], "", "value"
   in
-  let display, _ = display_of shown in
+  (* Laid out again only if it's changed since it was last *)
+  let display =
+    let kept : (shown * display list) Js.Optdef.t = Js.Unsafe.get el "muDisplay" in
+    match Js.Optdef.to_option kept with
+    | Some (before, display) when same_shown before shown -> display
+    | _ ->
+      let display, _ = display_of shown in
+      Js.Unsafe.set el "muDisplay" (shown, display);
+      display
+  in
   el##.className := Js.string name;
   outer##.classList##add (Js.string "slot");
   el##.title := Js.string (arrows tooltip);
@@ -4453,6 +4494,15 @@ let rec continue_later st ev =
         if ev.rest <> None then continue_later st ev
       | _ -> ())
 
+(* Whether slots are the same, with their functions' types the same ones *)
+let same_slots =
+  List.equal (fun (p, (s, n)) (q, (t, m)) ->
+      same_path p q && n = m
+      && match s, t with
+      | Value, Value -> true
+      | Call c, Call c' -> c.key = c'.key && Option.equal same_path c.returns c'.returns && c.ty == c'.ty && c.arity = c'.arity
+      | _ -> false)
+
 (* Checks the program and starts evaluating it, if it's changed. Its first
    slice runs now, so values found quickly are drawn straight away. *)
 let analyse st = timed "analyse" @@ fun () ->
@@ -4532,9 +4582,18 @@ let comments_index = index ()
    the comments on chains' rows, and the slots, with the values beside the
    line each is on, by path *)
 let collect ctx (index : tree_index) (editor : Dom_html.element Js.t) =
+  (* An element's path is kept on it, with the index and place it's of, so
+     an element drawn before isn't found again while they're the same *)
   let path_of (el : Dom_html.element Js.t) =
     let at : at Js.Optdef.t = Js.Unsafe.get el "muAt" in
-    Option.bind (Js.Optdef.to_option at) (path_at index)
+    let kept : (tree_index * at * path option) Js.Optdef.t = Js.Unsafe.get el "muPath" in
+    Js.Optdef.case at (fun () -> None) (fun at ->
+        match Js.Optdef.to_option kept with
+        | Some (i, a, path) when i == index && a == at -> path
+        | _ ->
+          let path = path_at index at in
+          Js.Unsafe.set el "muPath" (index, at, path);
+          path)
   in
   let each selector f =
     let found = editor##querySelectorAll (Js.string selector) in
@@ -5115,20 +5174,44 @@ and draw_now st =
     | Some node -> inferred st path node <> None
     | None -> false
   in
+  let unchanged (d : drawn) a =
+    a == d.analysed && a.of_doc == st.doc && a.evaluation.problems == d.found_problems
+    && d.plain && (match st.mode with Replacing _ | Choosing _ -> false | _ -> true)
+    && (picked st) = d.was_picked && !tab = d.was_tab
+    && not (decorated d d.was_cursor) && not (decorated d st.cursor)
+  in
   match !last_drawn, !analysis with
-  | Some d, Some a
-    when a == d.analysed && a.of_doc == st.doc && not !arguments_stale && a.evaluation.problems == d.found_problems
-         && d.plain && (match st.mode with Replacing _ | Choosing _ -> false | _ -> true) && st.arguments == d.was_arguments
-         && (picked st) = d.was_picked && !tab = d.was_tab
-         && not (decorated d d.was_cursor) && not (decorated d st.cursor) ->
-    timed "draw selection" (fun () -> draw_selection st d)
+  | Some d, Some a when unchanged d a && not !arguments_stale -> timed "draw selection" (fun () -> draw_selection st d)
+  (* With only the arguments typed in changed, if the program evaluated
+     with them has the same slots, only what's in them is drawn again *)
+  | Some d, Some a when unchanged d a ->
+    let a = analyse st in
+    if same_slots a.evaluation.slots d.ctx.evaluation.slots && a.evaluation.problems = d.found_problems
+    then timed "draw slots" (fun () -> draw_slots st d a)
+    else draw_whole st
   | _ -> draw_whole st
 
+and draw_slots st d a =
+  Option.iter Dom_html.clearTimeout !typing_pause;
+  typing_pause := None;
+  let ev = a.evaluation in
+  (* Of the same program, with the same slots hidden *)
+  ev.types <- d.ctx.evaluation.types;
+  let ctx = {d.ctx with evaluation = ev} in
+  let focused = focused_arguments () in
+  List.iter (fun (path, view) -> fill_slot st ctx ev path view) ctx.slot_views;
+  if !tab = Value_tab then draw_result st a;
+  refocus focused;
+  draw_selection st {d with analysed = a; ctx; found_problems = ev.problems}
+
+(* What's drawn again with the selection includes what can be chosen for
+   arguments, which focusing an input for them, or leaving it, changes *)
 and draw_selection st d =
   let selected = if shows_cursor st then selection st else [] in
   let ctx = {d.ctx with selected} in
   mark_selection st ctx;
   draw_row_marks ctx;
+  !draw_argument_completions st;
   last_drawn := Some {d with ctx; was_cursor = st.cursor};
   (Dom_html.getElementById "output")##.textContent :=
     Js.some (Js.string (String.concat "\n" (List.filter (( <> ) "") [prelude_error; st.message])));
@@ -5263,7 +5346,7 @@ and draw_whole st = timed "draw" @@ fun () ->
   draw_result st a;
   draw_row_marks ctx;
   last_drawn := Some {analysed = a; ctx; was_cursor = st.cursor; found_problems = values.problems; was_tab = !tab;
-                      was_arguments = st.arguments; was_picked = (picked st);
+                      was_picked = (picked st);
                       plain = (match st.mode with Replacing _ | Choosing _ -> false | _ -> true);
                       was_typed = Option.map (fun r -> placement r, r.grouped) (replacing st)};
   draw_menu st editor;
