@@ -2768,12 +2768,12 @@ let rec type_layout depth path (e : id Type.expr) =
    shown, and nor are the [hidden] slots', which have none, so a variable
    that appears once in those shown is shown as one. They're kept, and
    found again only once the program or the slots hidden aren't those
-   they were found for. *)
+   they were found for, a group a step, which are given to [k]. *)
 let type_items =
   let last = ref None in
-  fun ?(hidden = []) program ->
+  fun ?(hidden = []) program k ->
   match !last with
-  | Some (p, h, items) when p == program && List.equal same_path h hidden -> items
+  | Some (p, h, items) when p == program && List.equal same_path h hidden -> k items
   | _ ->
   let hidden_set = Paths.create 64 in
   List.iter (fun path -> Paths.replace hidden_set path ()) hidden;
@@ -2800,9 +2800,14 @@ let type_items =
         path, (depth, List.filter_map each bound))
       group
   in
-  let items = List.concat_map show (groups (type_layout 0 [] program)) in
-  last := Some (program, hidden, items);
-  items
+  let rec go found = function
+    | [] ->
+      let items = List.concat (List.rev found) in
+      last := Some (program, hidden, items);
+      k items
+    | group :: rest -> Runtime.Paused (fun () -> go (show group :: found) rest)
+  in
+  go [] (groups (type_layout 0 [] program))
 
 (* Pieces of text one after another, where those shown are each a part,
    numbered in order, and the whole is one too. One shown alone is itself. *)
@@ -4575,21 +4580,27 @@ let index_of =
     | Some (d, index) when d == doc -> index
     | _ -> let index = index_tree (E doc) in last := Some (doc, index); index
 
-(* Checks [doc], with its evaluation set up to run *)
-let check_program doc = timed "analyse" @@ fun () ->
-  let holes = ref [] in
+(* Checks [doc] a line at a time, and gives [k] what's found, with its
+   evaluation set up to run *)
+let checking doc k =
+  Runtime.Paused (fun () ->
   let index = index_of doc in
+  Paused (fun () ->
   let scope = linked doc in
-  let program, errors =
-    timed "check" (fun () ->
-        check ~vars:scope.vars doc ~holes:(fun id vars _ expected -> holes := (id, (vars, expected)) :: !holes))
+  let holes = ref [] in
+  let rec go = function
+    | Type.Checking rest -> Runtime.Paused (fun () -> go (timed "check" rest))
+    | Checked (program, errors) ->
+      let warnings, problems = List.partition (fun (_, problem) -> is_warning problem) errors in
+      let described problems = placed index (List.map (fun (id, problem) -> id, Type.describe problem) problems) in
+      let evaluate () = timed "evaluation setup" (fun () -> evaluation scope doc index program (List.map fst errors)) in
+      let holes = placed index !holes and problems = described problems in
+      let warnings = described warnings @ placed index (import_warnings doc) in
+      Paused (fun () -> k {of_doc = doc; index; program; holes; problems; warnings; evaluation = evaluate (); evaluate})
   in
-  let warnings, problems = List.partition (fun (_, problem) -> is_warning problem) errors in
-  let described problems = placed index (List.map (fun (id, problem) -> id, Type.describe problem) problems) in
-  let evaluate () = timed "evaluation setup" (fun () -> evaluation scope doc index program (List.map fst errors)) in
-  {of_doc = doc; index; program; holes = placed index !holes; problems = described problems;
-   warnings = described warnings @ placed index (import_warnings doc);
-   evaluation = evaluate (); evaluate}
+  Paused (fun () ->
+      go (timed "check" (fun () ->
+          check_steps ~vars:scope.vars doc ~holes:(fun id vars _ expected -> holes := (id, (vars, expected)) :: !holes))))))
 
 (* Takes away the menus drawn, and the anchors made for them alone, from
    elements that may be drawn again *)
@@ -5347,9 +5358,9 @@ let annotating st ctx (a : analysis) () =
       | None -> ())
     (List.rev ctx.slot_views);
   let hidden = !covered @ ctx.merged @ ev.unshown in
-  Runtime.Paused (fun () ->
   (* The types are named by those shown *)
-  ev.types <- List.map (fun (path, (_, items)) -> path, items) (type_items ~hidden a.program);
+  type_items ~hidden a.program (fun items ->
+  ev.types <- List.map (fun (path, (_, items)) -> path, items) items;
   Paused (filling st ctx ev ctx.slot_views (fun () ->
   (* The document picked beside the program, or that the part picked is in
      or has in it, drawn whole under the program, since beside it there's
@@ -5449,10 +5460,10 @@ let annotate_then st (a : analysis) =
 let analyse st =
   let doc = st.doc in
   start_work (fun () ->
-      let a = check_program doc in
-      analysis := Some a;
-      arguments_stale := false;
-      Paused (fun () -> run a.evaluation; annotate_then st a))
+      checking doc (fun a ->
+          analysis := Some a;
+          arguments_stale := false;
+          Paused (fun () -> run a.evaluation; annotate_then st a)))
 
 (* Evaluates the program again, with the arguments as they are now. If it
    has the same slots, only what's in them is drawn again. *)

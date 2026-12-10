@@ -2028,6 +2028,13 @@ module Type = struct
         let bound = List.filter_map (fun (name, ty) -> bind binds name ty) (!left @ extra) in
         node (Or (q, r)) expected (first problem (fun () -> List.nth_opt bound 0))
 
+    (* What's checked a step at a time: what's left, unless it's done *)
+    type 'a step = Checked of 'a | Checking of (unit -> 'a step)
+
+    let rec finish = function
+      | Checked x -> x
+      | Checking rest -> finish (rest ())
+
     let rec check scope expected (e : _ Expr.untyped) : _ expr =
       let node expr ty problem = mark scope {expr; ty; loc = e.loc; comment = e.comment} problem in
       match e.expr with
@@ -2209,38 +2216,7 @@ module Type = struct
           | None -> node (Finished x) expected (Some (Outside "^"))
         end
 
-      (* p and e are checked a level deeper, so that p's variables are
-         generalized for body. They're known before running if everything e
-         uses is. *)
-      | Let {pat; defn; body} ->
-        let const =
-          List.for_all (fun name -> List.mem name scope.consts)
-            (Expr.free (fun (e : _ Expr.untyped) -> e.expr) (fun (p : _ Pat.untyped) -> p.pat) defn)
-        in
-        incr level;
-        let ty = fresh () and binds = ref [] in
-        let pat = pattern scope binds ty pat in
-        let defn = check scope ty defn in
-        let pat = pmark scope pat (exhaustive [pat]) in
-        decr level;
-        List.iter (fun (_, ty) -> generalize ty) !binds;
-        let body = check (within scope ~const !binds) expected body in
-        node (Let {pat; defn; body}) expected None
-
-      (* body sees t as a new abstract type *)
-      | Abstract (name, body) ->
-        let scope = {scope with types = (name, rigid name (fresh ())) :: scope.types} in
-        node (Abstract (name, check scope expected body)) expected None
-
-      (* body's annotations see T as the annotation, whose variables are
-         generalized like a let's, so each use of T has its own *)
-      | Alias (name, ann, body) ->
-        incr level;
-        let ty = annotation scope e.loc ann in
-        decr level;
-        generalize ty;
-        let scope = {scope with types = (name, ty) :: scope.types} in
-        node (Alias (name, ann, check scope expected body)) expected None
+      | Let _ | Abstract _ | Alias _ -> finish (stepping scope expected e (fun e -> Checked e))
 
       | The (ann, x) ->
         let ty = annotation scope e.loc ann in
@@ -2483,6 +2459,53 @@ module Type = struct
       let problem = first problem (fun () -> first within_problem (fun () -> escapes)) in
       (param :: params, body), ty, found expected ty problem
 
+    (* A chain checked a line at a time, giving what's checked to [k], with
+       what's left of it after each line, going into lines whose definitions
+       are chains too. What's left keeps the levels it's at, in case
+       something else is checked in between. *)
+    and stepping : 'a. _ -> _ -> _ -> (_ expr -> 'a step) -> 'a step = fun scope expected e k ->
+      let node expr ty problem = mark scope {expr; ty; loc = e.loc; comment = e.comment} problem in
+      let pause rest =
+        let at = !level and fun_at = !fun_level in
+        Checking (fun () -> level := at; fun_level := fun_at; rest ())
+      in
+      match e.expr with
+      (* p and e are checked a level deeper, so that p's variables are
+         generalized for body. They're known before running if everything e
+         uses is. *)
+      | Let {pat; defn; body} ->
+        let const =
+          List.for_all (fun name -> List.mem name scope.consts)
+            (Expr.free (fun (e : _ Expr.untyped) -> e.expr) (fun (p : _ Pat.untyped) -> p.pat) defn)
+        in
+        incr level;
+        let ty = fresh () and binds = ref [] in
+        let pat = pattern scope binds ty pat in
+        stepping scope ty defn (fun defn ->
+            let pat = pmark scope pat (exhaustive [pat]) in
+            decr level;
+            List.iter (fun (_, ty) -> generalize ty) !binds;
+            pause (fun () ->
+                stepping (within scope ~const !binds) expected body (fun body ->
+                    k (node (Let {pat; defn; body}) expected None))))
+
+      (* body sees t as a new abstract type *)
+      | Abstract (name, body) ->
+        let scope = {scope with types = (name, rigid name (fresh ())) :: scope.types} in
+        stepping scope expected body (fun body -> k (node (Abstract (name, body)) expected None))
+
+      (* body's annotations see T as the annotation, whose variables are
+         generalized like a let's, so each use of T has its own *)
+      | Alias (name, ann, body) ->
+        incr level;
+        let ty = annotation scope e.loc ann in
+        decr level;
+        generalize ty;
+        let scope = {scope with types = (name, ty) :: scope.types} in
+        stepping scope expected body (fun body -> k (node (Alias (name, ann, body)) expected None))
+
+      | _ -> k (check scope expected e)
+
     (* The problems with patterns that have literals, once
        [read] gives the patterns they're read as, where checking would have
        found them *)
@@ -2509,17 +2532,24 @@ module Type = struct
       List.rev !problems
 
     (* A program, with [vars] in scope, is checked like a let's definition *)
-    let program ?(vars = []) ?holes report e =
+    let program_steps ?(vars = []) ?holes report e =
       level := 0;
       fun_level := 0;
       let inferred = ref [] in
       let scope = {vars; types = []; consts = List.map fst vars; report; holes; inferred;
                    recursion = None; corecursion = None} in
-      let e = check scope (fresh ()) e in
-      infer report (List.rev !inferred);
-      decr level;
-      generalize e.ty;
-      e
+      stepping scope (fresh ()) e (fun e ->
+          (* The notations inferred are a step of their own *)
+          let at = !level and fun_at = !fun_level in
+          Checking (fun () ->
+              level := at;
+              fun_level := fun_at;
+              infer report (List.rev !inferred);
+              decr level;
+              generalize e.ty;
+              Checked e))
+
+    let program ?vars ?holes report e = finish (program_steps ?vars ?holes report e)
   end
   include Checking
 end
@@ -4214,6 +4244,15 @@ let check ?vars ?holes e =
   let e = Type.program ?vars ?holes (fun loc problem -> errors := (loc, problem) :: !errors) e in
   e, List.rev !errors
 
+(* The same, a line of a chain at a time *)
+let check_steps ?vars ?holes e =
+  let errors = ref [] in
+  let rec go = function
+    | Type.Checked e -> Type.Checked (e, List.rev !errors)
+    | Checking rest -> Checking (fun () -> go (rest ()))
+  in
+  go (Type.program_steps ?vars ?holes (fun loc problem -> errors := (loc, problem) :: !errors) e)
+
 (* Errors in source code, in order *)
 let describe_errors code errors =
   let errors = List.stable_sort (fun ((a, _), _) ((b, _), _) -> Int.compare a b) errors in
@@ -4281,9 +4320,11 @@ let files () : files = Hashtbl.create 8
    name *)
 let imports_in (e : 'loc Expr.untyped) =
   let found = ref [] in
-  ignore (Expr.free (fun (e : 'loc Expr.untyped) -> e.expr) (fun (p : 'loc Pat.untyped) -> p.pat) e
-            ~each:(fun (e : 'loc Expr.untyped) _ ->
-                match e.expr with Import target -> found := (e.loc, target) :: !found | _ -> ()));
+  let rec go (e : 'loc Expr.untyped) =
+    (match e.expr with Import target -> found := (e.loc, target) :: !found | _ -> ());
+    ignore (Expr.map go Fun.id e.expr)
+  in
+  go e;
   List.rev !found
 
 let imports e = List.sort_uniq String.compare (List.map snd (imports_in e))
