@@ -1609,6 +1609,7 @@ let listed ~sep = function
 type evaluation = {
   slots : (path * (slot * int)) list; (* where values and types go, and how many calls in *)
   static : unit Paths.t; (* the slots with only types, within functions not called *)
+  unshown : path list; (* what's bound within functions not called, which has no slot *)
   mutable types : (path * (string option * shown) list) list; (* each slot's, by the names bound there *)
   mutable found : (path * (string option * shown) list) list; (* each slot's values, by the names bound *)
   mutable calls : (path * (shown, string) result) list; (* what each call returns, or what's wrong *)
@@ -1628,6 +1629,7 @@ type analysis = {
   problems : (path * string) list;
   warnings : (path * string) list;
   evaluation : evaluation;
+  evaluate : unit -> evaluation; (* evaluating it again, with the arguments as they are then *)
 }
 
 let analysis = ref None
@@ -2606,6 +2608,9 @@ let trim_start s =
 (* Set below, once drawing the whole workspace is defined *)
 let redraw = ref (fun () -> ())
 
+(* The whole program drawn again once typing pauses, which is waiting *)
+let typing_pause = ref None
+
 
 (* Indexes of an evaluation's lists, for looking them up by path *)
 let slots_index = index ()
@@ -3000,9 +3005,26 @@ let evaluation scope doc index (program : id Type.expr) errors =
   let valued = Paths.create 64 in
   List.iter (fun (path, _) -> Paths.replace valued path ()) values;
   let only_typed = List.filter (fun ((path, _), _) -> not (Paths.mem valued path)) (type_layout 0 [] program) in
+  (* What's bound within functions not called depends on arguments they
+     haven't been given, so only what they return is shown, and nothing
+     within what's bound *)
+  let bound path =
+    match List.rev path with
+    | 0 :: up -> (match find typed (E program) (List.rev up) with Some (E {expr = Let _; _}) -> true | _ -> false)
+    | _ -> false
+  in
+  let unshown = ref [] in
+  let only_typed =
+    List.filter (fun ((path, _), _) ->
+        let shown = not (bound path || List.exists (fun p -> is_prefix p path) !unshown) in
+        if not shown then unshown := path :: !unshown;
+        shown)
+      only_typed
+  in
   let ev = {
     slots = values @ List.map fst only_typed;
     static = (let t = Paths.create 64 in List.iter (fun ((path, _), _) -> Paths.replace t path ()) only_typed; t);
+    unshown = !unshown;
     types = [];
     found = []; calls = []; applied = []; outside = None; problems = []; rest = None;
   } in
@@ -3371,7 +3393,13 @@ let anchor_of (el : #Dom.node Js.t) : Dom_html.element Js.t =
   Js.Unsafe.coerce (Js.Opt.get el##.parentNode (fun () -> invalid_arg "anchor_of"))
 
 (* Finds the program's values again, once arguments change *)
-let arguments_changed () = analysis := None; !redraw ()
+(* Whether the arguments typed in have changed since the program was last
+   evaluated, which is all that's evaluated again *)
+let arguments_stale = ref false
+let arguments_changed () = arguments_stale := true; !redraw ()
+
+(* Set below, once drawing what can be chosen is defined *)
+let draw_argument_completions : (state -> unit) ref = ref ignore
 
 (* The inputs for functions' arguments, by key, kept across redraws, so
    what's being typed in one isn't lost *)
@@ -3510,7 +3538,13 @@ let argument_input st fn index expected =
         fit ();
         Option.iter (fun a -> read a; a.typed.choice <- 0) (prompt ());
         Hashtbl.replace inputs key (Js.to_string input##.value);
-        arguments_changed ();
+        (* What can be chosen is drawn at once, and the program's evaluated
+           with what's typed, and drawn, once typing pauses, since doing
+           that for each character is slow *)
+        arguments_stale := true;
+        !draw_argument_completions st;
+        Option.iter Dom_html.clearTimeout !typing_pause;
+        typing_pause := Some (Dom_html.setTimeout (fun () -> typing_pause := None; !redraw ()) 150.);
         Js._true);
     Hashtbl.replace argument_inputs key input;
     let around = anchor () in
@@ -4422,8 +4456,16 @@ let rec continue_later st ev =
 (* Checks the program and starts evaluating it, if it's changed. Its first
    slice runs now, so values found quickly are drawn straight away. *)
 let analyse st = timed "analyse" @@ fun () ->
+  let start (a : analysis) =
+    arguments_stale := false;
+    analysis := Some a;
+    run a.evaluation;
+    if a.evaluation.rest <> None then continue_later st a.evaluation;
+    a
+  in
   match !analysis with
-  | Some a when a.of_doc == st.doc -> a
+  | Some a when a.of_doc == st.doc && not !arguments_stale -> a
+  | Some a when a.of_doc == st.doc -> start {a with evaluation = a.evaluate ()}
   | _ ->
     let holes = ref [] in
     let index = index_tree (root st) in
@@ -4434,15 +4476,12 @@ let analyse st = timed "analyse" @@ fun () ->
     in
     let warnings, problems = List.partition (fun (_, problem) -> is_warning problem) errors in
     let described problems = placed index (List.map (fun (id, problem) -> id, Type.describe problem) problems) in
-    let a = {
+    let evaluate () = timed "evaluation setup" (fun () -> evaluation scope st.doc index program (List.map fst errors)) in
+    start {
       of_doc = st.doc; index; program; holes = placed index !holes; problems = described problems;
       warnings = described warnings @ placed index (import_warnings st.doc);
-      evaluation = timed "evaluation setup" (fun () -> evaluation scope st.doc index program (List.map fst errors));
-    } in
-    analysis := Some a;
-    run a.evaluation;
-    if a.evaluation.rest <> None then continue_later st a.evaluation;
-    a
+      evaluation = evaluate (); evaluate;
+    }
 
 (* Takes away the menus drawn, and the anchors made for them alone, from
    elements that may be drawn again *)
@@ -4599,6 +4638,26 @@ let draw_completions (anchor : Dom_html.element Js.t) (p : prompt) options choos
     end;
     Dom.appendChild anchor el
 
+(* What can be chosen for a call's arguments, under the input they're typed
+   in, in place of what was *)
+let () =
+  draw_argument_completions := fun st ->
+    let old = doc##querySelectorAll (Js.string ".menu.completions") in
+    for i = 0 to old##.length - 1 do
+      Js.Opt.iter (old##item i) (fun m -> Js.Opt.iter m##.parentNode (fun parent -> Dom.removeChild parent m))
+    done;
+    Option.iter (fun (key, a) ->
+        Option.iter (fun (input : Dom_html.inputElement Js.t) ->
+            draw_completions (anchor_of input) a.typed (matching a.typed) (fun c ->
+                choose_completion a.typed c;
+                input##.value := Js.string a.typed.text;
+                input##setSelectionRange a.typed.anchor a.typed.caret;
+                argument_completions a;
+                Hashtbl.replace inputs key a.typed.text;
+                arguments_changed ()))
+          (Hashtbl.find_opt argument_inputs key))
+      st.arguments
+
 (* What can be chosen to type where the input is, from what the program's
    checked finds at its hole *)
 let refresh_completions st holes r =
@@ -4631,9 +4690,6 @@ let mark_selection st ctx =
 
 (* What the program was last drawn whole with, and where the cursor was,
    as last drawn *)
-
-(* The whole program drawn again once typing pauses, which is waiting *)
-let typing_pause = ref None
 
 (* Programs: the project's files, which can change, scratch, which can
    too, and files, which can't *)
@@ -5061,7 +5117,7 @@ and draw_now st =
   in
   match !last_drawn, !analysis with
   | Some d, Some a
-    when a == d.analysed && a.of_doc == st.doc && a.evaluation.problems == d.found_problems
+    when a == d.analysed && a.of_doc == st.doc && not !arguments_stale && a.evaluation.problems == d.found_problems
          && d.plain && (match st.mode with Replacing _ | Choosing _ -> false | _ -> true) && st.arguments == d.was_arguments
          && (picked st) = d.was_picked && !tab = d.was_tab
          && not (decorated d d.was_cursor) && not (decorated d st.cursor) ->
@@ -5182,7 +5238,7 @@ and draw_whole st = timed "draw" @@ fun () ->
     (List.rev ctx.slot_views);
   (* The types are named by those shown *)
   evaluation.types <-
-    List.map (fun (path, (_, items)) -> path, items) (type_items ~hidden:(!covered @ ctx.merged) program);
+    List.map (fun (path, (_, items)) -> path, items) (type_items ~hidden:(!covered @ ctx.merged @ evaluation.unshown) program);
   List.iter (fun (path, view) -> fill_slot st ctx evaluation path view) ctx.slot_views;
   (* The document picked beside the program, or that the part picked is in
      or has in it, drawn whole under the program, since beside it there's
@@ -5219,16 +5275,7 @@ and draw_whole st = timed "draw" @@ fun () ->
           choose_completion r.prompt c;
           relive st r;
           !redraw ())
-    | _, Some (key, a) ->
-      Option.iter (fun (input : Dom_html.inputElement Js.t) ->
-          draw_completions (anchor_of input) a.typed (matching a.typed) (fun c ->
-              choose_completion a.typed c;
-              input##.value := Js.string a.typed.text;
-              input##setSelectionRange a.typed.anchor a.typed.caret;
-              argument_completions a;
-              Hashtbl.replace inputs key a.typed.text;
-              arguments_changed ()))
-        (Hashtbl.find_opt argument_inputs key)
+    | _, Some _ -> !draw_argument_completions st
     | _ -> ()
   end;
   refocus focused
